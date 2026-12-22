@@ -365,7 +365,8 @@ def test_derived_goal_investigation_criteria_and_limits_survive_restart(tmp_path
     assert b.read_goal()["status"] == "complete" and not b.provider.open_calls(b.items)
     for i, req in enumerate(srv.requests):
         assert ("create_goal" in [t["name"] for t in req["tools"]]) == (i < 2)
-    for record in (b.goal_status(), str(srv.requests[2]["input"][-1]), str(srv.requests[3]["input"][-1])):
+    latest = [next(i for i in reversed(req["input"]) if i.get("role") == "user") for req in srv.requests[2:4]]
+    for record in (b.goal_status(), *map(str, latest)):
         assert saved["objective"] in record and saved["criteria"] in record
     assert "edited" in b.goal_command("edit New objective", False, b.cancel)
     assert "criteria" not in b.read_goal() and b.read_goal()["steps"] == 6
@@ -442,3 +443,17 @@ def test_headless_worker_brief_cannot_authorize_a_goal(tmp_path, srv):
     assert a.run() == 0
     assert all([t["name"] for t in r["tools"]] == ["bash"] for r in srv.requests)
     assert not a.read_goal()
+
+
+def test_goal_live_meter_and_longer_silence_budget_are_request_only(tmp_path, srv):
+    srv.script = [[call("bash", n, command="true")] for n in range(1, 7)] + [[complete(7)], [say("Done")]]
+    a = start(tmp_path, srv, progress_updates=True, goal_progress_interval_s=3600)
+    arg = "--steps 10 --tokens 80000 Test"
+    assert a.submit("/goal " + arg, goal=arg) == ("replied", "Done")
+    for n, req in enumerate(srv.requests):
+        wire = json.dumps(req["input"])
+        assert "Share a short update" not in wire
+        assert wire.count("steps this run;") == int(0 < n <= 6)
+        if 0 < n <= 6:
+            assert f"{n}/10 steps this run;" in wire and "/80,000 lead tokens" in wire
+    assert "steps this run;" not in json.dumps(transcript(a.h))

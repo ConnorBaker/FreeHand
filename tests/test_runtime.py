@@ -64,7 +64,8 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     assert ("reasoning", None) in kinds and ("function_call", None) in kinds and ("function_call_output", None) in kinds
     out = next(i for i in items if i.get("type") == "function_call_output")
     assert "hello" in out["output"] and "[exit 0" in out["output"]
-    status = [t for t in developer_texts(items) if "[harness] turn 1" in t]
+    assert not developer_texts(items)
+    status = [t for t in developer_texts(srv.requests[1]["input"]) if "[harness] turn 1" in t]
     assert status and "context 1,000 tokens" in status[0] and "$0.0" in status[0]
     req2 = srv.requests[1]
     assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "enc0" for i in req2["input"])
@@ -97,7 +98,8 @@ def test_max_turns_limits_each_headless_run_after_resume(tmp_path):
     m = meta(h)
     assert m["status"] == "done" and m["finish_summary"] == "done"
     assert m["turn"] == m["model_calls"] == len(srv.requests) == 5
-    assert any("[harness] turn 5" in text for text in developer_texts(transcript(h)))
+    meters = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "status_line" and "[harness] turn 5" in e["text"] for e in meters)
     assert (h / "log" / "outputs" / "t004_c1.txt").exists()
 
 
@@ -194,7 +196,7 @@ def test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price(tmp_path
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
+    status = [t for t in developer_texts(srv.requests[1]["input"]) if "[harness] turn 1" in t][0]
     assert "$" not in status and meta(h)["cost_known"] is False and meta(h)["cost_usd"] == 0
 
     srv = FakeResponses(script)
@@ -210,7 +212,7 @@ def test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price(tmp_path
 def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_path):
     def compact_and_try_self_edit(body):
         # Keep the complete first stage; replace only the second stage with a summary.
-        keep = len(srv.requests[1]["input"])
+        keep = len(srv.requests[1]["input"]) - 1  # the final meter is not in the editable transcript
         command = "\n".join([
             "python3 - <<'PY'",
             "import json, os",
@@ -246,7 +248,8 @@ def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_pa
 
     assert result.returncode == 0, result.stderr
     assert len(srv.requests) == 4
-    prefix = srv.requests[1]["input"]
+    prefix = srv.requests[1]["input"][:-1]  # the final status line is request-only
+    assert prefix[-1]["type"] == "function_call_output"
     sent = srv.requests[3]["input"]
     assert sent[:len(prefix)] == prefix
     assert sent[len(prefix)]["content"][0]["text"] == "Stage two complete; hello.txt verified."
@@ -309,7 +312,8 @@ def test_compaction_leaving_a_tool_result_keeps_the_whole_turn_locally(tmp_path)
         srv.close()
     assert len(srv.requests) == 3 and meta(h)["status"] == "done"
     sent = srv.requests[2]["input"]
-    prefix = srv.requests[1]["input"]
+    prefix = srv.requests[1]["input"][:-1]  # the final status line is request-only
+    assert prefix[-1]["type"] == "function_call_output"
     assert sent[:len(prefix)] == prefix
     assert [i["type"] for i in sent if i.get("call_id") == "call_bash_2"] == ["function_call", "function_call_output"]
     assert any("could not be loaded" in t and "call_bash_1" in t for t in developer_texts(sent))

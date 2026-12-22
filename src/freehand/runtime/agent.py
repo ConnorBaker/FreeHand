@@ -204,6 +204,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_summary": None,
     "service_tier": None,
     "progress_updates": False,
+    "goal_progress_interval_s": _progress.GOAL_INTERVAL,
     "max_output_tokens": None,
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
@@ -242,6 +243,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_effort": "low | medium | high: reasoning effort of every model call",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
+        "goal_progress_interval_s": "seconds of silence between goal reminders (0 suppresses them)",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
@@ -320,8 +322,9 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
             "properties": {
                 "command": {"type": "string"},
                 "background": {"type": "boolean", "description": (
-                    "Return immediately. Completion wakes this session with the output and exit status, even after a "
-                    "reply. No timeout unless timeout_s is set. Run the command directly, without nohup or &."
+                    "Run directly without nohup or &. Set timeout_s for a deadline. Do useful independent work, "
+                    "then reply without tools to wait. Completion wakes this session with output and exit status. "
+                    "Do not sleep, waitpid or poll just to wait for a managed job."
                 )},
                 "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
             },
@@ -749,6 +752,7 @@ class Agent:
             d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
         self.prompt: str = ""
+        self.request_note = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
@@ -966,6 +970,9 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            interval = data.get("goal_progress_interval_s", _progress.GOAL_INTERVAL)
+            if type(interval) is not int or interval < 0:
+                raise ValueError("goal_progress_interval_s must be a nonnegative integer")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -987,6 +994,8 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
+        # Sessions keep a copy of the stock prompt. Adapt its obsolete stopping rules in memory, not on disk.
+        self.prompt = _progress.compatible_prompt(self.prompt)
         if self._interactive and self.user_input is not None:
             self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
         if self.cfg.get("progress_updates") is True:
@@ -2112,7 +2121,9 @@ class Agent:
     def _run_turn(self, interactive: bool, start_turn: int, waiting: bool) -> tuple[str, str]:
         goal = self.active_goal
         empty_replies = 0
-        progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
+        interval = self.cfg.get("goal_progress_interval_s", _progress.GOAL_INTERVAL) if goal else None
+        progress = _progress.Reminder(interval=interval) if self.cfg.get("progress_updates") is True else None
+        meter = ""
         rollback: tuple[list[dict[str, Any]], bool, int | None] | None = None
 
         def limit() -> tuple[str, str] | None:
@@ -2170,16 +2181,23 @@ class Agent:
                 return "stopped_max_cost", reason
             if goal and (stop := goal.token_limit()):  # compaction can use the remaining budget
                 return stop
-            if progress is not None:
-                note = progress.note()
-                if note:
-                    self.append_note(note)
-                    self.journal("progress_reminder", count=progress.sent)
-                    self.save_transcript()
+            notes = [meter] if meter else []
+            if self._background:
+                jobs = list(self._background)
+                ids = ", ".join(jobs[:8]) + (f" (+{len(jobs) - 8} more)" if len(jobs) > 8 else "")
+                notes.append(f"[harness] Managed jobs awaiting results: {ids}. If only waiting, reply without tools.")
+            if progress and (note := progress.note()):
+                notes.append(note)
+                self.journal("progress_reminder", count=progress.sent, text=note)
+            meter = ""
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
-                resp = self.call_model()
+                self.request_note = "\n".join(notes)
+                try:
+                    resp = self.call_model()  # transport retries see the same note, later calls do not
+                finally:
+                    self.request_note = ""
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
@@ -2356,9 +2374,12 @@ class Agent:
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
-            self.flush_notes()                                 # so transcript.json is exactly what the next call sends
+            self.flush_notes()  # durable notes only; dynamic meters are separate
             if self.cfg.get("status_line", True):
-                self.append_note(self.status_line(response_start))
+                meter = self.status_line(response_start)
+                if goal and not goal.outcome:
+                    meter += "\n" + goal.meter()
+                self.journal("status_line", text=meter)
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")

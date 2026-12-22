@@ -79,20 +79,20 @@ def agent(tmp_path, srv, provider=providers.RESPONSES, **cfg):
 @pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls(tmp_path, provider, enabled):
-    srv = fake(provider, [None] * 6 + ["Done."])
+    srv = fake(provider, [None] * 11 + ["Done."])
     try:
         a = agent(tmp_path, srv, provider, progress_updates=enabled)
         original = expected_prompt(a.h, a.provider.image_part)
         assert a.prompt == original + (progress.PROMPT if enabled else "")
         assert a.submit("check it") == ("replied", "Done.")
-        assert len(srv.requests) == 7
+        assert len(srv.requests) == 12
         assert ("## Progress updates" in json.dumps(srv.requests[0])) is enabled
         for i, request in enumerate(srv.requests):
-            assert (progress.REMINDER in json.dumps(request)) is (enabled and i >= 5)
+            assert json.dumps(request).count(progress.REMINDER) == int(enabled and i in (5, 10))
         notes = json.dumps(transcript(a.h))
-        assert notes.count(progress.REMINDER) == int(enabled)
+        assert progress.REMINDER not in notes
         records = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
-        assert len([r for r in records if r["kind"] == "progress_reminder"]) == int(enabled)
+        assert [r["text"] for r in records if r["kind"] == "progress_reminder"] == [progress.REMINDER] * (2 * enabled)
     finally:
         srv.close()
 
@@ -161,3 +161,70 @@ def test_prompt_reloads_do_not_duplicate_and_disabling_restores_original(tmp_pat
 
 def test_progress_module_parses_on_python_39():
     ast.parse(Path(progress.__file__).read_text(), feature_version=(3, 9))
+
+
+def test_active_goals_use_a_configurable_silence_interval_not_the_number_of_calls():
+    clock = Clock()
+    regular, off = progress.Reminder(clock, interval=300), progress.Reminder(clock, interval=0)
+    for n in range(1, 31):
+        clock.now = n * 10
+        regular.observe("")
+        off.observe("")
+        assert regular.note() == (progress.REMINDER if n == 30 else None)
+        assert off.note() is None
+    clock.now += 299
+    regular.observe("")
+    assert regular.note() is None
+    clock.now += 1
+    assert regular.note() == progress.REMINDER
+
+
+def test_legacy_notes_not_replayed_or_mistaken_for_user_text_or_custom_advice(tmp_path):
+    srv = fake(providers.RESPONSES, [None, None, "Done."])
+    try:
+        a = agent(tmp_path, srv, progress_updates=True)
+        a.cfg["status_line"] = True
+        other = "[harness] turn 4 | context 10 tokens | read the test results"
+        a.items = [a.provider.note(progress.LEGACY)] * 136 + [a.provider.note(a.status_line()), a.provider.note(other)]
+        a.save_transcript()
+        assert a.submit(progress.LEGACY) == ("replied", "Done.")
+        for i, r in enumerate(srv.requests):
+            sent = json.dumps(r["input"])
+            assert sent.count(progress.LEGACY) == 1 and other in sent
+            assert sent.count("min elapsed") == int(i > 0)
+            if i:
+                assert f"[harness] turn {i} |" in sent
+        assert json.dumps(transcript(a.h)).count(progress.LEGACY) == 137  # no silent edits to saved history
+        assert a.request_note == ""
+    finally:
+        srv.close()
+
+
+def test_claude_combined_system_message_cannot_pollute_the_prior_turn():
+    from types import SimpleNamespace
+    a = SimpleNamespace(cfg={"model": "claude-opus-5-5"}, request_note=progress.REMINDER)
+    provider = providers.get(providers.ANTHROPIC)
+    before = [{"role": "system", "content": "keep this"}]
+    sent = progress.for_request(a, provider, before)
+    assert progress.REMINDER in json.dumps(sent) and before[0]["content"] == "keep this"
+    output = {"role": "tool", "content": progress.LEGACY}
+    assert progress.for_request(a, provider, [output])[0] == output
+
+
+def test_resumed_stock_interactive_prompt_has_unambiguous_wait_rule(tmp_path):
+    srv = fake(providers.RESPONSES, ["Done."])
+    try:
+        a = agent(tmp_path, srv)
+        old = ("You are a coding agent. You run inside a minimal framework:\n"
+               "After each turn the framework appends one line with the turn number, the current context size, tokens "
+               "and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply "
+               "ends the task, so say what was produced and where.\n"
+               "This is an interactive session with a person. A reply without a tool call ends your turn and is "
+               "shown to them; their next message continues the session.\n")
+        (a.h / "prompt.md").write_text(old)
+        a.load_prompt()
+        assert "managed background jobs" in a.prompt and "ends your turn" not in a.prompt
+        assert (a.h / "prompt.md").read_text() == old
+        assert progress.compatible_prompt("Custom: " + old) == "Custom: " + old
+    finally:
+        srv.close()

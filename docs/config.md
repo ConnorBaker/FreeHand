@@ -216,6 +216,13 @@ thresholds; at most three are sent until the next assistant update. Each user tu
 reasoning do not count as progress reports. Reminders do not start extra model calls, interrupt running tools or
 force the model to continue after a final reply. A long-running tool can delay the next opportunity to remind it.
 
+For active `/goal` runs, `"goal_progress_interval_s": 300` uses five minutes of silence instead of the ordinary
+response/time triggers. Set another nonnegative number of seconds in the same config files, or `0` to suppress
+just goal reminders. `progress_updates: false` disables both kinds. This is a reminder cadence, not a rate limit
+on what the model chooses to say. A reminder, current usage meter and pending managed job IDs are request-only.
+They are recorded in the call trace, not added to editable history; the journal records reminders and meters.
+When only a managed job remains the model can reply without tools: Freehand waits for completion or new input.
+
 The bash tool's schema always has a required `description` string, whether or not progress updates are on: a
 brief, user-facing title in the person's language. The field asks for clear active voice, no repeated command text,
 flags or paths, brief descriptions for simple commands and enough context for pipes or unfamiliar options. Web and

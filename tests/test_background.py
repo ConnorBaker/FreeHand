@@ -33,6 +33,9 @@ def test_background_wakes_after_reply_without_user_or_polling(tmp_path):
         assert len(srv.requests) == 2
         outputs = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
         assert "background" in outputs[0] and "foreground" in outputs[1]
+        pending = "Managed jobs awaiting results: t001_c1"
+        assert pending in json.dumps(srv.requests[1]["input"])
+        assert "reply without tools to wait" in json.dumps(srv.requests[0]["tools"])
         (tmp_path / "work" / "ready").touch()
         worker.join(5)
         assert not worker.is_alive()
@@ -42,6 +45,7 @@ def test_background_wakes_after_reply_without_user_or_polling(tmp_path):
         [last] = [item for item in results if item.startswith("[background bash ")]
         assert "finished" in last.splitlines() and "[exit 7," in last.splitlines()[-1]
         assert agent.meta["finish_summary"] == "Received" and agent.meta["bash_calls"] == 2
+        assert pending not in json.dumps(srv.requests[2]["input"]) and pending not in json.dumps(transcript(h))
         assert [e["result"]["exit_code"] for e in export.timeline(h) if e["kind"] == "bash"] == [7, 0]
         assert len([e for e in export.journal(h) if e["kind"] == "user"]) == 0
     finally:

@@ -149,6 +149,13 @@ class Run:
         return dict(self.state, steps=self.prior_steps + steps, run_steps=steps, tokens_used=tokens,
                     time_used_seconds=elapsed)
 
+    def meter(self) -> str:
+        current = self.snapshot()
+        steps, tokens = current.get("step_budget"), current.get("token_budget")
+        calls = f"{current['run_steps']:,}" + (f"/{steps:,}" if steps else "")
+        used = f"{current['tokens_used']:,}" + (f"/{tokens:,}" if tokens else "")
+        return f"[harness] Goal: {calls} steps this run; {used} lead tokens used. get_goal refreshes the objective."
+
     def token_limit(self) -> tuple[str, str] | None:
         token_limit = self.state.get("token_budget")
         if token_limit and self.snapshot()["tokens_used"] >= token_limit:
@@ -210,8 +217,8 @@ class Run:
         return (f"Active goal (goal turn {self.goal_turn}).{left} While get_goal and update_goal are available, "
                 "work toward the full user objective below. A reply alone leaves the goal active. Inspect current "
                 "evidence against every requirement; call update_goal with status complete only when all are verified. "
-                "Otherwise make concrete progress. A plan or status report alone is not progress. When waiting, "
-                "confirm the specific job is live; a polling timeout is not a reason to restart it. Recheck blockers "
+                "Otherwise do useful work. If only managed jobs remain, reply without tools to wait for results. "
+                "Don't poll or restart a live job. A plan alone is not progress. Recheck blockers "
                 "and try safe alternatives, respecting refusals and permissions. Mark blocked only for the same real "
                 "impasse on three consecutive goal turns in this run. Use paused only if the user requests it. "
                 "After a successful update give a concise final answer.\nUser objective: " + objective(state))
