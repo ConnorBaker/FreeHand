@@ -1300,7 +1300,9 @@ class Renderer:
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
         elif k == "request_user_input" and entry.get("result"):
             self.tool_end(k, entry["args"], entry["result"]["result"])
-        elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
+        elif (k == "bash" and "_truncated" not in entry["args"] and
+              (entry.get("stopped") or (entry.get("result") or {}).get("stop_requested")
+               and not entry["result"].get("killed"))):
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)
         elif k == "bash" and entry.get("result") and "_truncated" not in entry["args"]:

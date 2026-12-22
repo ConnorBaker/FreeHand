@@ -195,3 +195,61 @@ def test_interrupt_without_tool_survives_restart_and_is_request_local(tmp_path):
         assert not a.recovery.path.exists()
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_unaccepted_goal_completion_is_private_until_resume(tmp_path, cancel):
+    from fake_providers import FakeChat
+    from freehand.runtime.agent import Cancelled
+
+    def reject(request):
+        if cancel:
+            a.cancel()
+        return "error", 403, {"error": {"message": "rejected"}}
+
+    job = {"command": "echo evidence; exit 17", "background": True}
+    server = FakeChat([{"tool_calls": [("bash", job)]}, reject, {"content": "unrelated"},
+                       {"tool_calls": [("update_goal", {"status": "complete"})]}, {"content": "done"}])
+    try:
+        h = make_session(tmp_path, server.url, provider="openai-chat")
+        a = start(h)
+
+        def wait(kind, data):
+            if kind == "tool_end":
+                with a._inbox_lock:
+                    assert a._inbox_lock.wait_for(lambda: a._finished, timeout=6)
+
+        a.observer = wait
+        if cancel:
+            with pytest.raises(Cancelled):
+                a.submit("test", goal="check")
+        else:
+            assert a.submit("test", goal="check")[0] == "error"
+        header = "background bash t001_c1 completed"
+        assert header in str(server.requests[1]) and "[exit 17" in str(server.requests[1])
+        assert header not in str(transcript(h)) and header not in str(a.items)
+        start(h).submit("unrelated")
+        assert header not in str(server.requests[2]) and "exit 17," not in str(server.requests[2])
+        start(h).submit("/goal resume", goal="resume")
+        assert "t001_c1: exit 17" in str(server.requests[3]) and not a.recovery.path.exists()
+        assert len(server.requests) == 5
+    finally:
+        server.close()
+
+
+def test_empty_retry_cannot_acknowledge_the_next_page(tmp_path):
+    server = FakeResponses([[], [say("retried")], [say("next")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a._sleep = lambda _: None
+        a.recovery.operations = {f"t001_c{k}": {"id": f"{k:032x}", "state": "unknown"} for k in range(1, 14)}
+        a.recovery.save()
+        a.submit("look")
+        first, retry = (request["input"] for request in server.requests)
+        assert first == retry and "t001_c12:" in str(first) and "t001_c13:" not in str(first)
+        assert set(a.recovery.operations) == {"t001_c13"}
+        start(h).submit("next")
+        assert "t001_c13:" in str(server.requests[-1]["input"]) and not a.recovery.path.exists()
+    finally:
+        server.close()

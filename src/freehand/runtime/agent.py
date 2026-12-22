@@ -1893,9 +1893,10 @@ class Agent:
         with self._cleanup_lock:
             stopped = self._stopping.pop(p, None)
         op = self.recovery.operations.get(path.stem, {})
-        if stopped is not None:
-            self.recovery.update(path.stem, stop_requested=True, cleanup_unverified=not stopped)
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
+        stop = {} if stopped is None else {"stop_requested": True, "cleanup_unverified": not stopped}
+        if stop:
+            self.recovery.update(path.stem, **stop)
+        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), **stop,
                      operation=op.get("id"), output=str(path), **({"background_id": path.stem} if background else {}))
         self.recovery.terminal(path.stem, rc, round(dur, 1), killed)
 
@@ -2372,7 +2373,8 @@ class Agent:
                 job.thread.join()
                 item = self.provider.user([{"type": "input_text", "text": result}])
                 delivering[key] = item
-                self.items.append(item)
+                if not goal:
+                    self.items.append(item)
             # Give queued user input priority. After update_goal, leave it for the next ordinary submission.
             pending = [] if goal and goal.outcome else self.take_pending()
             if goal and pending:
@@ -2409,11 +2411,20 @@ class Agent:
                 self.journal("progress_reminder", count=progress.sent, text=note)
             # Only the particular input being committed may acknowledge receipts. A watcher can finish during
             # compaction or network I/O; neither event delivers that result. Compaction may remove a queued item.
-            included = {key for key, item in delivering.items() if item in self.items}
+            # A goal can pause during the POST. Stage its completions only on the candidate input, not in a
+            # compaction checkpoint, a rollback copy, or the interruption transcript seen by unrelated turns.
+            candidate = None
+            if goal and delivering:
+                at = max(self.saved_len, pending_start) if not rollback else len(self.items)
+                candidate = self.items[:at] + list(delivering.values()) + self.items[at:]
+            included = set(delivering) if goal else {key for key, item in delivering.items() if item in self.items}
             scope = goal.state.get("worker_scope") if goal else None
             recovery_note, receipts = self.recovery.delivery(scope, set(self._background), included)
-            if recovery_note and not retry_note:
-                notes.append(recovery_note)
+            if recovery_note:
+                if retry_note and not (pending or finished):
+                    receipts.clear()  # identical empty-response retry; don't retire the next page of facts
+                else:
+                    notes.append(recovery_note)
             retry_note = None
             meter = ""
             self.observe("model_call", turn=m["turn"])
@@ -2421,8 +2432,14 @@ class Agent:
             try:
                 self.initial_meter = m["turn"] - empty_replies == start_turn + 1 and not waiting
                 self.request_note = "\n".join(notes)
+                original = self.items
+                if candidate is not None:
+                    self.items = candidate
                 try:
                     resp = self.call_model()  # transport retries see the same note, later calls do not
+                except BaseException:
+                    self.items = original
+                    raise
                 finally:
                     self.request_note = ""
                     self.initial_meter = False
