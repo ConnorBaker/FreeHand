@@ -143,6 +143,15 @@ interleavings found two admission gaps: collect unsent steering and deferred inp
 attachments, and close title admission under the same controller lock. Stop an outstanding title request even
 when the main turn has already finished. Check `tests/test_server.py` for ordinary title and queue behavior.
 
+Local positive-grace tests found that an already launched worker CLI could otherwise issue new calls and
+commands inside a draining Bash operation. In a managed session with `flock`, the first Bash launch of the turn
+publishes a locked `.state/worker-admission` file keyed by that operation's UUID. Linked headless workers in the
+same home inherit the root link, including through nested workers. Check it before provider and tool dispatch.
+Handoff or owner exit releases the lock; a later owner's different UUID cannot reopen the old turn. The unlocked
+file alone grants nothing. This is cooperative admission, not containment of arbitrary shell scripts, stripped
+environments, older workers, or remote work. Already admitted exchanges may settle; the lead still enforces its
+shared deadline. Retest `test_worker_stop.py` with a delayed worker launch, two calls, and two sibling commands.
+
 [pr414]: https://github.com/microsoft/FreeHand/commit/1824bdab7594e9a98b3fd6c0daab3b0b2f6f85c5
 [pr456]: https://github.com/microsoft/FreeHand/commit/5a7e23bbab195eae33db0fe28cea5fb13d8730d8
 [pr617]: https://github.com/microsoft/FreeHand/commit/eab472bcd726389475e7779331215441f05e7338

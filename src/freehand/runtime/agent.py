@@ -827,6 +827,7 @@ class Agent:
         self._interactive = True
         self.neutral_stop = False
         self._drain_until: float | None = None
+        self._admission: _workers.Admission | None = None
         self._journal_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._stopping: dict[subprocess.Popen, bool] = {}
@@ -878,7 +879,10 @@ class Agent:
             if self._cancel.is_set() and self._drain_until is None:
                 return  # never turn an emergency stop back into a graceful one
             self._drain_until = min(self._drain_until or deadline, deadline)
+            if self._admission:
+                self._admission.close()
             self.neutral_stop = True
+            self._cancel.set()
         self.cancel(drain=True)
 
     def _set_abort(self, fn: Callable[[], None] | None) -> None:
@@ -924,6 +928,13 @@ class Agent:
 
     def _check_cancel(self) -> None:
         if self._cancel.is_set():
+            raise Cancelled()
+
+    def _check_admission(self) -> None:
+        self._check_cancel()
+        # Check at dispatch boundaries, not per stream token or while an admitted shell is draining.
+        if self._admission and self._admission.closed():
+            self.neutral_stop = True
             raise Cancelled()
 
     def _sleep(self, seconds: float) -> None:
@@ -1580,6 +1591,7 @@ class Agent:
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
+        self._check_admission()
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
@@ -1789,6 +1801,7 @@ class Agent:
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
         env.pop(_workers.OPERATION_ENV, None)
+        env.pop(_workers.ADMISSION_ENV, None)
         if op := self.recovery.operations.get(outfile.stem):
             env[_workers.OPERATION_ENV] = op["id"]
         env.pop(_workers.GOAL_ENV, None)  # a worker must not pass its parent's scope to a further subprocess
@@ -1812,7 +1825,9 @@ class Agent:
                                  background=background, timeout=timeout, header=f.tell())
             argv = [shell, "-lc", cmd]
             with self._cancel_lock:
-                self._check_cancel()
+                self._check_admission()
+                if self._admission and op:
+                    self._admission.export(env, op["id"])
                 p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, start_new_session=True, env=env)
         try:
@@ -1990,6 +2005,7 @@ class Agent:
             try:
                 token, _ = self.credentials()
                 if token:
+                    self._check_admission()
                     usage = refresh(self, token, wire, tracker)
             except Exception as exc:  # noqa: BLE001 -- don't log provider error bodies or fail the command
                 status = getattr(exc, "status_code", None)
@@ -2323,6 +2339,7 @@ class Agent:
         # Establish a trusted usage baseline even if the first call dies before the end of its batch.
         self.save_meta()
         start_turn = self.meta["turn"]
+        self._admission = _workers.Admission(self.h, self.meta)
         waiting = False
         try:
             while True:
@@ -2337,6 +2354,9 @@ class Agent:
                     self.observe("background_interrupt")
                     waiting = True
         finally:
+            with self._cancel_lock:
+                self._admission.close()
+                self._admission = None
             with self._inbox_lock:
                 jobs, self._background = self._background, {}
             for job in jobs.values():
@@ -2376,7 +2396,7 @@ class Agent:
                 with self._inbox_lock:
                     self._inbox_lock.wait_for(lambda: self._finished or self._inbox or self._cancel.is_set())
                 waiting = False
-            self._check_cancel()
+            self._check_admission()
             self.load_transcript_if_edited()
             # Older histories and offline edits may still refer to local files. Freeze them before the first send.
             frozen = _images.capture(self)
@@ -2592,7 +2612,7 @@ class Agent:
             outcomes: list[tuple[str, str]] = []
             reporting = bool(goal and goal.outcome)
             for k, call in enumerate(calls, 1):
-                self._check_cancel()
+                self._check_admission()
                 key = self.out_path(k).stem
                 name = call.get("name")
                 try:

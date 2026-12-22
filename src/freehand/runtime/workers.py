@@ -4,8 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 try:
     import fcntl
@@ -15,6 +16,64 @@ except ImportError:  # Windows has no session flock.
 
 GOAL_ENV = "FREEHAND_PARENT_GOAL"
 OPERATION_ENV = "FREEHAND_PARENT_OPERATION"
+ADMISSION_ENV = "FREEHAND_WORKER_ADMISSION"
+
+
+class Admission:
+    """One live permit per Bash-bearing turn. Nested workers pass on the original owner's permit."""
+
+    def __init__(self, directory: Path, meta: dict[str, Any]) -> None:
+        self.directory = directory
+        linked = directory.parent.name == "sessions" and meta.get("parent_operation")
+        self.link = os.environ.get(ADMISSION_ENV, "") if linked else ""
+        self.owner: BinaryIO | None = None
+
+    def export(self, env: dict[str, str], operation: str) -> None:
+        # Called under the same lock as Popen and handoff. No session scan, PID, or inherited descriptor.
+        if fcntl is None or self.directory.parent.name != "sessions":
+            return
+        if not self.link:
+            state = self.directory / ".state"
+            # Publish an already locked file. Its contents alone never authorize a stale invocation.
+            fd, name = tempfile.mkstemp(dir=state)
+            f = os.fdopen(fd, "wb")
+            try:
+                f.write(operation.encode("ascii"))
+                f.flush()
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.replace(name, state / "worker-admission")
+            except BaseException:
+                f.close()
+                Path(name).unlink(missing_ok=True)
+                raise
+            self.owner = f
+            self.link = f"{self.directory.name}:{operation}"
+        env[ADMISSION_ENV] = self.link
+
+    def closed(self) -> bool:
+        if self.owner is not None:
+            return self.owner.closed
+        if not self.link:
+            return False
+        if fcntl is None or not (match := re.fullmatch(r"([a-zA-Z0-9_-]+):([0-9a-f]{32})", self.link)):
+            return True
+        parent = self.directory.parent / match[1]
+        path = parent / ".state" / "worker-admission"
+        try:
+            if parent.is_symlink() or path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                return True
+            with path.open("rb") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return f.read(33) != match[2].encode("ascii")
+        except OSError:
+            pass
+        return True  # unlocked, absent or unreadable: do not dispatch new work
+
+    def close(self) -> None:
+        if self.owner is not None:
+            self.owner.close()
 
 
 def _read(path: Path) -> dict[str, Any]:

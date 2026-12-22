@@ -123,3 +123,72 @@ def test_forced_cleanup_and_unknown_worker_accounting(tmp_path, isolated_home):
     a.meta.update(parent_operation="a" * 32, status="running")
     a.save_meta()
     assert workers.usage(parent, Agent(parent).meta)["unavailable"] == 1
+
+
+@pytest.mark.parametrize("background,stage", [(False, "next"), (True, "next"), (True, "sibling"), (False, "launch")])
+def test_worker_respects_handoff_while_a_command_drains(tmp_path, isolated_home, background, stage):
+    from freehand.control import Controller
+
+    (isolated_home / "agents").mkdir(parents=True)
+    (isolated_home / "agents/reviewer.md").write_text("---\nname: reviewer\ndescription: Test\n---\nTest fixture")
+    gate = "touch ready; until test -e release; do sleep .03; done; touch drained"
+    later = call("bash", 2, command="touch forbidden")
+    first = [call("bash", 1, command=gate, timeout_s=10)]
+    child = FakeResponses({"next": [first, [later], [say("done")]], "sibling": [[*first, later], [say("done")]],
+                           "launch": [[later], [say("done")]]}[stage])
+    cmd = shlex.join(["env", f"PYTHONPATH={SRC}", f"FREEHAND_HOME={isolated_home}",
+                      *cli(child.url), "--agent", "reviewer"])
+    if stage == "launch":
+        cmd = gate + "; " + cmd
+    lead = FakeResponses([[call("bash", 1, command=cmd, background=background, timeout_s=18)], [say("waiting")]])
+    parent = session.create(tmp_path, interactive=True, overrides={"api_base": lead.url, "auth": "none"})
+    c = Controller(parent, tmp_path)
+    ended = []
+    try:
+        c.send("run", goal="review")
+        count = 2 if background else 1
+        wait_until(lambda: (tmp_path / "ready").is_file() and len(lead.requests) == count, timeout=9, what="gate")
+        t = threading.Thread(target=lambda: ended.append(c.handoff(5)))
+        t.start()
+        wait_until(lambda: c.agent._cancel.is_set(), timeout=4, what="admission cutoff")
+        (tmp_path / "release").touch()
+        t.join(9)
+        assert ended == [True] and (tmp_path / "drained").exists()
+        assert not (tmp_path / "forbidden").exists() and len(lead.requests) == count
+        assert len(child.requests) == (0 if stage == "launch" else 1)
+        usage = workers.usage(parent, c.agent.meta, c.agent.read_goal())
+        assert usage["active"] == 0 and usage["worker_tokens"] == len(child.requests) * 150
+        assert c.agent.read_goal()["status"] == "paused"
+    finally:
+        (tmp_path / "release").touch()
+        c.interrupt()
+        if c.worker:
+            c.worker.join(6)
+        c.closed = True
+        lead.close()
+        child.close()
+
+
+def test_worker_permit_cannot_be_revived_by_the_next_turn(tmp_path, monkeypatch):
+    root, kid, nested = [session.create(tmp_path, interactive=False) for _ in range(3)]
+    (root / ".state").mkdir(exist_ok=True)
+    env = {}
+    first, next_turn = workers.Admission(root, {}), workers.Admission(root, {})
+    try:
+        first.export(env, "a" * 32)
+        monkeypatch.setenv(workers.ADMISSION_ENV, env[workers.ADMISSION_ENV])
+        child = workers.Admission(kid, {"parent_operation": "a" * 32})
+        second = {}
+        child.export(second, "b" * 32)
+        assert second == env
+        grandchild = workers.Admission(nested, {"parent_operation": "b" * 32})
+        assert not child.closed() and not grandchild.closed()
+        first.close()
+        assert child.closed() and grandchild.closed()
+        next_turn.export({}, "c" * 32)
+        assert child.closed() and grandchild.closed()
+        # An ordinary interactive session did not inherit this live parent/operation link.
+        assert not workers.Admission(kid, {}).closed()
+    finally:
+        first.close()
+        next_turn.close()
