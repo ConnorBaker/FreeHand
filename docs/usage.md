@@ -328,7 +328,10 @@ With `--json`, stdout carries one JSON object per line instead:
 | `context_edit` | counts before and after, `when` | the model (or you) edited the transcript |
 | `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
-| `result` | `status`, `summary`, `session`, `model`, `usage` | last |
+| `result` | `status`, `summary`, `session`, `model`, `usage`, `run_usage` | last |
+
+`usage` is cumulative for the session. To count each invocation once, sum `run_usage`, including on `--resume`.
+These counters do not include separate child sessions.
 
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.

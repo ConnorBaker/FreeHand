@@ -1906,6 +1906,7 @@ class Agent:
             if self.user_input is not None:
                 self.load_prompt()
         # Keep session-wide turn numbers while giving each run its own loop budget.
+        self.turn_start_meta = self.meta.copy()
         start_turn = self.meta["turn"]
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None

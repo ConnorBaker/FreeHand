@@ -266,6 +266,11 @@ def test_print_mode_resume_gets_a_full_max_turns_budget(tmp_path, monkeypatch, c
     assert second[0]["id"] == first[0]["id"] and second[0]["resumed"] is True
     assert second[-1]["status"] == "replied" and second[-1]["summary"] == "second done"
     assert second[-1]["usage"]["model_calls"] == previous_calls + 2
+    assert first[-1]["run_usage"] == first[-1]["usage"]
+    assert second[-1]["run_usage"]["model_calls"] == 2
+    assert second[-1]["run_usage"]["tool_calls"] == 1
+    for key, value in second[-1]["usage"].items():
+        assert second[-1]["run_usage"][key] == pytest.approx(value - first[-1]["usage"][key])
     assert meta(d)["turn"] == len(srv.requests) == previous_calls + 2
     assert meta(d)["status"] == "idle"
     users = [i["content"][0]["text"] for i in srv.requests[previous_calls]["input"] if i.get("role") == "user"]
