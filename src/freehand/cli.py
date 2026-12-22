@@ -578,7 +578,7 @@ def ask_trust(cwd: Path) -> bool | None:
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
+              resume: str | None = None, agent: str | None = None) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
     from rich.console import Console
@@ -601,6 +601,13 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             d = found[0]["path"]
         else:
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
+    chosen: dict[str, str] | None = None
+    trusted = session.trust(cwd) is True
+    if agent:
+        chosen = next((a for a in session.agents(cwd, trusted) if a["name"] == agent), None)
+        if chosen is None:
+            print(f"No agent named {agent!r} (see `freehand agent list`).", file=sys.stderr)
+            return 2
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
@@ -611,14 +618,15 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
                                       overrides={k: v for k, v in overrides.items() if k not in bound})
     else:
-        trusted = session.trust(cwd) is True
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
         d = session.create(cwd, interactive=False, overrides=overrides)
-        agent = runtime.Agent(d)
-        agent.load_config()
-        problem = session.credentials_problem(agent.cfg)
+        if chosen:
+            _record_parent(d, chosen["name"])
+        runner = runtime.Agent(d)
+        runner.load_config()
+        problem = session.credentials_problem(runner.cfg)
         if problem:                                  # before any request: the service would only answer 401
             from freehand.runtime import calltrace
             shutil.rmtree(d, ignore_errors=True)
@@ -630,6 +638,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
         # text it stands for, as the terminal sends it
         task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
+        if chosen:
+            task = f'<agent_instructions name="{chosen["name"]}">\n{chosen["body"]}\n</agent_instructions>\n\n' + task
         (d / "task.md").write_text(session.context_block(cwd, project=trusted)
                                    + task + "\n", encoding="utf-8")
         rc, summary = ui.run_headless(d, console=console, json_out=json_out)
@@ -639,7 +649,40 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+def _record_parent(d: Path, name: str) -> None:
+    """Mark a child session with the session that started it (the bash tool sets $FREEHAND_SESSION) and its agent."""
+    f = d / "session.json"
+    data = json.loads(f.read_text(encoding="utf-8"))
+    parent = Path(os.environ.get("FREEHAND_SESSION", "")).name
+    if parent:
+        data["parent_session"] = parent
+    data["agent"] = name
+    f.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+
+
+def cmd_agent(args: argparse.Namespace) -> int:
+    """`agent list` shows the named subagents; `agent run NAME TASK` runs one as a headless child session."""
+    from freehand import session
+    cwd = Path.cwd()
+    if args.action == "run":
+        if not args.name:
+            print("Usage: freehand agent run NAME TASK", file=sys.stderr)
+            return 2
+        overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort)) if v}
+        return run_print(" ".join(args.task) or "-", cwd, overrides, args.json, agent=args.name)
+    trusted = session.trust(cwd) is True
+    found = session.agents(cwd, project=trusted)
+    for a in found:
+        print(f"{a['name']}  {a['description'][:100]}\n    {a['path']}")
+    if not found:
+        print("No agents. An agent is a NAME.md file that opens with `name:` and `description:`; its body is the "
+              "instructions. Looked for in:")
+        for d in session.agent_dirs(cwd, project=trusted):
+            print(f"  {d}")
+    return 0
+
+
+VALUE_OPTIONS = {"-p", "--agent", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -1294,6 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="resume a session by ID (prefix), or pick one from this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
+    parser.add_argument("--agent", help="with -p: run as the named agent (see `freehand agent list`)")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
@@ -1350,6 +1394,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
+    p = sub.add_parser("agent", help="named subagents from Markdown files: `list`, or `run NAME TASK`")
+    p.add_argument("action", choices=["list", "run"], nargs="?", default="list")
+    p.add_argument("name", nargs="?")
+    p.add_argument("task", nargs="*")
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p.add_argument("--model", dest="session_model", default=argparse.SUPPRESS)
+    p.add_argument("--effort", dest="session_effort", default=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_agent)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
     p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
     p.set_defaults(func=cmd_mcp)
@@ -1415,6 +1467,9 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    if args.agent is not None and (not args.agent or args.command or args.task is None or args.cont
+                                   or args.resume is not None):
+        parser.error("--agent NAME requires a new -p task; a resumed session keeps its original role")
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session
@@ -1449,7 +1504,8 @@ def main(argv: list[str] | None = None) -> int:
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2
     if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume,
+                         agent=args.agent)
     return run_interactive(cwd, args, overrides)
 
 if __name__ == "__main__":

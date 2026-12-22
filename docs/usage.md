@@ -159,6 +159,26 @@ is a command named after it, in the terminal and the browser: `/fix-issue 42` se
 with `42` put in at `$ARGUMENTS` (or after the text). A `description:` between `---` lines at the top is shown in
 the `/` menu. It sends a message as you would type it; Freehand's own commands keep their names.
 
+## Named agents
+
+Run `freehand agent list`, then `freehand agent run reviewer "WORKER: check the change"` or
+`freehand --agent reviewer --json -p "WORKER: check the change"`. These are ordinary headless sessions,
+not permission boundaries or a scheduler. Use separate worktrees for concurrent writers. Resume by ID
+without `--agent`; only a new session reads the role file. An example `~/.freehand/agents/reviewer.md`:
+
+```markdown
+---
+name: reviewer
+description: Independently review a change
+---
+Read only. Report concrete issues with file and line references. Do not delegate.
+```
+
+Names use letters, digits, `_`, `.` or `-` (start with a letter, digit or `_`). The initial context lists
+names and descriptions. Only the selected role's body is inserted in the child. Trusted folders can override
+roles via `.agents/agents/` or `.freehand/agents/`. The child records `agent` and, when launched from another
+session's Bash tool, `parent_session` in `session.json`.
+
 ## MCP servers
 
 Freehand gives the model one tool, bash, and MCP does not change that: a server is reached with a command.
