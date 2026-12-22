@@ -34,6 +34,7 @@ class Recovery:
         self.journal = directory / "log" / "journal.jsonl"
         self.write = write
         self.lock = threading.RLock()
+        self.markers: dict[str, str] = {}
         self.batch: dict[str, Any] = {}
         self.operations: dict[str, dict[str, Any]] = {}
 
@@ -42,12 +43,15 @@ class Recovery:
         try:
             data = json.loads(self.path.read_bytes())
         except FileNotFoundError:
-            self.batch, self.operations = {}, {}
+            self.batch, self.operations, self.markers = {}, {}, {}
             return
         if (not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("batch"), dict)
                 or not isinstance(data.get("operations"), dict)):
             raise RecoveryError("Unknown recovery checkpoint; refusing to replace it.")
         self.batch, self.operations = data["batch"], data["operations"]
+        self.markers = data.get("markers", {})
+        if not isinstance(self.markers, dict) or not all(isinstance(m, str) for m in self.markers.values()):
+            raise RecoveryError("Invalid interruption marker")
         for key, op in self.operations.items():
             if not re.fullmatch(r"t[0-9]+_c[0-9]+", key) or not isinstance(op, dict):
                 raise RecoveryError("Invalid recovery operation")
@@ -67,8 +71,9 @@ class Recovery:
 
     def save(self) -> None:
         try:
-            if self.operations or self.batch:
-                self.write(self.path, {"version": 1, "batch": self.batch, "operations": self.operations})
+            if self.operations or self.batch or self.markers:
+                self.write(self.path, {"version": 1, "batch": self.batch, "operations": self.operations,
+                                       "markers": self.markers})
             else:
                 self.path.unlink(missing_ok=True)
         except OSError as exc:
@@ -136,9 +141,16 @@ class Recovery:
                 self.batch = {}
                 self.save()
 
+    def interrupt(self, scope: str | None, *, neutral: bool) -> None:
+        with self.lock:
+            self.markers[scope or "session"] = ("stop:" if neutral else "interrupt:") + uuid.uuid4().hex
+            self.save()
+
     def release_scope(self, scope: str | None) -> None:
         if scope:
             with self.lock:
+                if scope in self.markers:
+                    self.markers["session"] = self.markers.pop(scope)
                 for op in self.operations.values():
                     if op.get("scope") == scope:
                         op["scope"] = None
@@ -151,9 +163,14 @@ class Recovery:
             received = {self.operations[k]["id"] for k in included if k in self.operations}
             pending = [(k, op) for k, op in self.operations.items() if k not in live and k not in included
                        and op.get("scope") in (None, scope)]
-            if not pending:
-                return "", received
-            lines = ["[harness] Previously interrupted work. Verify artifacts before repeating actions."]
+            markers = {m for owner, m in self.markers.items() if owner in ("session", scope)}
+            received.update(markers)
+            lines = []
+            if markers:
+                lines.append("[harness] the user interrupted your previous turn." if any(
+                    m.startswith("interrupt:") for m in markers) else "[harness] The previous run was stopped.")
+            if pending:
+                lines.append("[harness] Previously interrupted work. Verify artifacts before repeating actions.")
             for key, op in pending[:12]:
                 lines.append(describe(key, op))
                 received.add(op["id"])
@@ -164,6 +181,7 @@ class Recovery:
     def acknowledge(self, received: set[str]) -> None:
         if received:
             with self.lock:
+                self.markers = {k: m for k, m in self.markers.items() if m not in received}
                 self.operations = {key: op for key, op in self.operations.items() if op["id"] not in received}
                 self.save()
 
@@ -224,3 +242,18 @@ def describe(key: str, op: dict[str, Any]) -> str:
         status += "; descendant cleanup unverified"
     path = f" · log/outputs/{key}.txt" if "header" in op else ""
     return f"{key}: {status}{path}"
+
+
+def recent(path: Path) -> list[str]:
+    """Bound interactive reads even for a multi-month journal. No delivery guesses from editable context."""
+    try:
+        start = max(0, path.stat().st_size - 128 * 1024)
+        rows = []
+        for event in records(path, start):
+            if event.get("kind") == "tool_result" and event.get("tool") == "bash":
+                key = Path(str(event.get("output"))).stem
+                if re.fullmatch(r"t[0-9]+_c[0-9]+", key) and type(event.get("exit_code")) is int:
+                    rows.append(describe(key, {**event, "header": 0}))
+        return rows[-5:][::-1]
+    except OSError:
+        return []

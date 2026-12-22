@@ -71,7 +71,7 @@ MAX_LISTED = 60                                   # projects in the sidebar, and
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
-                 "skills", "login", "settings", "help", "pin", "archive", "goal", "add-dir", "remove-dir")
+                 "skills", "login", "settings", "help", "pin", "archive", "goal", "ps", "stop", "add-dir", "remove-dir")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
             "next_question": (None, False, True)}
@@ -763,7 +763,8 @@ class Hub:
         project = (c.agent.cfg.get("project_instructions", True) is not False if c
                    else cwd is not None and session.trust(cwd) is True)
         commands = usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS)
-        commands.append({"name": "goal", "description": ui.COMMANDS["/goal"], "kind": "builtin"})
+        for name in ("goal", "ps", "stop"):
+            commands.append({"name": name, "description": ui.COMMANDS["/" + name], "kind": "builtin"})
         return [{k: cmd[k] for k in ("name", "description", "kind")} for cmd in commands]
 
     def expand(self, c: Controller, text: str) -> str:
@@ -1325,6 +1326,8 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
                 text = str(data.get("text") or "")
+                if not data.get("literal") and (job := re.fullmatch(r"(/ps|/stop)(?:\s+(.*))?", text, re.S)):
+                    return {"result": "notice", "note": c.agent.job_command(job[1], (job[2] or "").strip())}
                 goal = goals.argument(text) if not data.get("literal") else None
                 if goal is not None:
                     if goal == "edit" and not c.busy and (saved := c.agent.read_goal()):

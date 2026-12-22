@@ -67,7 +67,7 @@ COMMAND_GROUPS = [
         "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
-        "/ps": "list this session's running background commands",
+        "/ps": "list running, unreported and recent commands",
         "/stop": "stop a background command by ID (/stop t001_c1)",
         "/quit": "leave (Ctrl-D also works)",
     }),
@@ -2730,20 +2730,8 @@ class Interactive:
                      "dim")
         elif cmd == "/fork":
             self.fork()
-        elif cmd == "/ps":
-            if arg:
-                self.say("Usage: /ps", "warn")
-            else:
-                jobs = self.agent.background_jobs()
-                self.say("\n".join(f"{key}  PID {pid}  {command}" for key, pid, command in jobs)
-                         or "No running background commands.")
-        elif cmd == "/stop":
-            if len(arg.split()) != 1:
-                self.say("Usage: /stop ID (see /ps)", "warn")
-            elif self.agent.stop_background(arg):
-                self.say(f"Stopping {arg}.")
-            else:
-                self.say(f"No running background command with ID {arg}. See /ps.", "warn")
+        elif cmd in ("/ps", "/stop"):
+            self.say(self.agent.job_command(cmd, arg))
         elif cmd == "/status":
             self.status()
         elif cmd == "/context" and arg:
@@ -3762,6 +3750,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         # another process started on this session after the lock was let go.
         renderer.settle(finished=False)
         renderer.close_line()
+        agent.neutral_stop = True
         agent.interrupted()
         agent.finish("interrupted", reason())
 

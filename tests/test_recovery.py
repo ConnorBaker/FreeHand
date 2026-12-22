@@ -175,3 +175,23 @@ def test_delivered_completion_never_resurrected_by_edit(tmp_path):
         assert "t001_c1" not in str(server.requests[-1]["input"])
     finally:
         server.close()
+
+
+def test_interrupt_without_tool_survives_restart_and_is_request_local(tmp_path):
+    from freehand.runtime.agent import Cancelled
+
+    server = FakeResponses([[say("resumed")], [say("done")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a.call_model = lambda: (_ for _ in ()).throw(Cancelled())
+        with pytest.raises(Cancelled):
+            a.submit("stop")
+        assert not server.requests
+        start(h).submit("next")
+        start(h).submit("again")
+        assert "interrupted your previous turn" in str(server.requests[0]["input"])
+        assert "interrupted your previous turn" not in str(server.requests[1]["input"]) + str(transcript(h))
+        assert not a.recovery.path.exists()
+    finally:
+        server.close()

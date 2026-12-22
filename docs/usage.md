@@ -108,7 +108,7 @@ sharing.
 | `/vim` | vim keys in the input, or the usual ones again (`editor_mode` in config) |
 | `/mouse` | leave selection and scrolling to the terminal, or take them back (`mouse` in config) |
 | `/export` | save the session as a self-contained web page |
-| `/ps` | list running background commands in this terminal session, with their job IDs and process IDs |
+| `/ps` | list running commands in this client, unreported session work and recent exits |
 | `/stop` | request termination of one background command by job ID, e.g. `/stop t001_c1` (see `/ps`) |
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
@@ -194,10 +194,23 @@ original parent. Use the same build for workers: older workers cannot report goa
 may not have reported tokens yet. An unavailable counter makes the displayed total incomplete.
 
 With pending background Bash work a plain reply waits without polling the model. A completion or new message
-wakes the session. Inspect the results before ending the goal. Pausing or interrupting a goal stops its managed
-jobs and prevents later wakeups; check for partial effects before resuming. Detached jobs launched outside the
+wakes the session. Inspect the results before ending the goal. Pausing or interrupting a goal requests cleanup of its
+managed jobs and prevents later wakeups; check for partial effects before resuming. Detached jobs launched outside the
 managed Bash option are not tracked. Specify `timeout_s` for background work: unlike foreground commands,
 there is no default timeout. A goal's token and step budgets are not wall-clock limits.
+
+### Interruptions and handoff
+
+Use `/ps` or `/goal` in the terminal or browser to inspect outstanding work without running the model. `/ps`
+also lists up to five recent Bash exits from the journal tail. `/stop ID` addresses only a live job in this client.
+After a restart, uncertain commands are **not** automatically retried, killed by saved PID or reattached. Inspect
+`log/outputs/` in the session directory and check the actual files or external service before repeating work.
+A stopped process may have produced useful results; a successful exit does not verify those results.
+
+`/goal resume` supplies a compact, request-local summary of the goal's unreported operations. An unrelated question
+won't consume it or restart the goal. Session-only interruptions go to the next ordinary request. A crash while
+saving the response can repeat a notice. Historical sessions without operation IDs are not scanned for missing
+notifications: the conversation may have been edited intentionally. See [recovery design and sources](interruption-recovery.md).
 
 ## What the model is given
 

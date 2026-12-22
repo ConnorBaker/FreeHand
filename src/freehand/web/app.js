@@ -4761,7 +4761,7 @@ async function send(mode = "steer") {
   }
   view.sending = true;
   view.sentAt = Date.now();
-  const literal = !input.value.startsWith("/") && text.startsWith("/goal");
+  const literal = !input.value.startsWith("/") && /^\/(goal|ps|stop)\b/.test(text);
   const images = view.images, files = view.files;
   let key = draftKey();
   const giveBack = () => {
@@ -4931,7 +4931,7 @@ async function suggest() {
   const before = input.value.slice(0, input.selectionStart);
   if (/^\/[\w-]*$/.test(before)) {
     const word = before.toLowerCase();
-    if (word === "/goal") { hidePopup(); return; }  // Enter on the complete word asks for status
+    if (["/goal", "/ps", "/stop"].includes(word)) { hidePopup(); return; }  // Enter on the complete word asks for status
     const items = [...COMMANDS.filter((c) => c[0].startsWith(word)).map(([key, detail, run]) => ({ key, detail, run })),
                    ...view.commands.filter((c) => `/${c.name}`.startsWith(word))
                      .map((c) => ({ key: `/${c.name}`, detail: c.description, message: true }))];

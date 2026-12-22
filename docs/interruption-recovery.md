@@ -72,3 +72,13 @@ to the session. See `tests/test_recovery.py`, `tests/test_background.py`, `tests
   supervised runs a [systemd unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=)
   remains a stronger boundary. Active worker counts describe session locks, **not** a process census.
   Keep `tests/test_worker_stop.py`, `tests/test_worker_usage.py`, `tests/test_stop_under_lock.py`.
+
+## Inspection and notices
+
+- [#751](https://github.com/microsoft/FreeHand/pull/751) `db839cd` inspired recent exits. Use the same local `/ps`
+  in terminal and browser, and list goal-associated receipts in `/goal`. A bounded journal tail is a view, not the
+  source of truth for pending work. Do not intercept macro expansions as job commands.
+- [Codex markers](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/core/src/tasks/mod.rs#L99-L149)
+  suggested distinguishing a stop from a person interrupting the conversation. Our marker and bounded receipt list
+  are request-local and survive restart separately from editable context. Test `tests/test_goals.py`, `test_recovery.py`
+  and the goal and background Chromium cases. This does not add a permanent prompt or an acknowledgment tool.

@@ -1180,6 +1180,9 @@ def test_web_e2e_goal_menu_completion_and_local_status(tmp_path, chrome_page):
         _type(chrome_page, "/goal")
         _press(chrome_page, "Enter", 13)
         chrome_page.wait_for("$('notice').textContent.includes('check the output') && !view.sending")
+        _type(chrome_page, "/ps")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("$('notice').textContent.includes('No running background') && !view.sending")
         assert len(srv.requests) == 2 and not chrome_page.exceptions
     finally:
         httpd.shutdown()

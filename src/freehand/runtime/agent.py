@@ -825,6 +825,7 @@ class Agent:
         self.provider: Any = _providers.get(None)
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
+        self.neutral_stop = False
         self._journal_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._stopping: dict[subprocess.Popen, bool] = {}
@@ -2119,7 +2120,49 @@ class Agent:
                         state.update(status="paused", reason="Run ended unexpectedly. /goal resume to continue.")
                 except SessionBusy:
                     pass
-        return _goals.describe(state) + ("\n" + self.worker_summary(state) if state else "")
+        text = _goals.describe(state) + ("\n" + self.worker_summary(state) if state else "")
+        if state and (pending := self.pending_status(state)):
+            text += "\n" + pending
+        return text
+
+    def pending_status(self, goal: dict[str, Any] | None = None) -> str:
+        # Another controller may own this session. Never mutate its receipts, signal a PID or assume a live job died.
+        view = _recovery.Recovery(self.h, write_json)
+        try:
+            view.load()
+        except (ValueError, OSError, KeyError, TypeError, _recovery.RecoveryError):
+            return "Pending operations unavailable; check .state/recovery.json."
+        if not view.operations:
+            return ""
+        try:
+            with self._session_lock():
+                pass
+        except SessionBusy:
+            if not self._background and not self.active_goal:
+                return "Runtime busy; inspect outstanding work in the owning window."
+        live = set(self._background)
+        rows = [_recovery.describe(key, op) for key, op in view.operations.items()
+                if key not in live and (not goal or op.get("scope") == goal.get("worker_scope"))]
+        if not rows:
+            return ""
+        return "Unreported work:\n" + "\n".join(rows[:12]) + (f"\n+{len(rows) - 12} more" if len(rows) > 12 else "")
+
+    def job_command(self, command: str, arg: str) -> str:
+        if command == "/stop":
+            if len(arg.split()) != 1:
+                return "Usage: /stop ID (see /ps)"
+            if self.stop_background(arg):
+                return f"Stopping {arg}."
+            return f"No running background command with ID {arg}. See /ps."
+        if arg:
+            return "Usage: /ps"
+        jobs = self.background_jobs()
+        lines = [f"{key}  PID {pid}  {cmd}" for key, pid, cmd in jobs] or ["No running background commands."]
+        if pending := self.pending_status():
+            lines.append(pending)
+        if recent := _recovery.recent(self.log_dir / "journal.jsonl"):
+            lines.extend(["Recent exits:", *recent])
+        return "\n".join(lines)
 
     def worker_summary(self, state: dict[str, Any] | None = None) -> str:
         return _workers.describe(_workers.usage(self.h, self.meta, state))
@@ -2217,7 +2260,9 @@ class Agent:
         self.recovery.restore(self, interrupted=True)
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
-        self.notes.append("[harness] the user interrupted your previous turn.")
+        goal = self.active_goal
+        scope = goal.state.get("worker_scope") if goal and not goal.outcome else None
+        self.recovery.interrupt(scope, neutral=self.neutral_stop or not self._interactive)
         self.journal("interrupt")
         self.meta["status"] = "running" if self._background else "idle"
         self.save_transcript()

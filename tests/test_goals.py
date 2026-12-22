@@ -457,3 +457,34 @@ def test_goal_live_meter_and_longer_silence_budget_are_request_only(tmp_path, sr
         if 0 < n <= 6:
             assert f"{n}/10 steps this run;" in wire and "/80,000 lead tokens" in wire
     assert "steps this run;" not in json.dumps(transcript(a.h))
+
+
+def test_web_job_commands_are_local_and_do_not_consume_interrupted_work(tmp_path, srv):
+    srv.script = [[call("bash", 1, command="sleep 15", background=True)], [say("Waiting")],
+                  [complete()], [say("Done")]]
+    client = Client(tmp_path / "project")
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(client.hub.cwd, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        c = client.hub.controller(sid)
+
+        def command(text):
+            return client.request(f"/api/sessions/{sid}/message", {"text": text})[1]
+
+        assert command("/goal verify")["result"] == "started"
+        wait_until(lambda: len(srv.requests) == 2 and c.agent.background_jobs(), what="live job")
+        assert "t001_c1  PID" in command("/ps")["note"]
+        assert "No running" in command("/stop t999_c1")["note"]
+        assert "Pausing" in command("/goal pause")["note"]
+        wait_until(lambda: not c.busy, what="goal stopped")
+        for query in ("/ps", "/goal"):
+            note = command(query)["note"]
+            assert "Unreported work" in note and "t001_c1" in note and "stop requested" in note
+        assert len(srv.requests) == 2
+        assert command("/goal resume")["result"] == "started"
+        wait_until(lambda: not c.busy, what="resumed goal")
+        assert "Unreported work" not in command("/ps")["note"]
+        assert "Recent exits" in command("/ps")["note"] and len(srv.requests) == 4
+    finally:
+        client.close()
