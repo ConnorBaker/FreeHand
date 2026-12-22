@@ -755,6 +755,7 @@ class Agent:
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
         self.prompt: str = ""
         self.request_note = ""
+        self.initial_meter = False
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
@@ -2137,7 +2138,8 @@ class Agent:
         empty_replies = 0
         interval = self.cfg.get("goal_progress_interval_s", _progress.GOAL_INTERVAL) if goal else None
         progress = _progress.Reminder(interval=interval) if self.cfg.get("progress_updates") is True else None
-        meter = ""
+        meter = self.status_line() if start_turn and self.cfg.get("status_line", True) else ""
+        retry_note: str | None = None
         rollback: tuple[list[dict[str, Any]], bool, int | None] | None = None
 
         def limit() -> tuple[str, str] | None:
@@ -2196,22 +2198,27 @@ class Agent:
             if goal and (stop := goal.token_limit()):  # compaction can use the remaining budget
                 return stop
             notes = [meter] if meter else []
-            if self._background:
+            if retry_note is not None and not (pending or finished):
+                notes = [retry_note]  # no answer: same input on retry, including the same current meter
+            elif self._background:
                 jobs = list(self._background)
                 ids = ", ".join(jobs[:8]) + (f" (+{len(jobs) - 8} more)" if len(jobs) > 8 else "")
                 notes.append(f"[harness] Managed jobs awaiting results: {ids}. If only waiting, reply without tools.")
-            if progress and (note := progress.note()):
+            if retry_note is None and progress and (note := progress.note()):
                 notes.append(note)
                 self.journal("progress_reminder", count=progress.sent, text=note)
+            retry_note = None
             meter = ""
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
+                self.initial_meter = m["turn"] - empty_replies == start_turn + 1 and not waiting
                 self.request_note = "\n".join(notes)
                 try:
                     resp = self.call_model()  # transport retries see the same note, later calls do not
                 finally:
                     self.request_note = ""
+                    self.initial_meter = False
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
@@ -2306,6 +2313,7 @@ class Agent:
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
+                retry_note = "\n".join(notes)
                 self.items.extend(item for item in new_items if item.get("role") == "user")
                 self.save_transcript()
                 self.save_meta()

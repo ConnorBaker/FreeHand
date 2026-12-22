@@ -64,10 +64,15 @@ def for_request(agent: Any, provider: Any, items: list[dict[str, Any]]) -> list[
     current = [item for item in items if not old_note(item)]
     note = getattr(agent, "request_note", "")
     if note:
-        # Claude may merge a note into the last system item. Don't mutate the saved item or a previous request.
+        # On a new submission, keep the user's words last. A completion delivery while working isn't a new request.
+        pending = current.pop() if (getattr(agent, "initial_meter", False) and current
+                                    and current[-1].get("role") == "user") else None
+        # Claude may merge a note into the last system item. Never mutate the saved item or an earlier request.
         if current and current[-1].get("role") == "system":
             current[-1] = dict(current[-1])
         provider.add_note(SimpleNamespace(items=current, cfg=agent.cfg), note)
+        if pending is not None:
+            current.append(pending)
     return current
 
 
