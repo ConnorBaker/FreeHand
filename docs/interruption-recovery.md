@@ -87,6 +87,10 @@ pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_
   a durable inbox insert, operator verification, or proof that a model understood the result. Unlike their explicit
   teardown paths, we retain evidence after cancellation; there is no daemon or database.
 - [#687](https://github.com/microsoft/FreeHand/pull/687) [`d4e7ae9`][pr687] is the goal lineage, not job restoration.
+  Local upgrade probes with `d6b7af8` (before `adee946`) exposed goals with no `worker_scope`. On explicit
+  resume, give those goals a private `recovery_scope` for **future** lead usage and receipt delivery, without
+  relabeling session-wide worker totals. Older unscoped records cannot be assigned retroactively. Retest the
+  pre-scope crash and receipt cases in `test_recovery.py` alongside `test_worker_usage.py`.
   [#553](https://github.com/microsoft/FreeHand/pull/553) [`6219d26`][pr553] post-turn hooks aren't a persistence boundary.
 
 ## Cancellation is separate from receipt delivery

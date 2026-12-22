@@ -22,6 +22,8 @@ log, save, update = a.journal, a.save_transcript, a.recovery.update
 
 def journal(kind, **fields):
     log(kind, **fields)
+    if kind == "model_call" and cut == "legacy":
+        os._exit(72)
     if kind == "tool_result" and cut == "journal":
         os._exit(72)
 
@@ -40,7 +42,7 @@ def dispatch(key, **fields):
 
 a.journal, a.save_transcript, a.recovery.update = journal, checkpoint, dispatch
 a.observer = lambda kind, _: os._exit(72) if kind == cut else None
-a.submit("start", goal="test")
+a.submit("start", goal="resume" if cut == "legacy" else "test")
 '''
 
 
@@ -377,5 +379,53 @@ def test_chat_input_override_does_not_acknowledge_work(tmp_path):
         b.submit("next")
         assert "t001_c1: exit 17" in str(server.requests[-1]) and "previous run was stopped" in str(server.requests[-1])
         assert not b.recovery.path.exists()
+    finally:
+        server.close()
+
+
+def test_pre_scope_goal_recovers_lead_budget_after_crash(tmp_path):
+    server = FakeResponses([[say("warm")], [say("interrupted")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a.submit("warm")
+        a.save_goal(dict(objective="old", status="paused", steps=1, tokens_used=150, token_budget=300))
+        crash(h, "legacy")
+        b = start(h)
+        goal = b.read_goal()
+        assert goal["tokens_used"] == 301 and goal["steps"] == 2 and "worker_scope" not in goal
+        with pytest.raises(ValueError, match="Already used 301"):
+            b.submit("again", goal="resume")
+        assert len(server.requests) == 2
+    finally:
+        server.close()
+
+
+def test_pre_scope_goal_keeps_its_receipts_but_still_reports_session_worker_totals(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="exit 19", background=True)], [say("ordinary")],
+                            [call("get_goal", 2)], [say("done"), call("update_goal", 3, status="complete")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a.save_goal(dict(objective="old", status="paused", steps=1))
+
+        def wait(kind, data):
+            if kind == "tool_end":
+                with a._inbox_lock:
+                    assert a._inbox_lock.wait_for(lambda: a._finished, timeout=6)
+
+        a.observer = wait
+        a.submit("resume", goal="resume --steps 1")
+        key = "t001_c1: exit 19"
+        assert key in a.goal_status()
+        start(h).submit("ordinary")
+        assert key not in str(server.requests[1]["input"])
+        b = start(h)
+        b.submit("resume", goal="resume --steps 2")
+        assert key in str(server.requests[2]["input"]) and not b.recovery.path.exists()
+        assert "recovery_scope" not in str(transcript(h))
+        result = next(i["output"] for i in transcript(h) if i.get("type") == "function_call_output"
+                      and i["call_id"] == "call_get_goal_2")
+        assert json.loads(result)["worker_usage"]["scope"] == "session"
     finally:
         server.close()

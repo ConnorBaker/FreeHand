@@ -1214,7 +1214,8 @@ class Agent:
         usage = {k: self.meta[k] for k in _USAGE_KEYS if k in self.meta}
         if self.active_goal:
             snap = self.active_goal.snapshot()
-            usage["goal"] = {k: snap[k] for k in ("worker_scope", "steps", "run_steps", "tokens_used") if k in snap}
+            keys = ("worker_scope", "recovery_scope", "steps", "run_steps", "tokens_used")
+            usage["goal"] = {k: snap[k] for k in keys if k in snap}
         return usage
 
     def _recover_counters(self, meta: dict[str, Any]) -> None:
@@ -2116,15 +2117,15 @@ class Agent:
                 or not isinstance(state.get("criteria", ""), str) or type(state.get("deriving", False)) is not bool
                 or (state.get("deriving") and "criteria" in state)
                 or not isinstance(state.get("status"), str) or type(state.get("steps")) is not int
-                or ("worker_scope" in state and (not isinstance(state["worker_scope"], str)
-                                                or not re.fullmatch("[0-9a-f]{32}", state["worker_scope"])))
+                or any(k in state and (not isinstance(state[k], str) or not re.fullmatch("[0-9a-f]{32}", state[k]))
+                       for k in ("worker_scope", "recovery_scope"))
                 or any(type(state.get(k, 0)) is not int or state.get(k, 0) < 0
                        for k in ("tokens_used", "time_used_seconds", "run_steps"))
                 or any(state.get(k) is not None and (type(state[k]) is not int or state[k] < 1)
                        for k in ("step_budget", "token_budget"))):
             return {}
         usage = self._goal_usage
-        if (usage.get("worker_scope") and usage["worker_scope"] == state.get("worker_scope")
+        if (_goals.recovery_scope(usage) and _goals.recovery_scope(usage) == _goals.recovery_scope(state)
                 and usage["steps"] >= state["steps"] and usage["tokens_used"] >= state.get("tokens_used", 0)):
             state.update(usage)
         return state
@@ -2164,7 +2165,7 @@ class Agent:
                 return "Runtime busy; inspect outstanding work in the owning window."
         live = set(self._background)
         rows = [_recovery.describe(key, op) for key, op in view.operations.items()
-                if key not in live and (not goal or op.get("scope") == goal.get("worker_scope"))]
+                if key not in live and (not goal or op.get("scope") == _goals.recovery_scope(goal))]
         if not rows:
             return ""
         return "Unreported work:\n" + "\n".join(rows[:12]) + (f"\n+{len(rows) - 12} more" if len(rows) > 12 else "")
@@ -2218,7 +2219,7 @@ class Agent:
                         self.save_goal(saved)
                         return "Goal edited · /goal resume to continue"
                     self._resume_locked()
-                    self.recovery.release_scope(self.read_goal().get("worker_scope"))
+                    self.recovery.release_scope(_goals.recovery_scope(self.read_goal()))
                     (self.state_dir / "goal.json").unlink(missing_ok=True)
             except SessionBusy as exc:
                 return str(exc)
@@ -2286,7 +2287,7 @@ class Agent:
         # Close the unsaved tool tail first so it can be validated alongside the provisional prefix.
         self.load_transcript_if_edited(when="mid-turn")
         goal = self.active_goal
-        scope = goal.state.get("worker_scope") if goal and not goal.outcome else None
+        scope = goal.scope if goal and not goal.outcome else None
         self.recovery.interrupt(scope, neutral=self.neutral_stop or not self._interactive)
         self.journal("interrupt", **({"reason": "handoff"} if self._drain_until is not None else {}))
         self.meta["status"] = "running" if self._background else "idle"
@@ -2425,7 +2426,7 @@ class Agent:
                 at = max(self.saved_len, pending_start) if not rollback else len(self.items)
                 candidate = self.items[:at] + list(delivering.values()) + self.items[at:]
             included = set(delivering) if goal else {key for key, item in delivering.items() if item in self.items}
-            scope = goal.state.get("worker_scope") if goal else None
+            scope = goal.scope if goal else None
             recovery_note, receipts = self.recovery.delivery(scope, set(self._background), included)
             if replaced:
                 receipts.clear()  # Chat explicitly replaces the entire message list, including the request note.

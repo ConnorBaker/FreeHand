@@ -99,6 +99,10 @@ def prepare(arg: str, saved: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return state, resume
 
 
+def recovery_scope(state: dict[str, Any]) -> str | None:
+    return state.get("worker_scope") or state.get("recovery_scope")
+
+
 def usage(state: dict[str, Any]) -> str:
     tokens, budget = state.get("tokens_used", 0), state.get("token_budget")
     spent = f"{tokens:,}/{budget:,}" if budget else f"{tokens:,}"
@@ -133,6 +137,10 @@ class Run:
         self.state, self.resumed = prepare(arg, agent.read_goal())
         if not self.resumed:
             self.state["worker_scope"] = uuid.uuid4().hex
+        # Legacy goals keep session-wide worker totals. A separate ID scopes only future recovery.
+        if not recovery_scope(self.state):
+            self.state["recovery_scope"] = uuid.uuid4().hex
+        self.scope = recovery_scope(self.state)
         self.state.update(status="active", reason="")
         self.start = agent.meta["turn"]
         self.started = time.monotonic()
@@ -232,6 +240,7 @@ class Run:
 
     def tool(self, name: str, args: dict[str, Any], *, alone: bool) -> str:
         state = self.snapshot()
+        state.pop("recovery_scope", None)
         if name == "get_goal":
             state["worker_usage"] = workers.usage(self.agent.h, self.agent.meta, state)
             if state.get("token_budget"):
@@ -253,6 +262,7 @@ class Run:
             self.record("active", "", "Goal criteria added · /goal to inspect")
             current = self.snapshot()
             current.pop("worker_scope", None)
+            current.pop("recovery_scope", None)
             return json.dumps(current, ensure_ascii=False)
         if not alone:
             return "Call update_goal alone after inspecting the other results. The goal is still active."
