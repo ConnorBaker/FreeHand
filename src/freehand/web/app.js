@@ -1919,6 +1919,7 @@ function showEvent(ev) {
       closeBlocks();
       add(el("div", "note", "Compacting context…"));
       break;
+    case "goal":
     case "compaction":
       closeBlocks();
       endGroup();
@@ -4753,6 +4754,7 @@ async function send(mode = "steer") {
   }
   view.sending = true;
   view.sentAt = Date.now();
+  const literal = !input.value.startsWith("/") && text.startsWith("/goal");
   const images = view.images, files = view.files;
   let key = draftKey();
   const giveBack = () => {
@@ -4784,8 +4786,20 @@ async function send(mode = "steer") {
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
-    const { result } = await api(at("message"), body);
+    if (literal) body.literal = true;
+    const { result, note, objective } = await api(at("message"), body);
     if (view.session !== sentSession) return;
+    if (result === "edit_goal") {
+      view.sentPics = null;
+      putInInput(`/goal edit ${objective}`);
+      return;
+    }
+    if (result === "notice") {
+      view.sentPics = null;
+      if (images.length || files.length) giveBack();
+      notice(note);
+      return;
+    }
     if (result === "queued") {
       view.sentPics = null;
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a
@@ -4910,6 +4924,7 @@ async function suggest() {
   const before = input.value.slice(0, input.selectionStart);
   if (/^\/[\w-]*$/.test(before)) {
     const word = before.toLowerCase();
+    if (word === "/goal") { hidePopup(); return; }  // Enter on the complete word asks for status
     const items = [...COMMANDS.filter((c) => c[0].startsWith(word)).map(([key, detail, run]) => ({ key, detail, run })),
                    ...view.commands.filter((c) => `/${c.name}`.startsWith(word))
                      .map((c) => ({ key: `/${c.name}`, detail: c.description, message: true }))];

@@ -50,6 +50,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import compaction as _compaction
     from . import transcript as _transcript
     from . import progress as _progress
+    from . import goals as _goals
     from . import shellenv as _shellenv
     from . import osutil as _osutil
     from . import calltrace as _trace
@@ -61,6 +62,7 @@ except ImportError:                    # run as a script (container mode): its o
     import compaction as _compaction  # noqa: E402
     import transcript as _transcript  # noqa: E402
     import progress as _progress  # noqa: E402
+    import goals as _goals  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -772,6 +774,7 @@ class Agent:
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
         self._summary_request: Any = None
+        self.active_goal: _goals.Run | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
         self._cache_t0 = 0.0
@@ -795,6 +798,9 @@ class Agent:
         specs = tool_specs(self.user, interactive=self._interactive)
         if self._interactive and self.user_input is not None:
             specs.append(self.user_input.spec)
+        if self.active_goal:
+            # Reporting after completion cannot start another operation.
+            return [] if self.active_goal.outcome else specs + _goals.TOOLS
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -1115,6 +1121,8 @@ class Agent:
     def save_meta(self) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
         write_json(self.state_dir / "meta.json", self.meta)
+        if self.active_goal and self.active_goal.state["status"] == "active":
+            self.save_goal(self.active_goal.snapshot())
 
     def _recover_turn(self) -> int:
         # A crash can leave an output on disk before the corresponding journal entry or counter update.
@@ -1852,8 +1860,78 @@ class Agent:
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
 
+    def save_goal(self, state: dict[str, Any]) -> None:
+        # Separate from the editable transcript and session metadata copied by /fork.
+        write_json(self.state_dir / "goal.json", state)
+
+    def read_goal(self) -> dict[str, Any]:
+        try:
+            state = read_json(self.state_dir / "goal.json", {})
+        except ValueError:
+            return {}
+        if (not isinstance(state, dict) or not isinstance(state.get("objective"), str)
+                or not isinstance(state.get("status"), str) or type(state.get("steps")) is not int
+                or any(type(state.get(k, 0)) is not int or state.get(k, 0) < 0
+                       for k in ("tokens_used", "time_used_seconds", "run_steps"))
+                or any(state.get(k) is not None and (type(state[k]) is not int or state[k] < 1)
+                       for k in ("step_budget", "token_budget"))):
+            return {}
+        return state
+
+    def goal_status(self) -> str:
+        state = self.read_goal()
+        if state.get("status") in ("active", "checking"):
+            run = self.active_goal
+            if run is not None:
+                state = run.snapshot()
+            else:
+                # An unclean exit can leave a running checkpoint. Don't relaunch it, or claim it is still working.
+                try:
+                    with self._session_lock():
+                        state.update(status="paused", reason="Run ended unexpectedly. /goal resume to continue.")
+                except SessionBusy:
+                    pass
+        return _goals.describe(state)
+
+    def goal_command(self, arg: str, busy: bool, interrupt: Callable[[], None]) -> str | None:
+        """A local answer, or None to start a normal submission with this explicit goal argument."""
+        if arg in ("", "status"):
+            return self.goal_status()
+        if arg == "help":
+            return _goals.HELP
+        if arg == "pause":
+            if self.active_goal is not None:
+                interrupt()
+                return "Pausing goal…"
+            return "No goal running in this window."
+        if busy:
+            return "Stop the current turn first (Esc or /goal pause)."
+        if arg == "clear" or arg == "edit" or arg.startswith("edit "):
+            try:
+                with self._session_lock():
+                    if arg != "clear":
+                        saved = self.read_goal()
+                        if not saved:
+                            return "No goal to edit. Use /goal <objective>."
+                        if arg == "edit":
+                            return "Use /goal edit <revised objective>."
+                        # Editing is local. It neither resets token usage nor authorizes a run while idle.
+                        saved.update(objective=arg[5:].strip(), status="paused", reason="Objective edited.")
+                        self.save_goal(saved)
+                        return "Goal edited · /goal resume to continue"
+                    (self.state_dir / "goal.json").unlink(missing_ok=True)
+            except SessionBusy as exc:
+                return str(exc)
+            return "Goal cleared. Conversation and files unchanged."
+        try:
+            _goals.prepare(arg, self.read_goal())
+        except ValueError as exc:
+            return str(exc)
+        return None
+
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
-               on_cancel: Callable[[], None] | None = None, *, interactive: bool = True) -> tuple[str, str]:
+               on_cancel: Callable[[], None] | None = None, *, interactive: bool = True,
+               goal: str | None = None) -> tuple[str, str]:
         """Add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
@@ -1865,21 +1943,34 @@ class Agent:
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                if goal:
+                    self.active_goal = _goals.Run(self, goal)
+                message = text
+                if self.active_goal:
+                    message += "\n\n" + self.active_goal.instruction()
+                self.items.append(self.provider.user([{"type": "input_text", "text": message}, *(images or [])]))
                 self.journal("user", text=text, images=len(images or []))
+                if self.active_goal:
+                    self.active_goal.begin()
                 self.meta["status"] = "running"
                 self.save_transcript()
                 status, summary = self.run_turn(interactive=interactive)
                 if status == "done":  # A headless follow-up still replies within a resumable session.
                     status = "replied"
+                if self.active_goal:
+                    status, summary = self.active_goal.finish(status, summary)
             except (Cancelled, KeyboardInterrupt):
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
                 # from here after that would put this process's older transcript over that turn's.
                 (on_cancel or self.interrupted)()
                 raise
+            finally:
+                run, self.active_goal = self.active_goal, None
+                if run and run.state["status"] == "active":
+                    run.record("paused", "Run interrupted.", "Goal paused · /goal resume to continue", receipt=True)
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
-            if status == "error":
+            if status == "error" and not goal:
                 self.journal("turn_end", status=status, summary=summary)
             self.save_meta()
             return status, summary
@@ -1908,15 +1999,22 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         self.turn_start_meta = self.meta.copy()
         start_turn = self.meta["turn"]
+        goal = self.active_goal
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
         rollback: tuple[list[dict[str, Any]], bool, int | None] | None = None
-        while True:
-            m = self.meta
-            if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
+
+        def limit() -> tuple[str, str] | None:
+            if self.meta["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if reason := self._budget_stop():
                 return "stopped_max_cost", reason
+            return goal.limit() if goal else None
+
+        while True:
+            m = self.meta
+            if stop := limit():
+                return stop
             self._check_cancel()
             self.load_transcript_if_edited()
             # Older histories and offline edits may still refer to local files. Freeze them before the first send.
@@ -1925,7 +2023,13 @@ class Agent:
                 self.items = frozen
                 self.save_transcript()
             self.flush_notes()
-            for text, images in self.take_pending():
+            # Give queued user input priority. After update_goal, leave it for the next ordinary submission.
+            pending = [] if goal and goal.outcome else self.take_pending()
+            if goal and pending:
+                goal.reset_audit()
+            elif goal and goal.pending:
+                goal.continue_work()
+            for text, images in pending:
                 message = self.provider.user([{"type": "input_text", "text": text}, *images])
                 self.items.append(message)
                 if rollback is not None:  # A message arrived while the forced summary was running.
@@ -1940,6 +2044,8 @@ class Agent:
                     rollback = before
             if reason := self._budget_stop():
                 return "stopped_max_cost", reason
+            if goal and (stop := goal.token_limit()):  # compaction can use the remaining budget
+                return stop
             if progress is not None:
                 note = progress.note()
                 if note:
@@ -2028,6 +2134,8 @@ class Agent:
             self.edited_pending = False      # the API accepted what we sent
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
+                if goal:
+                    goal.reset_audit()
             self.account(resp)
             rollback = None
             if checkpoint is not None:
@@ -2065,6 +2173,8 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
+            outcomes: list[tuple[str, str]] = []
+            reporting = bool(goal and goal.outcome)
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
@@ -2075,6 +2185,18 @@ class Agent:
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
+                if goal and (reporting or name in ("get_goal", "update_goal") or goal.token_limit()):
+                    # Pair even rejected calls. A budget stop or a reporting-only reply cannot run a command.
+                    if reporting:
+                        result = "The goal has ended. No further commands were run."
+                    elif goal.token_limit() and name != "update_goal":
+                        result = "Token budget reached. No further commands were run."
+                    elif result is None:
+                        result = goal.tool(name, args, alone=len(calls) == 1 and resp.get("status") == "completed")
+                    self.journal("goal_tool", tool=name)
+                    self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                    outcomes.append((str(name), "get_goal" if name == "get_goal" else result))
+                    continue
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
@@ -2095,6 +2217,9 @@ class Agent:
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
+                if goal:
+                    command = args.get("command", name) if isinstance(args, dict) else name
+                    outcomes.append((str(command), result))
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
@@ -2105,6 +2230,19 @@ class Agent:
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
+            if goal:
+                self._check_cancel()
+                if goal.outcome:
+                    # Like Codex, allow a final report after update_goal, unless it was already provided or
+                    # would exceed a limit. Never continue a goal that has been explicitly ended.
+                    if reporting or reply.strip() or goal.outcome[0] != "complete" or limit():
+                        return "replied", reply
+                    continue
+                if goal.stalled(reply, outcomes):
+                    return "stopped_goal_stalled", "No progress: the same result repeated three times"
+                if not calls and resp.get("status") != "incomplete":
+                    goal.pending = True
+                continue
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
                 return ("replied" if interactive else "done"), reply
