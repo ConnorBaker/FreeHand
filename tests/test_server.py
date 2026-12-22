@@ -1189,6 +1189,20 @@ def test_a_stopped_turn_read_back_ends_when_it_was_stopped(tmp_path):
     assert events[-2]["status"] == "stopped"             # stopped by the person, not "no result"
 
 
+@pytest.mark.parametrize("code,stop,timeout,expected", [(-15, True, False, "stopped"), (0, True, False, "stopped"),
+                                                     (-9, True, True, "killed after 1.0s"),
+                                                     (19, False, False, "exit 19 · 1.0s")])
+def test_replay_distinguishes_a_stop_request_from_a_timeout_or_failure(tmp_path, code, stop, timeout, expected):
+    output = tmp_path / "out"
+    output.write_text("$ wait\npartial output\n")
+    records = [{"kind": "tool_call", "tool": "bash", "args": json.dumps({"command": "wait"})},
+               {"kind": "tool_result", "tool": "bash", "exit_code": code, "output": str(output),
+                "stop_requested": stop, "killed": timeout, "duration_s": 1.0, "ts": 2.0}]
+    tool, = control.history(tmp_path, records)
+    assert tool["status"] == expected and not tool["ok"]
+    assert tool["at"] == 2.0 and tool["output"] == "partial output"
+
+
 def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends(tmp_path, client, monkeypatch):
     # The page used to send it, get "This waits until the model is done" and show nothing: the choice was lost.
     from fake_providers import FakeAnthropic, text

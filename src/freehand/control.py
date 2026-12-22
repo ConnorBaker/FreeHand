@@ -250,6 +250,8 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                 entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
                                      else f"exit {r.get('exit_code')} · {took}"))
+                if r.get("stop_requested") and not r.get("killed"):
+                    entry.update(ok=False, status="stopped")  # keep the output even when Esc stopped the command
             elif k == "request_user_input" and r:
                 entry["status"], entry["output"] = questions.receipt(r["result"])
             elif not r:

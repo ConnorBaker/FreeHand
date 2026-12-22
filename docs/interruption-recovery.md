@@ -83,7 +83,8 @@ out of the saved transcript: otherwise their raw output reappears on an unrelate
 the candidate request. Local pagination and override probes extend #607: an empty retry repeats the old page,
 and Chat `request_extra.messages` replaces the entire input. Neither delivers any newly pending operation.
 Do not accept a terminal goal decision with unseen eligible receipts. Only live jobs can wake a wait; further
-pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_background.py`, `tests/test_compaction.py`.
+pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_background.py`,
+`tests/test_compaction.py`.
 
 - [OpenCode restart](https://github.com/anomalyco/opencode/blob/46db28b5d5f52f716df07a5317c456473411ad2a/packages/core/src/session/execution/restart.ts#L254-L299)
   and [Ply notifications](https://github.com/theolundqvist/ply/blob/d98c5cc6748cd4f47c8b9680e8c3465aa5d7ad66/src/jobs.rs#L100-L137)
@@ -127,6 +128,10 @@ pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_
 - [#751](https://github.com/microsoft/FreeHand/pull/751) [`db839cd`][pr751] inspired recent exits. Use the same local `/ps`
   in terminal and browser, and list goal-associated receipts in `/goal`. A bounded journal tail is a view, not the
   source of truth for pending work. Do not intercept macro expansions as job commands.
+- Recheck replay as well as live stops when integrating #414 or #751. A stopped Bash command may now have
+  both a stop request and a journaled exit code. Browser history must keep its output and show `stopped` as
+  the terminal does, without relabeling timeouts or ordinary failures. Run the replay cases in `test_server.py`
+  and `test_web_e2e_a_command_stopped_by_the_person_reads_stopped_not_failed` in Chromium.
 - [Codex markers](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/core/src/tasks/mod.rs#L99-L149)
   suggested distinguishing a stop from a person interrupting the conversation. Our marker and bounded receipt list
   are request-local and survive restart separately from editable context. Test `tests/test_goals.py`, `test_recovery.py`
