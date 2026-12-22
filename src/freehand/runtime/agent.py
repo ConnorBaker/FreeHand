@@ -51,6 +51,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import transcript as _transcript
     from . import progress as _progress
     from . import goals as _goals
+    from . import workers as _workers
     from . import shellenv as _shellenv
     from . import osutil as _osutil
     from . import calltrace as _trace
@@ -63,6 +64,7 @@ except ImportError:                    # run as a script (container mode): its o
     import transcript as _transcript  # noqa: E402
     import progress as _progress  # noqa: E402
     import goals as _goals  # noqa: E402
+    import workers as _workers  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -1506,6 +1508,7 @@ class Agent:
         m["cached_tokens"] += cached
         m["cache_write_tokens"] = m.get("cache_write_tokens", 0) + written
         m["output_tokens"] += out
+        _workers.account(m, inp - cached + out)
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
         if keepalive:
@@ -1673,6 +1676,9 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        env.pop(_workers.GOAL_ENV, None)  # a worker must not pass its parent's scope to a further subprocess
+        if self.active_goal and (scope := self.active_goal.state.get("worker_scope")):
+            env[_workers.GOAL_ENV] = scope
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
@@ -1966,6 +1972,8 @@ class Agent:
                 or not isinstance(state.get("criteria", ""), str) or type(state.get("deriving", False)) is not bool
                 or (state.get("deriving") and "criteria" in state)
                 or not isinstance(state.get("status"), str) or type(state.get("steps")) is not int
+                or ("worker_scope" in state and (not isinstance(state["worker_scope"], str)
+                                                or not re.fullmatch("[0-9a-f]{32}", state["worker_scope"])))
                 or any(type(state.get(k, 0)) is not int or state.get(k, 0) < 0
                        for k in ("tokens_used", "time_used_seconds", "run_steps"))
                 or any(state.get(k) is not None and (type(state[k]) is not int or state[k] < 1)
@@ -1986,7 +1994,10 @@ class Agent:
                         state.update(status="paused", reason="Run ended unexpectedly. /goal resume to continue.")
                 except SessionBusy:
                     pass
-        return _goals.describe(state)
+        return _goals.describe(state) + ("\n" + self.worker_summary(state) if state else "")
+
+    def worker_summary(self, state: dict[str, Any] | None = None) -> str:
+        return _workers.describe(_workers.usage(self.h, self.meta, state))
 
     def goal_command(self, arg: str, busy: bool, interrupt: Callable[[], None]) -> str | None:
         """A local answer, or None to start a normal submission with this explicit goal argument."""
@@ -2095,6 +2106,9 @@ class Agent:
                 self.load_prompt()
         # Keep session-wide turn numbers while giving each run its own loop budget.
         self.turn_start_meta = self.meta.copy()
+        _workers.begin(self.h, self.meta, interactive)
+        if self.meta.get("parent_goal"):
+            self.save_meta()  # visible during the first model call, before it reports any usage
         start_turn = self.meta["turn"]
         waiting = False
         try:

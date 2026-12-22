@@ -622,8 +622,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
         d = session.create(cwd, interactive=False, overrides=overrides)
-        if chosen:
-            _record_parent(d, chosen["name"])
+        if chosen or os.environ.get("FREEHAND_SESSION"):
+            _record_parent(d, chosen["name"] if chosen else None)
         runner = runtime.Agent(d)
         runner.load_config()
         problem = session.credentials_problem(runner.cfg)
@@ -649,14 +649,15 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-def _record_parent(d: Path, name: str) -> None:
+def _record_parent(d: Path, name: str | None) -> None:
     """Mark a child session with the session that started it (the bash tool sets $FREEHAND_SESSION) and its agent."""
     f = d / "session.json"
     data = json.loads(f.read_text(encoding="utf-8"))
     parent = Path(os.environ.get("FREEHAND_SESSION", "")).name
     if parent:
         data["parent_session"] = parent
-    data["agent"] = name
+    if name:
+        data["agent"] = name
     f.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
 
 

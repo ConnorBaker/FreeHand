@@ -182,6 +182,17 @@ model calls, so the last response can exceed it. `--steps` caps worker iteration
 options retain the previous budgets on resume; `unlimited` explicitly removes a budget. `/goal` shows usage and
 active time, excluding idle time and other turns. No background service keeps working after you quit.
 
+`/goal` and `get_goal` report lead, worker and combined uncached input plus output, including direct worker
+session and active counts. The lead budget does **not** include workers. Each new goal tracks only the usage
+its headless workers report while working for it, even when resuming an older worker. `/usage` in the terminal
+shows lifetime session totals instead; goals created before this accounting existed also show that explicitly
+labelled session total rather than guessing which goal a child served. These local counts are not plan limits.
+
+The totals read saved metadata on demand, not on every model call. They include direct named and plain `-p`
+children in the same Freehand home, not grandchildren, other homes or deleted sessions. Children retain their
+original parent. Use the same build for workers: older workers cannot report goal-specific usage. Running calls
+may not have reported tokens yet. An unavailable counter makes the displayed total incomplete.
+
 With pending background Bash work a plain reply waits without polling the model. A completion or new message
 wakes the session. Inspect the results before ending the goal. Pausing or interrupting a goal stops its managed
 jobs and prevents later wakeups; check for partial effects before resuming. Detached jobs launched outside the

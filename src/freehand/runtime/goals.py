@@ -5,7 +5,13 @@ import hashlib
 import json
 import re
 import time
+import uuid
 from typing import Any
+
+try:
+    from . import workers
+except ImportError:  # standalone runtime
+    import workers  # noqa: E402
 
 HELP = ("/goal <objective> starts work. /goal shows status, time and tokens. /goal edit revises the objective. "
         "Use /goal --derive <request> or Create a goal: <request> for agent-defined checks. "
@@ -26,7 +32,7 @@ CREATE = {
 }
 TOOLS = [
     {"type": "function", "name": "get_goal",
-     "description": "Read the full session goal, status, active time, usage and optional budgets.",
+     "description": "Read the goal, time, lead budget and direct worker usage. Worker tokens are separate.",
      "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
     {"type": "function", "name": "update_goal",
      "description": ("End this goal only after auditing the full objective. Use complete only with current evidence "
@@ -125,6 +131,8 @@ class Run:
     def __init__(self, agent: Any, arg: str) -> None:
         self.agent = agent
         self.state, self.resumed = prepare(arg, agent.read_goal())
+        if not self.resumed:
+            self.state["worker_scope"] = uuid.uuid4().hex
         self.state.update(status="active", reason="")
         self.start = agent.meta["turn"]
         self.started = time.monotonic()
@@ -139,8 +147,7 @@ class Run:
         self.last = b""
 
     def token_count(self) -> int:
-        m = self.agent.meta
-        return m["input_tokens"] - m["cached_tokens"] + m["output_tokens"]
+        return workers.tokens(self.agent.meta)
 
     def snapshot(self) -> dict[str, Any]:
         steps = self.agent.meta["turn"] - self.start
@@ -226,8 +233,10 @@ class Run:
     def tool(self, name: str, args: dict[str, Any], *, alone: bool) -> str:
         state = self.snapshot()
         if name == "get_goal":
+            state["worker_usage"] = workers.usage(self.agent.h, self.agent.meta, state)
             if state.get("token_budget"):
                 state["remaining_tokens"] = max(0, state["token_budget"] - state["tokens_used"])
+            state.pop("worker_scope", None)
             return json.dumps(state, ensure_ascii=False)
         if name == "create_goal":
             if not state.get("deriving"):
@@ -242,7 +251,9 @@ class Run:
             self.state["criteria"] = checks.strip()
             self.reset_audit()
             self.record("active", "", "Goal criteria added · /goal to inspect")
-            return json.dumps(self.snapshot(), ensure_ascii=False)
+            current = self.snapshot()
+            current.pop("worker_scope", None)
+            return json.dumps(current, ensure_ascii=False)
         if not alone:
             return "Call update_goal alone after inspecting the other results. The goal is still active."
         status = args.get("status")
@@ -264,6 +275,7 @@ class Run:
         # A lost connection during the optional final report must not undo an accepted update.
         self.state.update(status=status, reason=self.outcome[1])
         self.agent.save_goal(self.snapshot())
+        state.pop("worker_scope", None)
         return json.dumps({**state, "status": status, "reason": self.outcome[1],
                            "next": "Report the result to the user. No further work or tool calls."}, ensure_ascii=False)
 
