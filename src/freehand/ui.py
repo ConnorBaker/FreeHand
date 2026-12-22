@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -3738,20 +3739,41 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if json_out is not None:
         renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                        "version": __version__, "resumed": message is not None})
-    tidied: list[bool] = []
+    signals: list[int] = []
+    previous = {}
+    wake = threading.Event()
+
+    def request_stop(sig, frame):
+        # Python handlers can interrupt Popen or code holding the agent's locks. Do cleanup off the signal stack.
+        if not signals:
+            signals.append(sig)
+            wake.set()
+
+    def cancel() -> None:
+        wake.wait()
+        if signals:
+            agent.cancel()
+
+    def reason() -> str:
+        return f"interrupted by {signal.Signals(signals[0]).name}" if signals else "interrupted by the user"
 
     def stopped() -> None:
         # For a message, submit() runs this while it holds the session lock, so the save cannot land in a turn
         # another process started on this session after the lock was let go.
-        tidied.append(True)
         renderer.settle(finished=False)
         renderer.close_line()
         agent.interrupted()
-        agent.finish("interrupted", "interrupted by the user")
+        agent.finish("interrupted", reason())
 
+    watcher = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            watcher = threading.Thread(target=cancel, daemon=True)
+            watcher.start()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous[sig] = signal.signal(sig, request_stop)
         if message is None:
-            rc = agent.run()
+            rc = agent.run(on_cancel=stopped)
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
@@ -3767,12 +3789,19 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
+            status, summary = agent.submit(message, on_cancel=stopped, interactive=False, clear_cancel=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
-    except KeyboardInterrupt:
-        if not tidied:
-            stopped()
-        return 130, ""
+    except (Cancelled, KeyboardInterrupt):
+        if json_out is not None:
+            renderer.emit({"type": "result", "status": "interrupted", "summary": reason(),
+                           "session": str(session_dir)})
+        return 128 + (signals[0] if signals else signal.SIGINT), ""
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        wake.set()
+        if watcher is not None:
+            watcher.join(timeout=2)
     renderer.settle()
     renderer.close_line()
     meta = agent.meta

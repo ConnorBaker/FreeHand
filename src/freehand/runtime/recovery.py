@@ -218,5 +218,9 @@ def describe(key: str, op: dict[str, Any]) -> str:
         status = f"exit {code}" if code >= 0 else f"signal {-code}; partial effects possible"
         if op.get("killed"):
             status += " (timeout)"
+    if op.get("stop_requested"):
+        status += "; stop requested"
+    if op.get("cleanup_unverified"):
+        status += "; descendant cleanup unverified"
     path = f" · log/outputs/{key}.txt" if "header" in op else ""
     return f"{key}: {status}{path}"

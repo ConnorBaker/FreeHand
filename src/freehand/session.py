@@ -808,6 +808,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
     meta.pop("parent_goal", None)
+    meta.pop("parent_operation", None)
     meta.pop("worker_tokens_by_goal", None)
     _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy

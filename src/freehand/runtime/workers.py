@@ -14,6 +14,7 @@ except ImportError:  # Windows has no session flock.
 
 
 GOAL_ENV = "FREEHAND_PARENT_GOAL"
+OPERATION_ENV = "FREEHAND_PARENT_OPERATION"
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -30,10 +31,16 @@ def begin(directory: Path, meta: dict[str, Any], interactive: bool) -> None:
     """A resumed child keeps its original parent, but each headless invocation may serve a different goal."""
     meta.pop("parent_goal", None)
     scope = os.environ.get(GOAL_ENV, "")
-    if interactive or not re.fullmatch("[0-9a-f]{32}", scope):
+    meta.pop("parent_operation", None)
+    if interactive:
         return
     parent = Path(os.environ.get("FREEHAND_SESSION", ""))
     if parent.parent != directory.parent or _read(directory / "session.json").get("parent_session") != parent.name:
+        return
+    operation = os.environ.get(OPERATION_ENV, "")
+    if re.fullmatch("[0-9a-f]{32}", operation):
+        meta["parent_operation"] = operation
+    if not re.fullmatch("[0-9a-f]{32}", scope):
         return
     by_goal = meta.setdefault("worker_tokens_by_goal", {})
     if isinstance(by_goal, dict):
@@ -102,8 +109,11 @@ def usage(parent: Path, meta: dict[str, Any], goal: dict[str, Any] | None = None
                 continue
             result["sessions"] += 1
             result["worker_tokens"] += amount
-            if (not scope or data.get("parent_goal") == scope) and _running(state, data):
-                result["active"] += 1
+            if (not scope or data.get("parent_goal") == scope) and data.get("status") == "running":
+                if _running(state, data):
+                    result["active"] += 1
+                elif data.get("parent_operation"):
+                    result["unavailable"] += 1  # the owner died without final accounting
     except OSError:
         result["unavailable"] += 1
     result["combined_tokens"] += result["worker_tokens"]

@@ -54,3 +54,21 @@ to the session. See `tests/test_recovery.py`, `tests/test_background.py`, `tests
   teardown paths, we retain evidence after cancellation; there is no daemon or database.
 - [#687](https://github.com/microsoft/FreeHand/pull/687) `d4e7ae9` is the goal lineage, not job restoration.
   [#553](https://github.com/microsoft/FreeHand/pull/553) `6219d26` post-turn hooks aren't a persistence boundary.
+
+## Cancellation is separate from receipt delivery
+
+- [#414](https://github.com/microsoft/FreeHand/pull/414) `1824bda` and
+  [#617](https://github.com/microsoft/FreeHand/pull/617) `eab472b` informed CLI shutdown and final JSON. In the
+  tested PR heads a separate session or nested `timeout` process could still write after direct SIGTERM. Use one
+  cancellation path for both kinds of Bash, including the Bash owned by a linked worker. A signal wakes a helper;
+  it must not re-enter agent locks on the main thread. Finish the interrupted turn while the session is still owned.
+- [Claude Code's documented scope](https://code.claude.com/docs/en/interactive-mode#background-bash-commands)
+  inspired the Linux nested-group and `setsid` gate tests. `runtime/processes.py` is a local implementation:
+  snapshot ancestry and session membership of the live `Popen`, verify start times, use pidfds where available,
+  request TERM then escalate. Do not scan the environment, signal a recorded PID on restart, or assume a parent's
+  exit proves all work stopped. The operation ID associates workers with a launch, not authority to signal a PID.
+- This is best effort. Processes that escaped before enumeration, fork races, inaccessible descendants, external
+  build services and remote work cannot be guaranteed contained. Other platforms have group-only fallback. For
+  supervised runs a [systemd unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=)
+  remains a stronger boundary. Active worker counts describe session locks, **not** a process census.
+  Keep `tests/test_worker_stop.py`, `tests/test_worker_usage.py`, `tests/test_stop_under_lock.py`.

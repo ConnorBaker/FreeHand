@@ -53,6 +53,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import goals as _goals
     from . import workers as _workers
     from . import recovery as _recovery
+    from . import processes as _processes
     from . import shellenv as _shellenv
     from . import osutil as _osutil
     from . import calltrace as _trace
@@ -67,6 +68,7 @@ except ImportError:                    # run as a script (container mode): its o
     import goals as _goals  # noqa: E402
     import workers as _workers  # noqa: E402
     import recovery as _recovery  # noqa: E402
+    import processes as _processes  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -824,6 +826,8 @@ class Agent:
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
         self._journal_lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._stopping: dict[subprocess.Popen, bool] = {}
         self._output_turn = 0
         self.recovery = _recovery.Recovery(root, write_json)
         self._goal_usage: dict[str, Any] = {}
@@ -883,7 +887,7 @@ class Agent:
         with self._inbox_lock:
             self._inbox_lock.notify()
         if proc is not None:
-            _osutil.kill_tree(proc)
+            self._kill_bash(proc)
         if abort is not None:
             try:
                 abort()
@@ -1750,6 +1754,9 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        env.pop(_workers.OPERATION_ENV, None)
+        if op := self.recovery.operations.get(outfile.stem):
+            env[_workers.OPERATION_ENV] = op["id"]
         env.pop(_workers.GOAL_ENV, None)  # a worker must not pass its parent's scope to a further subprocess
         if self.active_goal and (scope := self.active_goal.state.get("worker_scope")):
             env[_workers.GOAL_ENV] = scope
@@ -1766,6 +1773,7 @@ class Agent:
         with open(outfile, "xb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
+            self._check_cancel()
             self.recovery.update(outfile.stem, state="dispatching", position=self.journal_position(),
                                  background=background, timeout=timeout, header=f.tell())
             argv = [shell, "-lc", cmd]
@@ -1823,22 +1831,18 @@ class Agent:
             job = self._background.get(key)
             if job is None or job.process.poll() is not None:
                 return False
-            self._kill_bash(job.process, signal.SIGTERM)
-            return True
+        self._kill_bash(job.process)
+        return True
 
-    @staticmethod
-    def _kill_bash(p: subprocess.Popen, sig: int = signal.SIGKILL) -> None:
-        # Bash starts a new session. On Linux, timeout can create another process group inside it.
-        if sys.platform == "linux":
-            for name in os.listdir("/proc"):
-                if not name.isdigit():
-                    continue
-                pid = int(name)
-                with contextlib.suppress(ProcessLookupError):
-                    if pid != p.pid and os.getsid(pid) == p.pid and os.getpgid(pid) == pid:
-                        os.killpg(pid, sig)
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(p.pid, sig)
+    def _kill_bash(self, p: subprocess.Popen) -> None:
+        # Don't hold either agent lock while a child handles TERM or a watcher posts its final receipt.
+        with self._cleanup_lock:
+            if p.poll() is not None:
+                return
+            stopped = self._stopping[p] = _processes.terminate(p)
+        if not stopped:
+            self.journal("cleanup_unverified", pid=p.pid)
+            self.log("Command stopped or stopping; descendant cleanup could not be verified.")
 
     def _wait_bash(self, p: subprocess.Popen, timeout: int | None, cmd: str, outfile: Path, t1: float,
                    background: bool = False) -> str:
@@ -1848,14 +1852,14 @@ class Agent:
         except KeyboardInterrupt:
             self._kill_bash(p)
             rc = p.wait()
-            self._record_exit(outfile, rc, now() - t1, False, background)
+            self._record_exit(p, outfile, rc, now() - t1, False, background)
             raise
         except subprocess.TimeoutExpired:
             killed = True
             self._kill_bash(p)
             rc = p.wait()
         dur = now() - t1
-        self._record_exit(outfile, rc, dur, killed, background)
+        self._record_exit(p, outfile, rc, dur, killed, background)
         if not background:
             self._check_cancel()
         if self.post_bash_hook:
@@ -1865,8 +1869,13 @@ class Agent:
                 pass
         return self._bash_output(outfile, len(f"$ {cmd}\n".encode()), rc, dur, timeout if killed else None)
 
-    def _record_exit(self, path: Path, rc: int, dur: float, killed: bool, background: bool) -> None:
+    def _record_exit(self, p: subprocess.Popen, path: Path, rc: int, dur: float, killed: bool,
+                     background: bool) -> None:
+        with self._cleanup_lock:
+            stopped = self._stopping.pop(p, None)
         op = self.recovery.operations.get(path.stem, {})
+        if stopped is not None:
+            self.recovery.update(path.stem, stop_requested=True, cleanup_unverified=not stopped)
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
                      operation=op.get("id"), output=str(path), **({"background_id": path.stem} if background else {}))
         self.recovery.terminal(path.stem, rc, round(dur, 1), killed)
@@ -1894,6 +1903,8 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if timeout else f"[exit {rc}, {dur:.1f}s]"
+        if self.recovery.operations.get(outfile.stem, {}).get("cleanup_unverified"):
+            tail += "\n[descendant cleanup unverified]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
@@ -2028,7 +2039,7 @@ class Agent:
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         return resumed
 
-    def run(self) -> int:
+    def run(self, on_cancel: Callable[[], None] | None = None) -> int:
         """Headless: work on task.md until the model replies with no tool calls or pending background jobs,
         or a stop condition is reached."""
         with self._session_lock():
@@ -2045,6 +2056,10 @@ class Agent:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             try:
                 status, summary = self.run_turn(interactive=False)
+            except (KeyboardInterrupt, Cancelled):
+                if on_cancel is not None:
+                    on_cancel()
+                raise
             except Exception:
                 # Never save a stale copy in main() after releasing ownership.
                 self.meta.update(status="error", crashes=self.meta["crashes"] + 1,
