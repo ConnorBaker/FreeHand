@@ -297,6 +297,9 @@ class Controller:
         self.seq = 0
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
         self.titling = False
+        self._title_thread: threading.Thread | None = None
+        self._title_agent: Agent | None = None
+        self._title_cancelled = False
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         self._reply_start = 0                             # journal offset before the current call
@@ -732,9 +735,20 @@ class Controller:
 
     def name(self) -> None:
         """The session's name, from its first exchange, when the person has not given it one."""
-        title = session.auto_title(self.dir)
-        if title:
-            self.emit({"type": "title", "title": title})
+        def register(agent: Agent) -> bool:
+            with self.lock:
+                if self._title_cancelled:
+                    return False
+                self._title_agent = agent
+                return True
+
+        try:
+            title = session.auto_title(self.dir, register=register)
+            if title:
+                self.emit({"type": "title", "title": title})
+        finally:
+            with self.lock:
+                self._title_agent = None
 
     def asked(self) -> list[dict[str, Any]]:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
@@ -787,19 +801,27 @@ class Controller:
         self.mine()
         self.busy = False
         self.stopping = False
-        if self.deferred:
-            # A failed turn must not silently discard the follow-ups it never started.
-            self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
-                       "images": [{"name": name, "data": base64.b64encode(data).decode("ascii"),
-                                   "url": (image_part(data) or {}).get("image_url")}
-                                  for _, images in self.deferred for name, data in images]})
+        # Even a successful turn can be stopped at turn_end before its late steers become
+        # another turn. Take both queues under the send lock, exactly once, including images.
+        stopped, self._interrupted_event = self._interrupted_event, None
+        pending = self.agent.take_pending()
+        returned = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
+                    for _, parts in pending for p in parts]
+        returned.extend({"name": name, "data": base64.b64encode(data).decode("ascii"),
+                         "url": (image_part(data) or {}).get("image_url")}
+                        for _, images in self.deferred for name, data in images)
+        if stopped is not None:
+            # Shared ! output is not_sent too, but only typed messages go back into the input.
+            stopped.update(not_sent=[text for text, _ in pending + self.deferred],
+                           give_back=list(self.queued), returned_images=returned)
+        elif self.queued:
+            self.emit({"type": "returned", "texts": list(self.queued), "images": returned})
         self.queued.clear()
         self.waiting.clear()
         self.deferred.clear()
         problem = self.apply_pending()
         state = self.state()
         # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
-        stopped, self._interrupted_event = self._interrupted_event, None
         if stopped is not None:
             self.emit({**stopped, "state": state})
         self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
@@ -891,24 +913,15 @@ class Controller:
                                                 on_cancel=stopped, **({"goal": goal} if goal else {}))
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
-            pending = self.agent.take_pending()
-            with self.lock:
-                deferred, self.deferred = self.deferred, []
-            pending += [(text, [p for _, data in images if (p := image_part(data))]) for text, images in deferred]
-            dropped = [text for text, _ in pending]
-            returned_images = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
-                               for _, parts in pending for p in parts]
             # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
             if ready.is_set() and self.agent.meta["tool_calls"] > tools_before:
                 self.report_changes(snap.get("commit"))
             else:
                 finish_text()
-            # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
             paused = goal and self.agent.read_goal().get("status") == "paused"
             summary = "Goal paused · /goal resume to continue" if paused else ""
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": summary,
-                                       "not_sent": dropped, "give_back": list(self.queued),
-                                       "returned_images": returned_images, "kept": bool(kept)}
+                                       "kept": bool(kept)}
             return False
         except SessionBusy:
             ready.wait()
@@ -936,8 +949,11 @@ class Controller:
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():
-            self.titling = True                           # one try per session opened: a failed one is not repeated
-            threading.Thread(target=self.name, name="freehand-title", daemon=True).start()
+            with self.lock:
+                if not self.stopping:
+                    self.titling = True  # one attempt per session opened
+                    self._title_thread = threading.Thread(target=self.name, name="freehand-title", daemon=True)
+                    self._title_thread.start()
         return status in ("replied", "done")
 
     def report_changes(self, commit: str | None) -> None:
@@ -967,26 +983,37 @@ class Controller:
         """Planned owner transfer. True only once the original turn has given up its session lock.
 
         The grace period bounds draining, not synchronous cleanup. Do not start a replacement if we time out.
+        This release check is not a successful-save receipt; check turn_end for persistence errors.
         """
         if not math.isfinite(grace_s) or not 0 <= grace_s <= 3600:
             raise ValueError("handoff grace must be between 0 and 3600 seconds")
         with self.lock:
-            worker = self.worker
-            if not self.busy:
-                return not self.locked_elsewhere()
-            if not worker or worker is threading.current_thread() or not worker.is_alive():
+            worker, title = self.worker, self._title_thread
+            active = self.busy
+            if active and (not worker or worker is threading.current_thread() or not worker.is_alive()):
                 return False
-            self.stopping = True
-            self.agent.handoff(grace_s)
-        self.emit({"type": "stopping"})
-        worker.join(grace_s)
-        if worker.is_alive():
-            with self.lock:
-                if self.worker is worker and self.busy:
-                    self.agent.cancel()  # escalate a foreground command still waiting at the deadline
-            worker.join(3)
+            if title is threading.current_thread():
+                return False
+            if title:
+                self._title_cancelled = True  # also closes the gap before the title agent registers
+                if self._title_agent:
+                    self._title_agent.cancel()
+            if active:
+                self.stopping = True
+                self.agent.handoff(grace_s)
+        if active and worker:
+            self.emit({"type": "stopping"})
+            worker.join(grace_s)
+            if worker.is_alive():
+                with self.lock:
+                    if self.worker is worker and self.busy:
+                        self.agent.cancel()  # escalate a foreground command still waiting at the deadline
+                worker.join(3)
+        if title:
+            title.join(3)
         with self.lock:
-            return self.worker is worker and not worker.is_alive() and not self.busy and not self.locked_elsewhere()
+            return (self.worker is worker and not self.busy and not (worker and worker.is_alive())
+                    and not (title and title.is_alive()) and not self.locked_elsewhere())
 
     def interrupt(self) -> None:
         with self.lock:

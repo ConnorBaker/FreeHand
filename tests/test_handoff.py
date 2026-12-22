@@ -119,3 +119,70 @@ def test_stop_keeps_a_provisional_transcript_edit(tmp_path, setup, background, d
     assert "edited prefix" in str(server.requests[n]["input"])
     if drain:
         assert "t001_c1: exit 0" in str(server.requests[n]["input"])
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_stop_at_turn_end_returns_steering_and_deferred_input_once(setup, monkeypatch, handoff):
+    c, server = setup
+    monkeypatch.setattr(session, "auto_titles", lambda: True)
+    held, release = threading.Event(), threading.Event()
+    events = []
+
+    def listen(event):
+        events.append(event)
+        if event["type"] == "turn_end":
+            held.set()
+            release.wait(8)
+
+    server.script = [[say("first")], [say("second")]]
+    c.listeners.append(listen)
+    c.send("question")
+    try:
+        assert held.wait(6)
+        image = b"\x89PNG\r\n\x1a\nsteer"
+        assert c.send("old steer", [("look.png", image)]) == "queued"
+        assert c.send("deferred", mode="queue") == "queued"
+        if handoff:
+            results = []
+            t = threading.Thread(target=lambda: results.append(c.handoff(4)))
+            t.start()
+            wait_until(lambda: c.stopping, timeout=3, what="handoff cutoff")
+        else:
+            c.interrupt()
+    finally:
+        release.set()
+    if handoff:
+        t.join(7)
+        assert results == [True]
+    c.worker.join(6)
+    returned, = [event for event in events if event["type"] == "returned"]
+    assert returned["texts"] == ["old steer", "deferred"]
+    assert returned["images"][0]["url"] == control.image_part(image)["image_url"]
+    assert not c.agent.take_pending() and not c.queued and not c.waiting
+    assert len(server.requests) == 1 and not c.titling
+    monkeypatch.setattr(session, "auto_titles", lambda: False)
+    c.send("unrelated")
+    c.worker.join(6)
+    assert len(server.requests) == 2 and "old steer" not in str(server.requests[1]["input"])
+
+
+def test_idle_handoff_cancels_an_already_started_title_request(setup, monkeypatch):
+    c, server = setup
+    monkeypatch.setattr(session, "auto_titles", lambda: True)
+    started, release = threading.Event(), threading.Event()
+
+    def title(request):
+        started.set()
+        release.wait(8)
+        return [say("too late")]
+
+    server.script = [[say("answer")], title]
+    c.send("question")
+    try:
+        assert started.wait(6)
+        c.worker.join(5)
+        assert not c.busy and c.handoff(0)
+        assert not c._title_thread.is_alive()
+        assert not json.loads((c.dir / "session.json").read_text()).get("title")
+    finally:
+        release.set()

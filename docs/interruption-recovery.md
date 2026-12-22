@@ -123,12 +123,17 @@ pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_
 already dispatched commands a shared monotonic deadline. It waits for the controller thread, escalating to normal
 stop at the deadline. The grace is not a deadline on cleanup itself. A false return means **do not take over**:
 a caller must check ownership again, never infer permission to continue. A true return is not a reservation: the
-next submission must still acquire the session lock. No automatic resume or live process reattachment. Use
+next submission must still acquire the session lock. It is also not a successful-save receipt: check `turn_end`
+for errors. Local fault injection found that a failed pause write can leave `active` on disk despite release.
+The new owner still needs explicit resume. No automatic resume or live process reattachment. Use
 `Controller.interrupt()` for immediate stop, even during a drain. No existing controller script is rewritten.
 
 This distinction is informed by the [Agents SDK turn boundary](https://github.com/openai/openai-agents-python/blob/afd5c58032ff4baa48659ec278f1eeea20e94c4b/src/agents/run_internal/run_loop.py#L1799-L1819),
 not an implementation of `after_turn`: even the next tool of the same response must not start. Retest with
-`tests/test_handoff.py` before changing admission, goal pause, or controller queue handling.
+`tests/test_handoff.py` before changing admission, goal pause, or controller queue handling. Local `turn_end`
+interleavings found two admission gaps: collect unsent steering and deferred input together at idle, including
+attachments, and close title admission under the same controller lock. Stop an outstanding title request even
+when the main turn has already finished. Check `tests/test_server.py` for ordinary title and queue behavior.
 
 [pr414]: https://github.com/microsoft/FreeHand/commit/1824bdab7594e9a98b3fd6c0daab3b0b2f6f85c5
 [pr456]: https://github.com/microsoft/FreeHand/commit/5a7e23bbab195eae33db0fe28cea5fb13d8730d8
