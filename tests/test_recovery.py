@@ -26,6 +26,9 @@ def journal(kind, **fields):
         os._exit(72)
 
 def checkpoint(*args, **kwargs):
+    if a.recovery.batch and cut == "before_copy":
+        save(good=False)
+        os._exit(72)
     save(*args, **kwargs)
     if a.recovery.batch and cut == "transcript":
         os._exit(72)
@@ -251,5 +254,54 @@ def test_empty_retry_cannot_acknowledge_the_next_page(tmp_path):
         assert set(a.recovery.operations) == {"t001_c13"}
         start(h).submit("next")
         assert "t001_c13:" in str(server.requests[-1]["input"]) and not a.recovery.path.exists()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("moved", [True, False])
+@pytest.mark.parametrize("copied", [True, False])
+def test_saved_batch_survives_prefix_edit_and_rejection_once(tmp_path, moved, copied):
+    from fake_providers import FakeChat
+
+    reject = ("error", 422, {"error": {"message": "messages.1.content: invalid type"}})
+    server = FakeChat([{"tool_calls": [("bash", {"command": "echo once >> effects; echo proof"})]},
+                       reject, {"content": "accepted"}, {"content": "later"}])
+    try:
+        h = make_session(tmp_path, server.url, provider="openai-chat")
+        crash(h, "transcript" if copied else "before_copy")
+        items = transcript(h)
+        if moved:
+            items.insert(0, {"role": "user", "content": "changed prefix"})
+        else:
+            items[0]["content"] = "changed prefix"
+        (h / "transcript.json").write_text(json.dumps(items))
+        assert start(h).submit("continue")[0] == "replied"
+        start(h).submit("later")
+        assert len(server.requests) == 4
+        for n, request in enumerate(server.requests[1:]):
+            messages = request["messages"]
+            assert ("changed prefix" in str(messages)) == (n == 0)
+            assert sum(bool(item.get("tool_calls")) for item in messages) == 1
+            result, = [item for item in messages if item["role"] == "tool"]
+            assert "proof" in result["content"] and "exit 0" in result["content"]
+        assert (tmp_path / "work/effects").read_text().splitlines() == ["once"]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("cut", ["before_copy", "transcript"])
+def test_moving_a_saved_exchange_does_not_append_a_duplicate(tmp_path, cut):
+    server = FakeResponses([[say("warm")], [call("bash", 1, command="echo once >> effects")], [say("done")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        start(h).submit("first")
+        crash(h, cut)
+        items = transcript(h)[1:]
+        (h / "transcript.json").write_text(json.dumps(items))
+        start(h).submit("continue")
+        for context in [server.requests[-1]["input"], transcript(h)]:
+            assert sum(item.get("type") == "function_call_output" for item in context) == 1
+            assert "first" not in str(context)
+        assert (tmp_path / "work/effects").read_text().splitlines() == ["once"]
     finally:
         server.close()

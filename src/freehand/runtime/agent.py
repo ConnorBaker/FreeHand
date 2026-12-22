@@ -2279,6 +2279,9 @@ class Agent:
         self.recovery.restore(self, interrupted=True)
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+        # A draining command can finish a valid edit even though _wait_bash exits via cancellation.
+        # Close the unsaved tool tail first so it can be validated alongside the provisional prefix.
+        self.load_transcript_if_edited(when="mid-turn")
         goal = self.active_goal
         scope = goal.state.get("worker_scope") if goal and not goal.outcome else None
         self.recovery.interrupt(scope, neutral=self.neutral_stop or not self._interactive)

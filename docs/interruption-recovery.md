@@ -50,6 +50,12 @@ If the process dies in between, match terminal evidence by UUID, not by a filena
 The prospective transcript hash distinguishes a completed replacement even when a tool moved the editable prefix.
 A journal-only receipt can restore the real exit and output. Commands are never executed by recovery.
 
+Local fault injection also found two edit windows (#623, #685): interrupted teardown must adopt edits made by
+settling commands *after* closing its unsaved tool tail, and an offline prefix edit can shift an already committed
+batch. If its hash matches the last-good copy, that copy already covers rollback. Otherwise preserve the exact
+moved native exchange in the provisional tail. Exercise both sides of the last-good copy in `test_recovery.py`
+and immediate stop plus foreground/background drains in `test_handoff.py`.
+
 - [#456](https://github.com/microsoft/FreeHand/pull/456) [`5a7e23b`][pr456] suggested early output references. This also
   addresses provider-visible results, not just ACP replay. [#685](https://github.com/microsoft/FreeHand/pull/685)
   inspired per-call boundaries; use a short-lived delta instead of rewriting editable history for every tool.

@@ -193,13 +193,34 @@ class Recovery:
         if batch["provider"] != agent.provider.name:
             raise RecoveryError("Recover the previous tool batch with its original provider before switching APIs.")
         delta, start = batch["delta"], batch["start"]
-        # Normal teardown already has the delta in memory. On restart, a saved batch may predate its retirement.
-        if not interrupted and agent.items[start:start + len(delta)] != delta:
-            if batch.get("committed") == agent.transcript_sha:
-                self.complete()
-                return
-            agent.items.extend(delta)
-            start = len(agent.items) - len(delta)
+        if not interrupted:
+            committed = batch.get("committed")
+            if committed and agent.edited_pending:
+                # A crash can leave the replaced transcript ahead of metadata. If the last-good copy
+                # already contains this save, an offline edit (even deletion) is authoritative. Rollback
+                # will restore the exchange from that copy, not from a second appended tail.
+                good = agent.state_dir / "transcript.last_good.json"
+                if good.is_file() and hashlib.sha256(good.read_bytes()).hexdigest() == committed:
+                    self.complete()
+                    return
+                # The copy may instead predate replacement. Locate the exact native delta in validated
+                # history, not just a provider call ID. A prefix edit can move it in either direction.
+                if agent.items[start:start + len(delta)] != delta:
+                    matches = [i for i, item in enumerate(agent.items)
+                               if item == delta[0] and agent.items[i:i + len(delta)] == delta]
+                    if len(matches) > 1:
+                        raise RecoveryError("Ambiguous tool batch in edited transcript; check the saved history.")
+                    if matches:
+                        start = matches[0]
+                if agent.items[start:start + len(delta)] == delta:
+                    # Keep this exchange if the service rejects the edited prefix.
+                    agent.edit_boundary = min(start, agent.edit_boundary) if agent.edit_boundary is not None else start
+            if agent.items[start:start + len(delta)] != delta:
+                if committed and committed in (agent.transcript_sha, agent.meta.get("transcript_sha")):
+                    self.complete()
+                    return
+                start = len(agent.items)
+                agent.items.extend(delta)
         open_calls = set(agent.provider.open_calls(agent.items[start:]))
         for key in batch["keys"]:
             op = self.operations[key]

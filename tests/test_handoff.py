@@ -83,3 +83,39 @@ def test_deadline_or_emergency_stop_preempts_grace(tmp_path, setup, emergency):
     assert result == [True] and time.monotonic() - t0 < 4
     assert not (tmp_path / "completed").exists() and len(server.requests) == 1
     assert c.agent.read_goal()["status"] == "paused"
+
+
+@pytest.mark.parametrize("background,drain", [(False, True), (True, True), (False, False)])
+def test_stop_keeps_a_provisional_transcript_edit(tmp_path, setup, background, drain):
+    c, server = setup
+    replacement = [{"role": "user", "type": "message", "content": [{"type": "input_text", "text": "edited prefix"}]}]
+    (tmp_path / "replacement").write_text(json.dumps(replacement))
+    edit = 'cp replacement "$FREEHAND_SESSION/transcript.json"'
+    cmd = f"{GATE}; {edit}" if drain else f"{edit}; {GATE}"
+    server.script = [[call("bash", 1, command=cmd, timeout_s=10, background=background)]]
+    if background:
+        server.script.append([say("waiting")])
+    n = len(server.script)
+    server.script.append([say("done"), call("update_goal", 2, status="complete")])
+    c.send("test", goal="check edits")
+    wait_until(lambda: (tmp_path / "active").exists() and len(server.requests) == n, what="command")
+    if drain:
+        results = []
+        t = threading.Thread(target=lambda: results.append(c.handoff(5)))
+        t.start()
+        wait_until(lambda: c.agent._cancel.is_set(), what="handoff cutoff")
+        (tmp_path / "release").touch()
+        t.join(8)
+        assert results == [True]
+    else:
+        c.interrupt()
+        c.worker.join(8)
+    assert not c.busy and len(server.requests) == n
+    b = Agent(c.dir)
+    b.start()
+    assert b.edited_pending and b.items[0] == replacement[0]
+    assert "edited prefix" not in (b.state_dir / "transcript.last_good.json").read_text()
+    b.submit("/goal resume", goal="resume")
+    assert "edited prefix" in str(server.requests[n]["input"])
+    if drain:
+        assert "t001_c1: exit 0" in str(server.requests[n]["input"])
