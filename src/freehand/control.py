@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import codecs
 import json
+import math
 import os
 import shutil
 import threading
@@ -654,6 +655,8 @@ class Controller:
         text = text or "(see the image)"
         with self.lock:
             if self.busy:
+                if self.stopping and self.agent.neutral_stop:
+                    raise ControlError("Session handoff in progress. Send after it stops.")
                 if goal:
                     raise ControlError("Stop the current turn before starting another goal.")
                 parts = [image_part(data) for _, data in images or []]
@@ -750,6 +753,8 @@ class Controller:
                     break
                 goal = None
                 with self.lock:
+                    if self.stopping:
+                        break
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
@@ -957,6 +962,31 @@ class Controller:
     def save_messages(self, records: list[dict[str, Any]]) -> None:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
         session._atomic_write_json(self.dir / "messages.json", records)
+
+    def handoff(self, grace_s: float = 30) -> bool:
+        """Planned owner transfer. True only once the original turn has given up its session lock.
+
+        The grace period bounds draining, not synchronous cleanup. Do not start a replacement if we time out.
+        """
+        if not math.isfinite(grace_s) or not 0 <= grace_s <= 3600:
+            raise ValueError("handoff grace must be between 0 and 3600 seconds")
+        with self.lock:
+            worker = self.worker
+            if not self.busy:
+                return not self.locked_elsewhere()
+            if not worker or worker is threading.current_thread() or not worker.is_alive():
+                return False
+            self.stopping = True
+            self.agent.handoff(grace_s)
+        self.emit({"type": "stopping"})
+        worker.join(grace_s)
+        if worker.is_alive():
+            with self.lock:
+                if self.worker is worker and self.busy:
+                    self.agent.cancel()  # escalate a foreground command still waiting at the deadline
+            worker.join(3)
+        with self.lock:
+            return self.worker is worker and not worker.is_alive() and not self.busy and not self.locked_elsewhere()
 
     def interrupt(self) -> None:
         with self.lock:

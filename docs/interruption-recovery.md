@@ -82,3 +82,16 @@ to the session. See `tests/test_recovery.py`, `tests/test_background.py`, `tests
   suggested distinguishing a stop from a person interrupting the conversation. Our marker and bounded receipt list
   are request-local and survive restart separately from editable context. Test `tests/test_goals.py`, `test_recovery.py`
   and the goal and background Chromium cases. This does not add a permanent prompt or an acknowledgment tool.
+
+## Planned owner transfer (controller API only)
+
+`Controller.handoff(grace_s=30)` closes admission to new work, interrupts any pending provider exchange and gives
+already dispatched commands a shared monotonic deadline. It waits for the controller thread, escalating to normal
+stop at the deadline. The grace is not a deadline on cleanup itself. A false return means **do not take over**:
+a caller must check ownership again, never infer permission to continue. A true return is not a reservation: the
+next submission must still acquire the session lock. No automatic resume or live process reattachment. Use
+`Controller.interrupt()` for immediate stop, even during a drain. No existing controller script is rewritten.
+
+This distinction is informed by the [Agents SDK turn boundary](https://github.com/openai/openai-agents-python/blob/afd5c58032ff4baa48659ec278f1eeea20e94c4b/src/agents/run_internal/run_loop.py#L1799-L1819),
+not an implementation of `after_turn`: even the next tool of the same response must not start. Retest with
+`tests/test_handoff.py` before changing admission, goal pause, or controller queue handling.

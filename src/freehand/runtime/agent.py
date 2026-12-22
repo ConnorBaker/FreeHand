@@ -826,6 +826,7 @@ class Agent:
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
         self.neutral_stop = False
+        self._drain_until: float | None = None
         self._journal_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._stopping: dict[subprocess.Popen, bool] = {}
@@ -867,6 +868,18 @@ class Agent:
     def reset_cancel(self) -> None:
         with self._cancel_lock:
             self._cancel.clear()
+            self.neutral_stop = False
+            self._drain_until = None
+
+    def handoff(self, grace_s: float) -> None:
+        """Close admission now; give already dispatched commands a single shared deadline. No extra model turn."""
+        with self._cancel_lock:
+            deadline = time.monotonic() + grace_s
+            if self._cancel.is_set() and self._drain_until is None:
+                return  # never turn an emergency stop back into a graceful one
+            self._drain_until = min(self._drain_until or deadline, deadline)
+            self.neutral_stop = True
+        self.cancel(drain=True)
 
     def _set_abort(self, fn: Callable[[], None] | None) -> None:
         with self._cancel_lock:
@@ -878,16 +891,18 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
 
-    def cancel(self, *, keep_background: bool = False) -> None:
+    def cancel(self, *, keep_background: bool = False, drain: bool = False) -> None:
         """Interrupt foreground work. A session shutdown takes precedence over a terminal interrupt."""
         with self._cancel_lock:
             if not self._cancel.is_set() or not keep_background:
                 self._keep_background = keep_background
             self._cancel.set()
+            if not drain:
+                self._drain_until = None
             proc, resp, abort = self._proc, self._resp, self._abort
         with self._inbox_lock:
             self._inbox_lock.notify()
-        if proc is not None:
+        if proc is not None and not drain:
             self._kill_bash(proc)
         if abort is not None:
             try:
@@ -1336,6 +1351,7 @@ class Agent:
         self.observe("transport_fallback", message=message, detail=detail[:2000])
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
+        self._check_cancel()
         t1 = now()
         self._req, self._summary = None, ""
         self._pending_summaries = []
@@ -1778,8 +1794,10 @@ class Agent:
             self.recovery.update(outfile.stem, state="dispatching", position=self.journal_position(),
                                  background=background, timeout=timeout, header=f.tell())
             argv = [shell, "-lc", cmd]
-            p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            with self._cancel_lock:
+                self._check_cancel()
+                p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True, env=env)
         try:
             self.recovery.update(outfile.stem, state="running")
         except BaseException:
@@ -1813,7 +1831,7 @@ class Agent:
             self._proc = p
             cancelled = self._cancel.is_set()
         try:
-            if cancelled:
+            if cancelled and self._drain_until is None:
                 self._kill_bash(p)
             result = self._wait_bash(p, timeout, cmd, outfile, t1)
         finally:
@@ -2240,7 +2258,7 @@ class Agent:
             except (Cancelled, KeyboardInterrupt):
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
                 # from here after that would put this process's older transcript over that turn's.
-                self.reset_cancel()
+                self._cancel.clear()
                 (on_cancel or self.interrupted)()
                 raise
             finally:
@@ -2263,7 +2281,7 @@ class Agent:
         goal = self.active_goal
         scope = goal.state.get("worker_scope") if goal and not goal.outcome else None
         self.recovery.interrupt(scope, neutral=self.neutral_stop or not self._interactive)
-        self.journal("interrupt")
+        self.journal("interrupt", **({"reason": "handoff"} if self._drain_until is not None else {}))
         self.meta["status"] = "running" if self._background else "idle"
         self.save_transcript()
         self.save_meta()
@@ -2301,6 +2319,11 @@ class Agent:
             with self._inbox_lock:
                 jobs, self._background = self._background, {}
             for job in jobs.values():
+                while self._drain_until is not None and job.thread.is_alive():
+                    left = (self._drain_until or 0) - time.monotonic()
+                    if left <= 0:
+                        break
+                    job.thread.join(min(0.05, left))
                 if job.process.poll() is None:
                     self._kill_bash(job.process)
                 job.thread.join()
