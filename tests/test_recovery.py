@@ -305,3 +305,28 @@ def test_moving_a_saved_exchange_does_not_append_a_duplicate(tmp_path, cut):
         assert (tmp_path / "work/effects").read_text().splitlines() == ["once"]
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("goal_tool", [False, True])
+def test_reserved_id_survives_crash_before_log_creation(tmp_path, goal_tool):
+    final = [say("done"), call("update_goal", 3, status="complete")]
+    followup = [final] if goal_tool else [[call("bash", 2, command="echo new")], final]
+    server = FakeResponses([[say("warm")], [call("bash", 1, command="touch forbidden")], *followup])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a.submit("warm")
+        high = a.out_dir / "t999_c1.txt"
+        high.write_text("original")
+        crash(h, "tool_start")
+        b = start(h)
+        assert b.submit("again", goal="resume")[0] == "replied"
+        assert "t1000_c1: not started" in str(server.requests[2])
+        assert high.read_text() == "original" and not (tmp_path / "work/forbidden").exists()
+        assert not (a.out_dir / "t1000_c1.txt").exists()
+        if not goal_tool:
+            assert "new" in (a.out_dir / "t1001_c1.txt").read_text()
+        assert b.read_goal()["steps"] == 1 + len(followup)
+        assert b.meta["model_calls"] == len(server.requests) == 2 + len(followup)
+    finally:
+        server.close()

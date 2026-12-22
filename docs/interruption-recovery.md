@@ -36,7 +36,8 @@ rather than overwriting evidence.
   [#623](https://github.com/microsoft/FreeHand/pull/623) [`2285506`][pr623] cover missing counters and provisional edits.
   The downstream stale-counter extension comes from local fault injection: death after the journal append, after
   tool observation, or after transcript replacement could all reuse a previous log. Allocate exclusively. An output
-  number is not a goal step. Journal usage snapshots are absolute; replay only the tail after the metadata cursor.
+  number is not a goal step. Include pending IDs even before a log exists (`test_recovery.py`, high-water gap).
+  Journal usage snapshots are absolute; replay only the tail after the metadata cursor.
   Don't infer a bill from a missing response. Old sessions without a trusted baseline retain unknown-cost semantics.
 - Keep `tests/test_state_recovery.py`, `tests/test_stop_under_lock.py` and `tests/test_transcript.py` passing.
   The lock is the existing advisory session lock on platforms with `flock`, not a guarantee against out-of-band edits.

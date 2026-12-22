@@ -1268,6 +1268,9 @@ class Agent:
 
     def _reconcile(self) -> None:
         self.recovery.load()
+        # A crash before opening the log (or a non-Bash call) leaves a reservation but no file.
+        for key in self.recovery.operations:
+            self._output_turn = max(self._output_turn, int(key[1:key.index("_")]))
         self.recovery.restore(self)
         self.repair_tool_pairs()
 
