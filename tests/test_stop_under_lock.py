@@ -63,7 +63,7 @@ def test_submit_tidies_a_stopped_turn_before_it_lets_the_lock_go(tmp_path):
     assert was_free == [False]
     assert [e["kind"] for e in journal(d)].count("interrupt") == 1
     outputs = [i["output"] for i in transcript(d) if i.get("type") == "function_call_output"]
-    assert outputs == ["[interrupted by the user before this finished]"]
+    assert outputs == ["[interrupted by the user; not started]"]
     assert json.loads((d / ".state" / "meta.json").read_text())["status"] == "idle" and free(d)
 
 

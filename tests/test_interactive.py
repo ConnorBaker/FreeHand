@@ -360,7 +360,7 @@ def test_esc_stops_a_running_command_and_the_session_goes_on(tmp_path):
         srv.close()
     sent = srv.requests[1]["input"]
     outputs = [i["output"] for i in sent if i.get("type") == "function_call_output"]
-    assert outputs == ["[interrupted by the user before this finished]"]
+    assert len(outputs) == 1 and "[exit -" in outputs[0]
     assert any("interrupted your previous turn" in t for t in developer_texts(sent))
 
 

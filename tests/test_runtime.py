@@ -590,8 +590,7 @@ def test_a_tool_call_left_without_a_result_is_repaired_on_resume(tmp_path):
         srv.close()
     sent = srv.requests[1]["input"]
     out = [i for i in sent if i.get("type") == "function_call_output"]
-    assert len(out) == 1 and out[0]["output"].startswith("[harness] this tool call has no result")
-    assert any("1 tool call(s) had no result" in t for t in developer_texts(sent))
+    assert len(out) == 1 and out[0]["output"] == "[not started before stop]"
 
 
 def test_a_reply_without_a_tool_call_ends_a_headless_run(tmp_path):

@@ -18,3 +18,21 @@ then rerun the indicated regressions before dropping a local change. Upstream nu
   Don't infer a bill from a missing response. Old sessions without a trusted baseline retain unknown-cost semantics.
 - Keep `tests/test_state_recovery.py`, `tests/test_stop_under_lock.py` and `tests/test_transcript.py` passing.
   The lock is the existing advisory session lock on platforms with `flock`, not a guarantee against out-of-band edits.
+
+## One accepted batch, never automatic replay
+
+`runtime/recovery.py` owns `.state/recovery.json`. A batch contains the provider-native delta since the last
+transcript save, provider call IDs and session-owned operation UUIDs. Record intent before `Popen`, confirm launch,
+append the exit receipt *before* checking cancellation, and retire after transcript and metadata replacement.
+If the process dies in between, match terminal evidence by UUID, not by a filename, mutable call ID or PID.
+The prospective transcript hash distinguishes a completed replacement even when a tool moved the editable prefix.
+A journal-only receipt can restore the real exit and output. Commands are never executed by recovery.
+
+- [#456](https://github.com/microsoft/FreeHand/pull/456) `5a7e23b` suggested early output references. This also
+  addresses provider-visible results, not just ACP replay. [#685](https://github.com/microsoft/FreeHand/pull/685)
+  inspired per-call boundaries; use a short-lived delta instead of rewriting editable history for every tool.
+- [Perdura's interrupted steps](https://github.com/R0k1e/perdura-agent/blob/b3077220f66d1c591f11afe37a3d3dac3a27e76a/packages/perdura/src/perdura/kernel/run/interrupted_step_recovery.py#L151-L237)
+  distinguish nondispatch from unsettled execution. [Gemini CLI](https://github.com/google-gemini/gemini-cli/blob/153967b395520a79fb9c1839eaa47c0fb73764c0/packages/core/src/utils/sessionUtils.ts#L230-L295)
+  motivated the partial-effects warning. Use an explicit unknown outcome even if a crash occurred just before spawn.
+- `tests/test_recovery.py` uses real process exits with local scripted responses. These are process-crash
+  checkpoints, **not** a multi-file transaction, protection from disk loss, or a guarantee against power failure.

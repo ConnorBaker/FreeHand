@@ -14,7 +14,7 @@ time:
 
 The call trace (every request as sent, every outcome, every context edit: calltrace.py) is kept outside this tree, in
 calltrace.trace_dir(root), where the model does not look for the context it removed.
-  .state/           meta.json (counters, hashes), transcript.last_good.json, last_error.txt
+  .state/           meta.json (counters, hashes), recovery.json (uncommitted work), transcript.last_good.json
 
 Standard library only, Python 3.9+: the runtime is copied into task containers that only have a system python3.
 """
@@ -52,6 +52,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import goals as _goals
     from . import workers as _workers
+    from . import recovery as _recovery
     from . import shellenv as _shellenv
     from . import osutil as _osutil
     from . import calltrace as _trace
@@ -65,6 +66,7 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import goals as _goals  # noqa: E402
     import workers as _workers  # noqa: E402
+    import recovery as _recovery  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -356,10 +358,12 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> bytes:
+def write_json(path: Path, data: Any, before_replace: Callable[[bytes], None] | None = None) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(raw)
+    if before_replace:
+        before_replace(raw)
     _osutil.replace(tmp, path)
     return raw
 
@@ -821,6 +825,7 @@ class Agent:
         self._interactive = True
         self._journal_lock = threading.Lock()
         self._output_turn = 0
+        self.recovery = _recovery.Recovery(root, write_json)
         self._goal_usage: dict[str, Any] = {}
 
     @property
@@ -1061,7 +1066,7 @@ class Agent:
         added = self.provider.pair_calls(self.items, NO_RESULT)
         if added:
             self.notes.append(f"[harness] {added} tool call(s) had no result because the agent process stopped "
-                              "before they returned; each got an error result. Re-run them if still needed.")
+                              "before they returned; outcomes unknown. Check effects before repeating work.")
             self.journal("tool_result_repair", added=added)
             self.save_transcript()
             self.save_meta()
@@ -1097,7 +1102,7 @@ class Agent:
             self.meta["transcript_edit_base_len"] = self.edit_boundary
         else:
             self.meta.pop("transcript_edit_base_len", None)
-        raw = write_json(self.h / "transcript.json", {"items": self.items})
+        raw = write_json(self.h / "transcript.json", {"items": self.items}, self.recovery.committing)
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
         self.saved_len = len(self.items)
@@ -1132,6 +1137,7 @@ class Agent:
                        and all(_image_message(item) for item in extra))
         self.trace.edit(self.meta["turn"], when, old, items)
         self.items = self.items + extra if append_view else items + tail
+        self.saved_len = len(items)
         self.transcript_sha = sha(raw)
         self.edited_pending = True
         self.edit_boundary = len(items)
@@ -1232,12 +1238,17 @@ class Agent:
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
         disk = read_json(self.state_dir / "meta.json", {})
-        if (self.provider.open_calls(self.items) or not isinstance(disk, dict)
+        if (self.recovery.path.exists() or self.provider.open_calls(self.items) or not isinstance(disk, dict)
                 or disk.get("journal_position", 0) != self.journal_position()
                 or disk.get("journal_position") != self.meta.get("journal_position")
                 or disk.get("transcript_sha", "") != self.meta.get("transcript_sha")):
             self.load_state()
             self.context_est = None
+        self._reconcile()
+
+    def _reconcile(self) -> None:
+        self.recovery.load()
+        self.recovery.restore(self)
         self.repair_tool_pairs()
 
     def load_state(self) -> bool:
@@ -1755,9 +1766,17 @@ class Agent:
         with open(outfile, "xb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
+            self.recovery.update(outfile.stem, state="dispatching", position=self.journal_position(),
+                                 background=background, timeout=timeout, header=f.tell())
             argv = [shell, "-lc", cmd]
             p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        try:
+            self.recovery.update(outfile.stem, state="running")
+        except BaseException:
+            self._kill_bash(p)
+            p.wait()
+            raise
         if background:
             def watch() -> None:
                 try:
@@ -1828,35 +1847,53 @@ class Agent:
             rc = p.wait(timeout=timeout) if background else self._wait_command(p, timeout)
         except KeyboardInterrupt:
             self._kill_bash(p)
-            p.wait()
+            rc = p.wait()
+            self._record_exit(outfile, rc, now() - t1, False, background)
             raise
         except subprocess.TimeoutExpired:
             killed = True
             self._kill_bash(p)
             rc = p.wait()
+        dur = now() - t1
+        self._record_exit(outfile, rc, dur, killed, background)
         if not background:
             self._check_cancel()
-        dur = now() - t1
         if self.post_bash_hook:
             try:
                 self.post_bash_hook(cmd, rc, dur)
             except Exception:  # noqa: BLE001
                 pass
-        size = outfile.stat().st_size
+        return self._bash_output(outfile, len(f"$ {cmd}\n".encode()), rc, dur, timeout if killed else None)
+
+    def _record_exit(self, path: Path, rc: int, dur: float, killed: bool, background: bool) -> None:
+        op = self.recovery.operations.get(path.stem, {})
+        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                     operation=op.get("id"), output=str(path), **({"background_id": path.stem} if background else {}))
+        self.recovery.terminal(path.stem, rc, round(dur, 1), killed)
+
+    def recovered_output(self, key: str, op: dict[str, Any]) -> str:
+        path = self.out_dir / (key + ".txt")
+        try:
+            if not path.is_symlink() and path.is_file():
+                return self._bash_output(path, op["header"], op["exit_code"], op["duration"],
+                                         op["timeout"] if op.get("killed") else None)
+        except OSError:
+            pass
+        return f"[exit {op['exit_code']}; recorded output unavailable]"
+
+    def _bash_output(self, outfile: Path, header: int, rc: int, dur: float, timeout: int | None) -> str:
+        size = outfile.stat().st_size - header
         with open(outfile, "rb") as f:
+            f.seek(header)
             if size <= 4_000_000:
-                raw = f.read()
+                raw = f.read(4_000_000)
             else:
                 raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
-                f.seek(size - 2_000_000)
-                raw += f.read()
+                f.seek(size + header - 2_000_000)
+                raw += f.read(2_000_000)
         text = raw.decode("utf-8", errors="replace")
-        prefix = f"$ {cmd}\n"
-        text = text[len(prefix):] if text.startswith(prefix) else text
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
-                     chars=len(text), output=str(outfile), **({"background_id": outfile.stem} if background else {}))
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
-        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        tail = f"[killed after {timeout}s timeout]" if timeout else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
@@ -2004,7 +2041,7 @@ class Agent:
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
                          f"api={self.cfg['api_base']}")
             else:
-                self.repair_tool_pairs()
+                self._reconcile()
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             try:
                 status, summary = self.run_turn(interactive=False)
@@ -2160,6 +2197,7 @@ class Agent:
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
+        self.recovery.restore(self, interrupted=True)
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
         self.notes.append("[harness] the user interrupted your previous turn.")
@@ -2167,6 +2205,7 @@ class Agent:
         self.meta["status"] = "running" if self._background else "idle"
         self.save_transcript()
         self.save_meta()
+        self.recovery.complete()
 
     def run_turn(self, interactive: bool = False, on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
@@ -2404,6 +2443,7 @@ class Agent:
                 progress.observe(reply)
             response_start = len(self.items)
             self.items.extend(new_items)
+            self.recovery.begin(self, calls)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
@@ -2414,6 +2454,7 @@ class Agent:
             reporting = bool(goal and goal.outcome)
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
+                key = self.out_path(k).stem
                 name = call.get("name")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
@@ -2435,13 +2476,17 @@ class Agent:
                         result = "Inspect pending background results before ending the goal. The goal is still active."
                         waiting = len(calls) == 1
                     elif result is None:
+                        self.recovery.update(key, state="dispatching", position=self.journal_position())
                         result = goal.tool(name, args, alone=len(calls) == 1 and resp.get("status") == "completed")
+                    self.recovery.reply(key, result)
                     self.journal("goal_tool", tool=name)
                     self.items.append(self.provider.tool_result(call.get("call_id"), result))
                     outcomes.append((str(name), "get_goal" if name == "get_goal" else result))
                     continue
                 background = name == "bash" and result is None and args.get("background")
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False),
+                             operation=self.recovery.operations[key]["id"],
+                             **({"output": str(self.out_path(k))} if name == "bash" and result is None else {}),
                              **({"background_id": self.out_path(k).stem} if background else {}))
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
@@ -2455,12 +2500,13 @@ class Agent:
                             self.journal("tool_result", tool=name, result=result)
                         else:
                             result = f"unknown tool {name}"
-                    except Cancelled:
+                    except (Cancelled, _recovery.RecoveryError):
                         raise
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                self.recovery.reply(key, result)
                 self.observe("tool_end", name=name, args=args, result=result)
                 if goal:
                     command = args.get("command", name) if isinstance(args, dict) else name
@@ -2477,6 +2523,7 @@ class Agent:
                 self.journal("status_line", text=meter)
             self.save_transcript()
             self.save_meta()
+            self.recovery.complete()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             if goal:
                 self._check_cancel()
