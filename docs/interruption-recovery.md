@@ -76,7 +76,10 @@ A separate request-local summary handles stranded receipts; no new model turn, a
 in an instruction. A paused goal's worker scope also scopes delivery. Clearing the goal releases outstanding facts
 to the session. A local cancellation-during-POST probe also showed why unaccepted goal notifications must stay
 out of the saved transcript: otherwise their raw output reappears on an unrelated question. Stage them only for
-the candidate request. See `tests/test_recovery.py`, `tests/test_background.py`, `tests/test_compaction.py`.
+the candidate request. Local pagination and override probes extend #607: an empty retry repeats the old page,
+and Chat `request_extra.messages` replaces the entire input. Neither delivers any newly pending operation.
+Do not accept a terminal goal decision with unseen eligible receipts. Only live jobs can wake a wait; further
+pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_background.py`, `tests/test_compaction.py`.
 
 - [OpenCode restart](https://github.com/anomalyco/opencode/blob/46db28b5d5f52f716df07a5317c456473411ad2a/packages/core/src/session/execution/restart.ts#L254-L299)
   and [Ply notifications](https://github.com/theolundqvist/ply/blob/d98c5cc6748cd4f47c8b9680e8c3465aa5d7ad66/src/jobs.rs#L100-L137)

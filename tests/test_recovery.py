@@ -330,3 +330,52 @@ def test_reserved_id_survives_crash_before_log_creation(tmp_path, goal_tool):
         assert b.meta["model_calls"] == len(server.requests) == 2 + len(followup)
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_unseen_page_prevents_goal_completion_without_overrunning_steps(tmp_path, empty):
+    complete = [say("done"), call("update_goal", 1, status="complete")]
+    server = FakeResponses(([[]] if empty else []) + [complete, complete])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a._sleep = lambda _: None
+        scope = "e" * 32
+        a.save_goal(dict(worker_scope=scope, objective="review", status="paused", steps=1))
+        a.recovery.operations = {f"t001_c{k}": dict(id=f"{k:032x}", state="finished", exit_code=k, scope=scope)
+                                 for k in range(1, 14)}
+        a.recovery.save()
+        steps = 2 if empty else 1
+        assert a.submit("resume", goal=f"resume --steps {steps}")[0] == "stopped_goal_limit"
+        assert a.read_goal()["status"] == "paused" and len(server.requests) == steps
+        assert "t001_c13:" not in str(server.requests) and "more pending" in str(server.requests[0])
+        assert set(a.recovery.operations) == {"t001_c13"}
+        assert "Inspect pending background results" in str(transcript(h))
+        b = start(h)
+        b.submit("again", goal="resume")
+        assert "t001_c13: exit 13" in str(server.requests[-1]) and len(server.requests) == steps + 1
+        assert b.read_goal()["status"] == "complete" and not b.recovery.path.exists()
+    finally:
+        server.close()
+
+
+def test_chat_input_override_does_not_acknowledge_work(tmp_path):
+    from fake_providers import FakeChat
+
+    override = [{"role": "user", "content": "explicit override"}]
+    server = FakeChat([{"content": "ok"}, {"content": "received"}])
+    try:
+        h = make_session(tmp_path, server.url, provider="openai-chat", request_extra={"messages": override})
+        a = start(h)
+        a.recovery.operations = {"t001_c1": dict(id="b" * 32, state="finished", exit_code=17)}
+        a.recovery.interrupt(None, neutral=True)
+        a.submit("question")
+        assert server.requests[0]["messages"] == override
+        assert a.recovery.path.exists()
+        b = start(h)
+        b.cfg["request_extra"] = {"temperature": 0.2}
+        b.submit("next")
+        assert "t001_c1: exit 17" in str(server.requests[-1]) and "previous run was stopped" in str(server.requests[-1])
+        assert not b.recovery.path.exists()
+    finally:
+        server.close()

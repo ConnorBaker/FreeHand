@@ -178,6 +178,13 @@ class Recovery:
                 lines.append(f"{len(pending) - 12} more pending. See .state/recovery.json.")
             return "\n".join(lines), received
 
+    def unseen(self, scope: str | None, received: set[str]) -> bool:
+        # Check before reserving the response's own operations. A count of remaining pages isn't
+        # sufficient: an empty-response retry repeats the previous input instead of sending a page.
+        with self.lock:
+            return any(op.get("scope") in (None, scope) and op["id"] not in received
+                       for op in self.operations.values())
+
     def acknowledge(self, received: set[str]) -> None:
         if received:
             with self.lock:

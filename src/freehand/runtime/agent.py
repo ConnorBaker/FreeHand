@@ -2420,13 +2420,16 @@ class Agent:
             # A goal can pause during the POST. Stage its completions only on the candidate input, not in a
             # compaction checkpoint, a rollback copy, or the interruption transcript seen by unrelated turns.
             candidate = None
-            if goal and delivering:
+            replaced = self.provider.name == _providers.CHAT and "messages" in (self.cfg.get("request_extra") or {})
+            if goal and delivering and not replaced:
                 at = max(self.saved_len, pending_start) if not rollback else len(self.items)
                 candidate = self.items[:at] + list(delivering.values()) + self.items[at:]
             included = set(delivering) if goal else {key for key, item in delivering.items() if item in self.items}
             scope = goal.state.get("worker_scope") if goal else None
             recovery_note, receipts = self.recovery.delivery(scope, set(self._background), included)
-            if recovery_note:
+            if replaced:
+                receipts.clear()  # Chat explicitly replaces the entire message list, including the request note.
+            elif recovery_note:
                 if retry_note and not (pending or finished):
                     receipts.clear()  # identical empty-response retry; don't retire the next page of facts
                 else:
@@ -2564,6 +2567,7 @@ class Agent:
                 progress.observe(reply)
             response_start = len(self.items)
             self.items.extend(new_items)
+            unseen = goal and self.recovery.unseen(scope, receipts)
             self.recovery.begin(self, calls)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
@@ -2591,11 +2595,12 @@ class Agent:
                         result = "The goal has ended. No further commands were run."
                     elif goal.token_limit() and name != "update_goal":
                         result = "Token budget reached. No further commands were run."
-                    elif (result is None and name == "update_goal" and self._background
+                    elif (result is None and name == "update_goal" and (self._background or unseen)
                           and args.get("status") in ("complete", "blocked")):
                         # A command may already have exited but its result has not reached the model yet.
                         result = "Inspect pending background results before ending the goal. The goal is still active."
-                        waiting = len(calls) == 1
+                        # Only a live job can wake the wait. Other receipts ride normal budgeted turns.
+                        waiting = bool(self._background) and len(calls) == 1
                     elif result is None:
                         self.recovery.update(key, state="dispatching", position=self.journal_position())
                         result = goal.tool(name, args, alone=len(calls) == 1 and resp.get("status") == "completed")
