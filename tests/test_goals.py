@@ -342,3 +342,103 @@ def test_no_extra_report_when_complete_at_budget(tmp_path, srv):
     srv.script = [[complete()]]
     assert a.submit("/goal --steps 1 work", goal="--steps 1 work") == ("replied", "All tests passed.")
     assert a.read_goal()["status"] == "complete" and len(srv.requests) == 1
+
+
+def create(n=1, **kwargs):
+    return call("create_goal", n, objective="Verify both files and run the suite", **kwargs)
+
+
+def test_derived_goal_investigation_criteria_and_limits_survive_restart(tmp_path, srv):
+    srv.script = [[call("bash", 1, command="echo inspected")], [create(2)], [say("Milestone")],
+                  [call("get_goal", 3)], [complete(4)], [say("Both verified")]]
+    a = start(tmp_path, srv)
+    arg = "--steps 2 --derive --tokens 3000 Check both files; no deployment"
+    assert a.submit("/goal " + arg, goal=arg)[0] == "stopped_goal_limit"
+    saved = a.read_goal()
+    assert saved["tokens_used"] == 301 and saved["steps"] == 2 and saved["status"] == "paused"
+    assert saved["objective"] == "Check both files; no deployment" and "both files" in saved["criteria"]
+    assert "unfinished" in a.goal_command("--derive replace", False, a.cancel)
+    b = Agent(a.h)
+    b.start()
+    assert b.submit("/goal resume --steps 5", goal="resume --steps 5") == ("replied", "Both verified")
+    assert b.read_goal()["token_budget"] == 3000 and b.read_goal()["steps"] == 6
+    assert b.read_goal()["status"] == "complete" and not b.provider.open_calls(b.items)
+    for i, req in enumerate(srv.requests):
+        assert ("create_goal" in [t["name"] for t in req["tools"]]) == (i < 2)
+    for record in (b.goal_status(), str(srv.requests[2]["input"][-1]), str(srv.requests[3]["input"][-1])):
+        assert saved["objective"] in record and saved["criteria"] in record
+    assert "edited" in b.goal_command("edit New objective", False, b.cancel)
+    assert "criteria" not in b.read_goal() and b.read_goal()["steps"] == 6
+
+
+def test_create_goal_needs_explicit_authorization_and_cannot_raise_budgets(tmp_path, srv):
+    srv.script = [[create()], [say("Ordinary")], [create(2)], [complete(3)], [say("Direct")],
+                  [complete(4)], [create(5, token_budget=90000)], [create(6), call("get_goal", 7)],
+                  [call("create_goal", 8, objective="  ")], [create(9)], [call("create_goal", 10, objective="weaker")],
+                  [call("update_goal", 11, status="complete")], [complete(12)], [say("Verified")]]
+    a = start(tmp_path, srv, max_turns=None)
+    assert a.submit("ordinary task") == ("replied", "Ordinary") and not a.read_goal()
+    assert a.submit("/goal Direct", goal="Direct") == ("replied", "Direct")
+    assert not a.read_goal().get("criteria")
+    arg = "--derive --tokens 10000 Do it"
+    assert a.submit("/goal " + arg, goal=arg) == ("replied", "Verified")
+    assert a.read_goal()["token_budget"] == 10000 and a.read_goal()["criteria"].startswith("Verify both")
+    assert not a.provider.open_calls(a.items) and len(srv.requests) == 14
+    sent = json.dumps(srv.requests[-1]["input"])
+    for message in ("First call create_goal", "Budgets cannot be changed", "Call create_goal alone",
+                    "No authorization to create", "Provide verification evidence"):
+        assert message in sent
+
+
+@pytest.mark.parametrize("arg", ["--derive", "--derive --derive task", "--derive resume", "resume --derive task"])
+def test_derive_requires_a_new_request(arg):
+    with pytest.raises(ValueError):
+        goals.prepare(arg, {})
+
+
+def test_repl_plain_create_directive_is_not_inferred_or_expanded(tmp_path, isolated_home, srv):
+    session.save_setting("api_base", srv.url)
+    commands = isolated_home / "commands"
+    commands.mkdir(parents=True)
+    (commands / "other.md").write_text("Create a goal: not authorized")
+    srv.script = [[say("No")], [say("No")], [say("No")], [create()], [complete(2)], [say("Done")]]
+    drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+    try:
+        for directive in ("Can you create a goal?", " /goal --derive literal", "/other"):
+            drv.turn(directive)
+            assert not drv.app.agent.read_goal()
+        drv.turn("Create a goal: --steps 1 verify files")
+        state = drv.app.agent.read_goal()
+        assert state["status"] == "complete" and not state.get("step_budget")
+        assert "verify files" in state["objective"] and state["criteria"]
+    finally:
+        drv.quit()
+
+
+def test_web_derives_only_for_direct_messages_and_pauses_before_spending_more(tmp_path, srv):
+    srv.script = [[say("Answer")], [call("bash", 1, command="echo inspected")], [create(2)], [complete(3)]]
+    client = Client(tmp_path / "project")
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(client.hub.cwd, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        url = f"/api/sessions/{sid}/message"
+        c = client.hub.controller(sid)
+        for payload in ({"text": "Create a goal: example", "literal": True},
+                        {"text": "/goal --derive --steps 1 Verify files"}, {"text": "/goal resume --steps 2"}):
+            assert client.request(url, payload)[1]["result"] == "started"
+            wait_until(lambda: not c.busy, what="web derivation")
+        assert all(t["name"] != "create_goal" for t in srv.requests[0]["tools"])
+        assert [len(r["tools"]) for r in srv.requests[1:]] == [4, 4, 3]
+        assert c.agent.read_goal()["status"] == "complete" and c.agent.read_goal()["steps"] == 3
+    finally:
+        client.close()
+
+
+def test_headless_worker_brief_cannot_authorize_a_goal(tmp_path, srv):
+    srv.script = [[create()], [say("Done")]]
+    a = start(tmp_path, srv)
+    (a.h / "task.md").write_text("Create a goal: verify files")
+    assert a.run() == 0
+    assert all([t["name"] for t in r["tools"]] == ["bash"] for r in srv.requests)
+    assert not a.read_goal()

@@ -140,6 +140,21 @@ starts immediately, with the same permissions as a normal turn. Clear or edit an
 - `/goal clear` removes the saved goal when idle. It does not roll back files or delete conversation history.
   New sessions and forks do not inherit the goal.
 
+You can delegate defining completion instead of writing the checks yourself. Type a direct message beginning
+`Create a goal:` (including the colon) or use `/goal --derive` with optional user-set limits:
+
+```text
+Create a goal: Investigate what the migration still needs, implement it and verify affected dependents.
+/goal --derive --steps 80 --tokens 250000 Finish the local recovery tests. Do not provision cloud resources.
+```
+
+These are alternative ways to start one run. Discovery already counts against the same limits. The model can
+investigate, then call `create_goal` once to add concrete criteria to the original request. `/goal` shows both.
+The model cannot replace the request, grant itself permission, set a budget or mark completion before defining
+criteria and providing a reason. Evidence is self-reported, not independently checked. A manual `/goal edit`
+replaces the objective and clears derived criteria without resetting usage. Neither macros, quoted examples,
+ordinary tasks nor headless `-p` workers authorize creation. Start a message with a space to send it literally.
+
 Only while pursuing a goal, the worker has `get_goal` and `update_goal`. A plain reply leaves the goal active and
 starts another turn. The worker checks current evidence against the full objective before marking it complete.
 There is no separate reviewer. The worker is instructed to mark a blocker only after the same impasse for three

@@ -800,7 +800,11 @@ class Agent:
             specs.append(self.user_input.spec)
         if self.active_goal:
             # Reporting after completion cannot start another operation.
-            return [] if self.active_goal.outcome else specs + _goals.TOOLS
+            if self.active_goal.outcome:
+                return []
+            specs.extend(_goals.TOOLS)
+            if self.active_goal.state.get("deriving"):
+                specs.append(_goals.CREATE)
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -1870,6 +1874,8 @@ class Agent:
         except ValueError:
             return {}
         if (not isinstance(state, dict) or not isinstance(state.get("objective"), str)
+                or not isinstance(state.get("criteria", ""), str) or type(state.get("deriving", False)) is not bool
+                or (state.get("deriving") and "criteria" in state)
                 or not isinstance(state.get("status"), str) or type(state.get("steps")) is not int
                 or any(type(state.get(k, 0)) is not int or state.get(k, 0) < 0
                        for k in ("tokens_used", "time_used_seconds", "run_steps"))
@@ -1916,6 +1922,8 @@ class Agent:
                         if arg == "edit":
                             return "Use /goal edit <revised objective>."
                         # Editing is local. It neither resets token usage nor authorizes a run while idle.
+                        saved.pop("deriving", None)
+                        saved.pop("criteria", None)
                         saved.update(objective=arg[5:].strip(), status="paused", reason="Objective edited.")
                         self.save_goal(saved)
                         return "Goal edited · /goal resume to continue"
@@ -2185,7 +2193,8 @@ class Agent:
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                if goal and (reporting or name in ("get_goal", "update_goal") or goal.token_limit()):
+                goal_tool = name in ("get_goal", "create_goal", "update_goal")
+                if goal and (reporting or goal_tool or goal.token_limit()):
                     # Pair even rejected calls. A budget stop or a reporting-only reply cannot run a command.
                     if reporting:
                         result = "The goal has ended. No further commands were run."

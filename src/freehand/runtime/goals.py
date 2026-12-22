@@ -8,12 +8,22 @@ import time
 from typing import Any
 
 HELP = ("/goal <objective> starts work. /goal shows status, time and tokens. /goal edit revises the objective. "
+        "Use /goal --derive <request> or Create a goal: <request> for agent-defined checks. "
         "/goal pause or Esc stops; /goal resume continues; /goal clear forgets the goal. "
         "No fixed cap. Optional: /goal --tokens 50000 --steps 300 <objective> or /goal resume --steps unlimited. "
         "Tokens are cumulative; steps are per run. Existing cost and usage limits apply.")
-USAGE = ("Use /goal [--tokens N] [--steps N] <objective> or /goal resume [--tokens N] [--steps N]. "
+USAGE = ("Use /goal [--derive] [--tokens N] [--steps N] <objective> or /goal resume [--tokens N] [--steps N]. "
          "N: positive integer or unlimited.")
 RESUMABLE = {"active", "checking", "paused", "blocked", "budget_limited", "usage_limited"}
+CREATE = {
+    "type": "function", "name": "create_goal",
+    "description": ("Define the verifiable objective once, after investigating the user's explicit request. "
+                    "Call alone. Keep all original constraints. This adds acceptance criteria; it cannot change "
+                    "permissions, budgets or scope. Proceed to implement and verify the result."),
+    "parameters": {"type": "object", "properties": {
+        "objective": {"type": "string", "description": "Concrete objective and checks for every requested outcome."}},
+        "required": ["objective"], "additionalProperties": False},
+}
 TOOLS = [
     {"type": "function", "name": "get_goal",
      "description": "Read the full session goal, status, active time, usage and optional budgets.",
@@ -31,6 +41,9 @@ TOOLS = [
 
 def argument(text: str) -> str | None:
     """Only parse a directly typed command, before any user command or context expansion."""
+    if text.lower().startswith("create a goal:") and text[len("create a goal:"):].strip():
+        # Keep the prefix so text in a natural-language request cannot be parsed as budget options.
+        return "--derive " + text
     if text.startswith("/goal") and (len(text) == 5 or text[5].isspace()):
         return text[5:].strip()
     return None
@@ -41,7 +54,14 @@ def prepare(arg: str, saved: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     resume = arg == "resume" or bool(re.match(r"resume\s+--", arg))
     rest = arg[6:].lstrip() if resume else arg
     options: dict[str, int | None] = {}
+    derive = False
     while rest.startswith("--"):
+        if rest.split(None, 1)[0] == "--derive":
+            if derive or resume:
+                raise ValueError(USAGE)
+            derive = True
+            rest = rest[len("--derive"):].lstrip()
+            continue
         match = re.match(r"--(tokens|steps)(?:=|\s+)(unlimited|[1-9][0-9]{0,14})(?:\s+|$)", rest)
         if not match:
             raise ValueError(USAGE)
@@ -50,7 +70,7 @@ def prepare(arg: str, saved: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             raise ValueError(USAGE)
         options[key] = None if match[2] == "unlimited" else int(match[2])
         rest = rest[match.end():]
-    if resume and rest:
+    if (resume and rest) or (derive and rest == "resume"):
         raise ValueError(USAGE)
     if resume or rest == "resume":
         if saved.get("status") not in RESUMABLE:
@@ -63,6 +83,8 @@ def prepare(arg: str, saved: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if saved.get("status") in RESUMABLE:
             raise ValueError("There is an unfinished goal. Use /goal resume, /goal edit, or /goal clear first.")
         state = {"objective": rest, "steps": 0}
+        if derive:
+            state["deriving"] = True
     state.update(options)
     budget = state.get("token_budget")
     if budget and budget <= state.get("tokens_used", 0):
@@ -78,6 +100,14 @@ def usage(state: dict[str, Any]) -> str:
     return f"{spent} tokens · {minutes}m {seconds:02d}s"
 
 
+def objective(state: dict[str, Any]) -> str:
+    # A model refinement is additive, never a replacement for what the person authorized.
+    if state.get("deriving"):
+        return state["objective"] + "\nAwaiting agent-defined acceptance criteria."
+    checks = state.get("criteria")
+    return state["objective"] + (f"\nAdditional acceptance criteria: {checks}" if checks else "")
+
+
 def describe(state: dict[str, Any]) -> str:
     if not state:
         return "No goal set. " + HELP
@@ -85,7 +115,7 @@ def describe(state: dict[str, Any]) -> str:
     if state.get("step_budget"):
         steps += f" ({state.get('run_steps', 0)}/{state['step_budget']} this run)"
     status = state["status"].replace("_", " ")
-    return (f"Goal {status} · {usage(state)} · {steps}\n{state['objective']}"
+    return (f"Goal {status} · {usage(state)} · {steps}\n{objective(state)}"
             + (f"\n{state['reason']}" if state.get("reason") else ""))
 
 
@@ -174,6 +204,9 @@ class Run:
         state = self.snapshot()
         budget = state.get("token_budget")
         left = f" {max(0, budget - state['tokens_used']):,} goal tokens remaining." if budget else ""
+        if state.get("deriving"):
+            left += (" The user authorizes create_goal. Investigate first, then call it alone with a concrete, "
+                     "verifiable objective before implementation. Preserve all scope, constraints and budgets.")
         return (f"Active goal (goal turn {self.goal_turn}).{left} While get_goal and update_goal are available, "
                 "work toward the full user objective below. A reply alone leaves the goal active. Inspect current "
                 "evidence against every requirement; call update_goal with status complete only when all are verified. "
@@ -181,7 +214,7 @@ class Run:
                 "confirm the specific job is live; a polling timeout is not a reason to restart it. Recheck blockers "
                 "and try safe alternatives, respecting refusals and permissions. Mark blocked only for the same real "
                 "impasse on three consecutive goal turns in this run. Use paused only if the user requests it. "
-                "After a successful update give a concise final answer.\nUser objective: " + state["objective"])
+                "After a successful update give a concise final answer.\nUser objective: " + objective(state))
 
     def tool(self, name: str, args: dict[str, Any], *, alone: bool) -> str:
         state = self.snapshot()
@@ -189,6 +222,20 @@ class Run:
             if state.get("token_budget"):
                 state["remaining_tokens"] = max(0, state["token_budget"] - state["tokens_used"])
             return json.dumps(state, ensure_ascii=False)
+        if name == "create_goal":
+            if not state.get("deriving"):
+                return "No authorization to create or replace a goal. Continue with the existing objective."
+            if not alone:
+                return "Call create_goal alone after inspecting the other results."
+            checks = args.get("objective")
+            if (set(args) != {"objective"} or not isinstance(checks, str) or not checks.strip()
+                    or len(checks) > 8000):
+                return "Provide only a nonempty objective of at most 8000 characters. Budgets cannot be changed."
+            self.state.pop("deriving")
+            self.state["criteria"] = checks.strip()
+            self.reset_audit()
+            self.record("active", "", "Goal criteria added · /goal to inspect")
+            return json.dumps(self.snapshot(), ensure_ascii=False)
         if not alone:
             return "Call update_goal alone after inspecting the other results. The goal is still active."
         status = args.get("status")
@@ -197,6 +244,10 @@ class Run:
         reason = args.get("reason", "")
         if not isinstance(reason, str):
             return "Use a short text reason."
+        if status == "complete" and state.get("deriving"):
+            return "First call create_goal with the verifiable objective, then complete and verify the work."
+        if status == "complete" and state.get("criteria") and not reason.strip():
+            return "Provide verification evidence for the original request and the additional criteria."
         if self.token_limit() and status != "complete":
             return "Token budget reached. Do not start more work."
         if status == "blocked" and self.goal_turn < 3:

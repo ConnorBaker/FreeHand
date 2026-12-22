@@ -54,7 +54,7 @@ COMMAND_GROUPS = [
         "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
-        "/goal": "set or view an ongoing objective (edit, pause, resume, clear, help)",
+        "/goal": "set or view an ongoing objective (--derive, edit, pause, resume, clear, help)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
         "/context": "open the model's editable transcript in $EDITOR",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
@@ -1858,8 +1858,10 @@ class Interactive:
         if cmd in ALIASES:
             stripped = ALIASES[cmd] + stripped[len(cmd):]
             cmd = ALIASES[cmd]
-        goal = goals.argument(self.expand_pastes(stripped)) if cmd == "/goal" else None
+        # Do not treat pasted instructions or an expanded macro as authorization.
+        goal = goals.argument(stripped) if cmd else None
         if goal is not None:
+            goal = self.expand_pastes(goal)
             try:
                 if goal == "edit" and not self.busy and (saved := self.agent.read_goal()):
                     self.prefill = "/goal edit " + saved["objective"]
