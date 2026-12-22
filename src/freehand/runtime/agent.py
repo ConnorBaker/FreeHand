@@ -48,6 +48,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import transcript as _transcript
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import osutil as _osutil
@@ -58,6 +59,7 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import transcript as _transcript  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
@@ -1056,9 +1058,10 @@ class Agent:
             return
         tail = self.items[self.saved_len:]
         try:
-            items = self._transcript_items(raw)
-        except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
+            items = _transcript.load(raw, self.provider.name, tail=tail)
+        except (ValueError, RecursionError) as exc:
+            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
+                              "the previous transcript is used.")
             self.transcript_sha = sha(raw)
             return
         before = self.saved_len
@@ -1107,14 +1110,6 @@ class Agent:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
         write_json(self.state_dir / "meta.json", self.meta)
 
-    @staticmethod
-    def _transcript_items(raw: bytes) -> list[dict[str, Any]]:
-        data = json.loads(raw.decode("utf-8"))
-        items = data["items"] if isinstance(data, dict) else data
-        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
-            raise ValueError("expected {\"items\": [ {...}, ... ]}")
-        return items
-
     def _recover_turn(self) -> int:
         # A crash can leave an output on disk before the corresponding journal entry or counter update.
         last = 0
@@ -1148,12 +1143,16 @@ class Agent:
             return bool(meta)
         raw = _osutil.read_bytes(p)
         try:
-            self.items = self._transcript_items(raw)
-            self.transcript_sha = sha(raw)
-        except (ValueError, KeyError):
+            digest = sha(raw)
+            # Only a runtime checkpoint can have unfinished calls for repair_tool_pairs() to close.
+            checkpoint = not self.edited_pending and digest == self.meta["transcript_sha"]
+            self.items = _transcript.load(raw, self.provider.name, allow_unfinished=checkpoint)
+            self.transcript_sha = digest
+        except (ValueError, RecursionError):
             good = self.state_dir / "transcript.last_good.json"
-            self.items = self._transcript_items(_osutil.read_bytes(good))
-            self.transcript_sha = ""
+            self.items = _transcript.load(good.read_bytes(), self.provider.name)
+            self.edited_pending = False
+            self.transcript_sha = ""  # Revisit the edit through the normal validation and reporting path.
         self.saved_len = len(self.items)
         # A crash can leave the conversation on disk before its counters. Missing spend isn't zero spend.
         if self.items and "cost_usd" not in meta:
@@ -1768,13 +1767,19 @@ class Agent:
                 _osutil.unlock(f)
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
-    def status_line(self) -> str:
+    def status_line(self, response_start: int | None = None) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
         used = m["last_context_tokens"]
         if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
             used = self.context_est
+        elif window and response_start is not None and self.provider.name == _providers.RESPONSES:
+            # Reported input excludes the new reply and tool results. An edit can invalidate the whole prefix.
+            if self.edited_pending or not used:
+                used = _compaction.context_tokens(self)
+            else:
+                used += _compaction.estimate(self.items[response_start:])
         return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
                 f"{(now() - m['t0']) / 60:.1f} min elapsed")
@@ -1791,13 +1796,13 @@ class Agent:
 
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
-        resumed = self.load_state()
-        self.state_loaded = True
         self.load_config()
         previous = getattr(self, "provider", None)
         if hasattr(previous, "close"):
             previous.close()
         self.provider = _providers.get(self.cfg.get("provider"))
+        resumed = self.load_state()
+        self.state_loaded = True
         if self.provider.name == _providers.COPILOT:
             self.provider.apply_window(self)
         self.load_prompt()
@@ -1953,7 +1958,10 @@ class Agent:
                                      "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(_osutil.read_text(last_good))["items"]
+                    try:
+                        self.items = _transcript.load(last_good.read_bytes(), self.provider.name)
+                    except (ValueError, RecursionError) as invalid:
+                        return "error", f"Cannot restore the last accepted transcript: {invalid}"
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
@@ -2078,7 +2086,7 @@ class Agent:
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
+                self.append_note(self.status_line(response_start))
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
