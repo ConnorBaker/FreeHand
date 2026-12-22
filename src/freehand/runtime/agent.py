@@ -2137,6 +2137,8 @@ class Agent:
                         saved.update(objective=arg[5:].strip(), status="paused", reason="Objective edited.")
                         self.save_goal(saved)
                         return "Goal edited · /goal resume to continue"
+                    self._resume_locked()
+                    self.recovery.release_scope(self.read_goal().get("worker_scope"))
                     (self.state_dir / "goal.json").unlink(missing_ok=True)
             except SessionBusy as exc:
                 return str(exc)
@@ -2251,6 +2253,7 @@ class Agent:
         progress = _progress.Reminder(interval=interval) if self.cfg.get("progress_updates") is True else None
         meter = self.status_line() if start_turn and self.cfg.get("status_line", True) else ""
         retry_note: str | None = None
+        delivering: dict[str, dict[str, Any]] = {}
         rollback: tuple[list[dict[str, Any]], bool, int | None] | None = None
 
         def limit() -> tuple[str, str] | None:
@@ -2279,12 +2282,14 @@ class Agent:
             self.flush_notes()
             # Command output is data, never a developer instruction or a second result for the same tool call.
             with self._inbox_lock:
-                finished = [(self._background.pop(key), result) for key, result in self._finished]
+                finished = [(key, self._background.pop(key), result) for key, result in self._finished]
                 self._finished.clear()
             pending_start = len(self.items)
-            for job, result in finished:
+            for key, job, result in finished:
                 job.thread.join()
-                self.items.append(self.provider.user([{"type": "input_text", "text": result}]))
+                item = self.provider.user([{"type": "input_text", "text": result}])
+                delivering[key] = item
+                self.items.append(item)
             # Give queued user input priority. After update_goal, leave it for the next ordinary submission.
             pending = [] if goal and goal.outcome else self.take_pending()
             if goal and pending:
@@ -2319,6 +2324,13 @@ class Agent:
             if retry_note is None and progress and (note := progress.note()):
                 notes.append(note)
                 self.journal("progress_reminder", count=progress.sent, text=note)
+            # Only the particular input being committed may acknowledge receipts. A watcher can finish during
+            # compaction or network I/O; neither event delivers that result. Compaction may remove a queued item.
+            included = {key for key, item in delivering.items() if item in self.items}
+            scope = goal.state.get("worker_scope") if goal else None
+            recovery_note, receipts = self.recovery.delivery(scope, set(self._background), included)
+            if recovery_note and not retry_note:
+                notes.append(recovery_note)
             retry_note = None
             meter = ""
             self.observe("model_call", turn=m["turn"])
@@ -2419,6 +2431,7 @@ class Agent:
             if refused:
                 self.save_transcript()
                 self.save_meta()
+                self.recovery.acknowledge(receipts)
                 return "stopped_refusal", refused
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
@@ -2429,6 +2442,8 @@ class Agent:
                 self.items.extend(item for item in new_items if item.get("role") == "user")
                 self.save_transcript()
                 self.save_meta()
+                self.recovery.acknowledge(receipts)
+                delivering.clear()
                 if empty_replies >= 3:
                     return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
                                      "no final answer was received")
@@ -2524,6 +2539,8 @@ class Agent:
             self.save_transcript()
             self.save_meta()
             self.recovery.complete()
+            self.recovery.acknowledge(receipts)
+            delivering.clear()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             if goal:
                 self._check_cancel()

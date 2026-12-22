@@ -98,3 +98,80 @@ def test_recovery_respects_an_offline_edit_and_missing_output(tmp_path):
         assert "exit 15; recorded output unavailable" in str(server.requests[-1]["input"])
     finally:
         server.close()
+
+
+def test_pause_during_batch_reports_only_to_matching_goal_and_survives_edit(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="echo never-promote; exit 17", background=True),
+                             call("bash", 2, command="sleep 15"), call("bash", 3, command="touch forbidden")],
+                            [say("unrelated")], [call("update_goal", 4, status="complete")], [say("finished")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+
+        def stop(kind, data):
+            if kind == "tool_start" and data["args"]["command"] == "sleep 15":
+                with a._inbox_lock:
+                    assert a._inbox_lock.wait_for(lambda: a._finished, timeout=6)
+                raise KeyboardInterrupt
+
+        a.observer = stop
+        with pytest.raises(KeyboardInterrupt):
+            a.submit("test", goal="check")
+        pending = a.recovery.path
+        assert pending.is_file() and len(server.requests) == 1
+        (h / "transcript.json").write_text(json.dumps([say("shortened")]))
+        b = start(h)
+        b.submit("unrelated")
+        assert "exit 17" not in str(server.requests[1]) and pending.is_file()
+        start(h).submit("/goal resume", goal="resume")
+        notice = str(server.requests[2]["input"])
+        assert "t001_c1: exit 17" in notice and "never-promote" not in notice
+        assert "t001_c3: not started" in notice and not (tmp_path / "work/forbidden").exists()
+        assert "Previously interrupted work" not in str(server.requests[3]["input"])
+        assert not pending.exists()
+    finally:
+        server.close()
+
+
+def test_rejected_completion_delivery_remains_pending_for_new_client(tmp_path):
+    from freehand.runtime.agent import ModelError
+
+    server = FakeResponses([[call("bash", 1, command="echo evidence; exit 17", background=True)], [say("got it")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        send = a.call_model
+
+        def reject():
+            if not server.requests:
+                return send()
+            assert "[exit 17" in str(a.items)
+            raise ModelError(403, "rejected")
+
+        def wait(kind, data):
+            if kind == "tool_end":
+                with a._inbox_lock:
+                    a._inbox_lock.wait_for(lambda: a._finished, timeout=6)
+
+        a.observer, a.call_model = wait, reject
+        assert a.submit("test")[0] == "error"
+        assert a.recovery.path.is_file()
+        start(h).submit("then?")
+        assert "t001_c1: exit 17" in str(server.requests[1]["input"])
+        assert not a.recovery.path.exists()
+    finally:
+        server.close()
+
+
+def test_delivered_completion_never_resurrected_by_edit(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="echo done", background=True)], [say("ok")], [say("ok")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        a = start(h)
+        a.submit("test")
+        assert not a.recovery.path.exists()
+        (h / "transcript.json").write_text(json.dumps([say("edited")]))
+        start(h).submit("new")
+        assert "t001_c1" not in str(server.requests[-1]["input"])
+    finally:
+        server.close()

@@ -36,3 +36,21 @@ A journal-only receipt can restore the real exit and output. Commands are never 
   motivated the partial-effects warning. Use an explicit unknown outcome even if a crash occurred just before spawn.
 - `tests/test_recovery.py` uses real process exits with local scripted responses. These are process-crash
   checkpoints, **not** a multi-file transaction, protection from disk loss, or a guarantee against power failure.
+
+## Completion delivery
+
+A launch is already a valid tool exchange ([#607](https://github.com/microsoft/FreeHand/pull/607), `575c9bf`).
+The watcher keeps its receipt after the launch batch is committed. Dequeue is **not** acknowledgment. Retire only
+IDs represented in a normal request after its response and history commit. A crash in between can duplicate a
+notice, never an action. No journal-minus-transcript heuristic: editing out an old result isn't a delivery failure.
+A separate request-local summary handles stranded receipts; no new model turn, artificial tool output or raw log
+in an instruction. A paused goal's worker scope also scopes delivery. Clearing the goal releases outstanding facts
+to the session. See `tests/test_recovery.py`, `tests/test_background.py`, `tests/test_compaction.py`.
+
+- [OpenCode restart](https://github.com/anomalyco/opencode/blob/46db28b5d5f52f716df07a5317c456473411ad2a/packages/core/src/session/execution/restart.ts#L254-L299)
+  and [Ply notifications](https://github.com/theolundqvist/ply/blob/d98c5cc6748cd4f47c8b9680e8c3465aa5d7ad66/src/jobs.rs#L100-L137)
+  inspired separating completion from delivery. Here acknowledgment means accepted input plus local commit, **not**
+  a durable inbox insert, operator verification, or proof that a model understood the result. Unlike their explicit
+  teardown paths, we retain evidence after cancellation; there is no daemon or database.
+- [#687](https://github.com/microsoft/FreeHand/pull/687) `d4e7ae9` is the goal lineage, not job restoration.
+  [#553](https://github.com/microsoft/FreeHand/pull/553) `6219d26` post-turn hooks aren't a persistence boundary.

@@ -128,8 +128,43 @@ class Recovery:
         with self.lock:
             if self.batch:
                 for key in self.batch["keys"]:
-                    del self.operations[key]
+                    op = self.operations[key]
+                    if op.get("background") or op.get("unreported"):
+                        op.pop("reply", None)
+                    else:
+                        del self.operations[key]
                 self.batch = {}
+                self.save()
+
+    def release_scope(self, scope: str | None) -> None:
+        if scope:
+            with self.lock:
+                for op in self.operations.values():
+                    if op.get("scope") == scope:
+                        op["scope"] = None
+                self.save()
+
+    def delivery(self, scope: str | None, live: set[str], included: set[str]) -> tuple[str, set[str]]:
+        # A paused objective's pending facts survive unrelated questions. Neither reading /ps nor opening a
+        # session creates a model request. IDs in this snapshot cannot acknowledge jobs launched by the response.
+        with self.lock:
+            received = {self.operations[k]["id"] for k in included if k in self.operations}
+            pending = [(k, op) for k, op in self.operations.items() if k not in live and k not in included
+                       and op.get("scope") in (None, scope)]
+            if not pending:
+                return "", received
+            lines = ["[harness] Previously interrupted work. Verify artifacts before repeating actions."]
+            for key, op in pending[:12]:
+                lines.append(describe(key, op))
+                received.add(op["id"])
+            if len(pending) > 12:
+                lines.append(f"{len(pending) - 12} more pending. See .state/recovery.json.")
+            return "\n".join(lines), received
+
+    def acknowledge(self, received: set[str]) -> None:
+        if received:
+            with self.lock:
+                self.operations = {key: op for key, op in self.operations.items() if op["id"] not in received}
                 self.save()
 
     def restore(self, agent: Any, *, interrupted: bool = False) -> None:
@@ -152,6 +187,7 @@ class Recovery:
             op = self.operations[key]
             if op["call"] not in open_calls:
                 continue
+            op["unreported"] = True
             reply = op.get("reply")
             if reply is None:
                 state = op["state"]
@@ -170,3 +206,17 @@ class Recovery:
             agent.save_transcript()
             agent.save_meta()
             self.complete()
+
+
+def describe(key: str, op: dict[str, Any]) -> str:
+    # Only runtime-owned fields are instructions. Never interpolate commands, reasons or untrusted output.
+    code = op.get("exit_code")
+    status = "outcome unknown; partial effects possible"
+    if op.get("state") == "not_started":
+        status = "not started"
+    elif type(code) is int:
+        status = f"exit {code}" if code >= 0 else f"signal {-code}; partial effects possible"
+        if op.get("killed"):
+            status += " (timeout)"
+    path = f" · log/outputs/{key}.txt" if "header" in op else ""
+    return f"{key}: {status}{path}"
