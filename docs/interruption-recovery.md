@@ -109,6 +109,13 @@ pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_
   snapshot ancestry and session membership of the live `Popen`, verify start times, use pidfds where available,
   request TERM then escalate. Do not scan the environment, signal a recorded PID on restart, or assume a parent's
   exit proves all work stopped. The operation ID associates workers with a launch, not authority to signal a PID.
+- Local fault injection for #414 and #617: Python may expose pidfd calls that the kernel cannot implement.
+  Recheck the live start identity before falling back to a PID signal on `ENOSYS` or `ENOTSUP`, never on a
+  permission error. Without usable process enumeration, TERM can lose the leader while a same-group child
+  keeps running. Check the live `Popen` and its group, send one group KILL and report cleanup unverified;
+  do not delay and then signal a possibly reused group ID. Retest `test_worker_stop.py` with unavailable
+  primitives, denied signals, leader loss during enumeration and a TERM-ignoring child. These Linux tests
+  simulate missing facilities; they do not establish native behavior on another OS.
 - This is best effort. Processes that escaped before enumeration, fork races, inaccessible descendants, external
   build services and remote work cannot be guaranteed contained. Other platforms have group-only fallback. For
   supervised runs a [systemd unit](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=)

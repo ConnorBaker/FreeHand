@@ -1,6 +1,7 @@
 """Best-effort cleanup for live, owned Bash leaders. Never signal a PID from disk or use a command-line match."""
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
@@ -44,25 +45,41 @@ def snapshot(leader: int, start: int, known: dict[int, int]) -> dict[int, int]:
 
 
 def send(pid: int, start: int, sig: int) -> bool:
-    handle = None
+    def current() -> bool:
+        item = identity(pid)
+        return item is not None and item.start == start and item.state not in ("X", "Z")
+
     try:
         if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
-            handle = os.pidfd_open(pid)
-        current = identity(pid)
-        if current is None or current.start != start or current.state in ("X", "Z"):
-            return True
-        if handle is None:
+            try:
+                handle = os.pidfd_open(pid)
+                try:
+                    if current():
+                        signal.pidfd_send_signal(handle, sig)
+                finally:
+                    os.close(handle)
+                return True
+            except OSError as exc:
+                # Python can expose newer syscalls than the kernel supports. Never bypass a denial.
+                if exc.errno not in (errno.ENOSYS, errno.ENOTSUP):
+                    raise
+        if current():  # revalidate even if the pidfd send failed after the first identity check
             os.kill(pid, sig)
-        else:
-            signal.pidfd_send_signal(handle, sig)
         return True
     except ProcessLookupError:
         return True
     except OSError:
         return False
-    finally:
-        if handle is not None:
-            os.close(handle)
+
+
+def _kill_group(p: subprocess.Popen) -> None:
+    # With no reliable enumeration, waiting after TERM can lose the leader while other group members
+    # survive. Stop the original group in one step rather than signal a potentially reused ID later.
+    try:
+        if os.getpgid(p.pid) == p.pid and p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 def terminate(p: subprocess.Popen, grace: float = 0.45) -> bool:
@@ -70,17 +87,8 @@ def terminate(p: subprocess.Popen, grace: float = 0.45) -> bool:
     if p.poll() is not None:
         return False
     if sys.platform != "linux" or not (root := identity(p.pid)) or root.session != p.pid:
-        # Group-only fallback cannot vouch for nested sessions.
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(p.pid, sig)
-                p.wait(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-            except OSError:
-                break
-        return False
+        _kill_group(p)
+        return False  # no accounting for separate sessions on the group-only path
     if p.poll() is not None:
         return False
     known = {p.pid: root.start}
@@ -90,10 +98,7 @@ def terminate(p: subprocess.Popen, grace: float = 0.45) -> bool:
             known = snapshot(p.pid, root.start, known)
         except OSError:
             verified = False
-            try:
-                os.killpg(p.pid, sig)
-            except OSError:
-                pass
+            _kill_group(p)
         for pid, start in known.items():
             if not send(pid, start, sig):
                 verified = False

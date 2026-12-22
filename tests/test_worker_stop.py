@@ -192,3 +192,75 @@ def test_worker_permit_cannot_be_revived_by_the_next_turn(tmp_path, monkeypatch)
     finally:
         first.close()
         next_turn.close()
+
+
+@pytest.mark.parametrize("mode", ["open", "send", "group", "enumeration"])
+def test_cleanup_when_process_primitives_are_unavailable(tmp_path, monkeypatch, mode):
+    import errno
+    from freehand.runtime import processes
+
+    def unavailable(*args):
+        raise OSError(errno.ENOSYS, "not supported here")
+
+    # The leader exits on TERM but its same-group child ignores it. Neither may write after stop.
+    script = 'trap "" TERM; ' + LEAF
+    cmd = f"bash -c {shlex.quote(script)} & wait"
+    with subprocess.Popen(["bash", "-c", cmd], cwd=tmp_path, start_new_session=True) as proc:
+        try:
+            wait_until(lambda: (tmp_path / "ready").exists(), timeout=5, what="TERM-ignoring child")
+            with monkeypatch.context() as patch:
+                if mode == "group":
+                    patch.setattr(processes, "identity", lambda pid: None)
+                elif mode == "enumeration":
+                    patch.setattr(processes, "snapshot", unavailable)
+                else:
+                    patch.setattr(os, "pidfd_open", unavailable if mode == "open" else
+                                  lambda pid: os.open(os.devnull, os.O_RDONLY), raising=False)
+                    patch.setattr(signal, "pidfd_send_signal", unavailable, raising=False)
+                assert processes.terminate(proc, grace=0.05) == (mode in ("open", "send"))
+            assert proc.wait(timeout=2) < 0
+            pid = int((tmp_path / "pid").read_text())
+            wait_until(lambda: not (p := identity(pid)) or p.state in ("X", "Z"), timeout=2, what="child stop")
+            stopped(tmp_path)
+        finally:
+            (tmp_path / "gate").touch()
+
+
+def test_denied_signal_or_changed_identity_never_falls_back_to_pid(monkeypatch):
+    import errno
+    from freehand.runtime import processes
+
+    def fail(code):
+        def send(*args):
+            raise OSError(code, "unavailable")
+        return send
+
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("unexpected PID signal"))
+    monkeypatch.setattr(os, "pidfd_open", lambda pid: os.open(os.devnull, os.O_RDONLY), raising=False)
+    monkeypatch.setattr(signal, "pidfd_send_signal", fail(errno.EPERM), raising=False)
+    current = processes.Identity(1, 2, 3, "R")
+    monkeypatch.setattr(processes, "identity", lambda pid: current)
+    assert not processes.send(123, 3, signal.SIGTERM)
+    monkeypatch.setattr(signal, "pidfd_send_signal", fail(errno.ENOSYS))
+    reads = iter([current, current._replace(start=4)])
+    monkeypatch.setattr(processes, "identity", lambda pid: next(reads))
+    assert processes.send(123, 3, signal.SIGTERM)
+    assert not list(reads)
+
+
+def test_no_group_signal_after_losing_the_leader_during_enumeration(monkeypatch):
+    from types import SimpleNamespace
+    from freehand.runtime import processes
+
+    proc = SimpleNamespace(pid=123, poll=lambda: None)
+
+    def lost(*args):
+        proc.poll = lambda: -15
+        raise OSError("enumeration failed")
+
+    monkeypatch.setattr(processes, "identity", lambda pid: processes.Identity(1, pid, 3, "R"))
+    monkeypatch.setattr(processes, "snapshot", lost)
+    monkeypatch.setattr(processes, "send", lambda *args: True)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda *args: pytest.fail("signalled a group after leader exit"))
+    assert not processes.terminate(proc, grace=0)
