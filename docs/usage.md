@@ -96,6 +96,8 @@ sharing.
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/goal` | show the session goal; `/goal <objective>` starts one and checks completion ([details](#session-goals)) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
+| `/context view` | see the current context in reading order, by kind and by largest items |
+| `/context edits` | list changes to the context; use `/context edits 2` or `/context edits last` for the diff |
 | `/skills` | the skills this folder's sessions are told about |
 | `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
 | `/remove-dir` | remove an additional folder from this project's `@` file completion (optional path argument) |
@@ -128,6 +130,9 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
+Use `/context edits last full` to expand long cuts in the terminal. The viewer reads the saved call trace;
+older traces may not contain the complete pre-edit history. Neither viewer changes your context.
+
 
 ## Session goals
 
@@ -290,8 +295,9 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
 - **The conversation.** Your messages, the model's replies as Markdown, and between them the model's work: what
   it thought, as quieter text (`show_thinking` makes that one line each to open, or hides it), and each run of
   commands as one line ("Ran 6 commands · 1 failed") that opens to the commands and their output as it comes.
-  Where the model edited its own context, a rule crosses the conversation and says by how much; while a command
-  that names the transcript runs, the rule says "The model is editing its context".
+  Where the model edited its own context, a rule crosses the conversation and says by how much (click it to see
+  what the edit changed); while a command that names the transcript runs, the rule says "The model is editing its
+  context".
   While the model works, the line above the input says so ("Thinking", "Working", "Writing") and the input's
   edge breathes. When the turn is over, all of that folds into one line above the answer ("Worked for 2m 10s ·
   14 commands"), which opens again on a click.
@@ -304,7 +310,10 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   puts the message back in the input with its images (the terminal's Esc Esc), to change and send again.
 - **The model's context.** "Look inside the model's context" in the session's menu (`…`, which also says how full
   the context is and what the session has cost) opens the transcript the model reads and edits, item by item with
-  its share of the tokens. It is for looking; nothing there changes it.
+  its share of the tokens. **Edits** in the same panel lists every edit of the context: the context before and
+  after on one scale, what the model said before it edited, and each item the edit removed, wrote or changed, with
+  its diff (long cuts are folded; "Show every line" opens them). It is read from the call trace, which the model
+  does not see. Both are for looking; nothing there changes the context.
 - **The input.** `/` lists the commands, `@` finds a file, `!command` runs in your own shell and shares the output
   with your next message (`!!command` does not share), images are pasted, dropped or attached; a text file attached
   or dropped goes with the message as a fenced block. In the desktop app, other files appear as removable cards
