@@ -739,6 +739,7 @@ class Agent:
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
+        self.edit_boundary: int | None = None  # newer messages and tool results survive provider rejection
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
@@ -1037,6 +1038,10 @@ class Agent:
         if hasattr(self, "provider"):
             self.items = _images.capture(self)
         self.meta["transcript_edit_pending"] = self.edited_pending
+        if self.edited_pending and self.edit_boundary is not None:
+            self.meta["transcript_edit_base_len"] = self.edit_boundary
+        else:
+            self.meta.pop("transcript_edit_base_len", None)
         raw = write_json(self.h / "transcript.json", {"items": self.items})
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
@@ -1074,6 +1079,7 @@ class Agent:
         self.items = self.items + extra if append_view else items + tail
         self.transcript_sha = sha(raw)
         self.edited_pending = True
+        self.edit_boundary = len(items)
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail and not append_view else ""
         self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
@@ -1138,6 +1144,8 @@ class Agent:
         if type(meta.get("turn")) is not int or meta["turn"] < 0:
             self.meta["turn"] = self._recover_turn()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        boundary = self.meta.get("transcript_edit_base_len")
+        self.edit_boundary = boundary if self.edited_pending and type(boundary) is int and boundary >= 0 else None
         p = self.h / "transcript.json"
         if not p.exists():
             return bool(meta)
@@ -1147,6 +1155,10 @@ class Agent:
             # Only a runtime checkpoint can have unfinished calls for repair_tool_pairs() to close.
             checkpoint = not self.edited_pending and digest == self.meta["transcript_sha"]
             self.items = _transcript.load(raw, self.provider.name, allow_unfinished=checkpoint)
+            if digest != self.meta["transcript_sha"] and (self.state_dir / "transcript.last_good.json").is_file():
+                # An offline edit hasn't been accepted just because it passed structural validation.
+                self.edited_pending = True
+                self.edit_boundary = len(self.items)
             self.transcript_sha = digest
         except (ValueError, RecursionError):
             good = self.state_dir / "transcript.last_good.json"
@@ -1588,6 +1600,7 @@ class Agent:
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
+        self.edit_boundary = len(self.items)
         self.save_transcript()
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
@@ -1896,7 +1909,7 @@ class Agent:
         start_turn = self.meta["turn"]
         empty_replies = 0
         progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
-        rollback: tuple[list[dict[str, Any]], bool] | None = None
+        rollback: tuple[list[dict[str, Any]], bool, int | None] | None = None
         while True:
             m = self.meta
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
@@ -1921,7 +1934,7 @@ class Agent:
             m["turn"] += 1
             if rollback is None:
                 # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.
-                before = self.items, self.edited_pending
+                before = self.items, self.edited_pending, self.edit_boundary
                 if self.compact_context():
                     rollback = before
             if reason := self._budget_stop():
@@ -1949,7 +1962,7 @@ class Agent:
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 if rollback is not None and exc.rejects_transcript_edit():
                     # Retrying the restored, over-threshold history would pay for the same summary again.
-                    self.items, self.edited_pending = rollback
+                    self.items, self.edited_pending, self.edit_boundary = rollback
                     self.context_est = _compaction.context_tokens(self)
                     self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
                     self.save_transcript()
@@ -1959,7 +1972,8 @@ class Agent:
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     try:
-                        self.items = _transcript.load(last_good.read_bytes(), self.provider.name)
+                        tail = self.items[self.edit_boundary:] if self.edit_boundary is not None else []
+                        self.items = _transcript.load(last_good.read_bytes(), self.provider.name, tail=tail) + tail
                     except (ValueError, RecursionError) as invalid:
                         return "error", f"Cannot restore the last accepted transcript: {invalid}"
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
