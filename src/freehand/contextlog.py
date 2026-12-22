@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import difflib
 import json
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
 from freehand import export
-from freehand.runtime import calltrace
+from freehand.runtime import calltrace, providers
 from freehand.runtime.agent import IMAGE_TOKENS_EST, IMAGE_TYPES, image_payload, text_size
 
 LINE_MAX = 600               # characters of one line of an item: a minified file on one line is not read to its end
@@ -241,7 +242,35 @@ def fold(lines: list[list[str]]) -> list[list[str]]:
 
 
 # ---- one edit ---------------------------------------------------------------------------------------------------- #
-def _before(r: calltrace.Reader, rec: dict[str, Any]) -> list[str]:
+def _responses_before(r: calltrace.Reader, sent: list[str], expected: list[str],
+                      size: int | None = None) -> list[str] | None:
+    # Older edit records don't have `before`. Responses strips IDs from calls, messages and reasoning on the
+    # wire. Match in wire order, not by position in `after`. A request-only tail isn't part of the edit.
+    originals: dict[str, deque[str]] = defaultdict(deque)
+    for h in expected:
+        item = r.blobs.get(h)
+        key = h
+        if isinstance(item, dict) and item.get("type") in providers.Responses.UNSENT_ID and "id" in item:
+            key = calltrace.item_key({k: v for k, v in item.items() if k != "id"})
+        originals[key].append(h)
+    if size is not None and not len(expected) <= size <= len(sent):
+        return None
+    ordered: list[str] = []
+    left = len(expected)
+    for key in sent[:size]:
+        if not left and size is None:
+            break
+        if originals.get(key):
+            ordered.append(originals[key].popleft())
+            left -= 1
+        elif key in originals:  # old sets recorded zero deletions when 136 identical reminders became one
+            ordered.append(key)
+        else:  # e.g. a session with images that were expanded for transport
+            return None
+    return None if left else ordered
+
+
+def _before(r: calltrace.Reader, rec: dict[str, Any], size: int | None = None) -> list[str]:
     """The item list an edit started from. A trace written before that list was recorded has what the edit removed
     and what it left; the request before the edit says where each removed item sat: at which place when the request
     was the transcript item for item, otherwise after which of the kept items."""
@@ -249,8 +278,12 @@ def _before(r: calltrace.Reader, rec: dict[str, Any]) -> list[str]:
         return rec["before"]
     added, removed = set(rec["added"]), set(rec["removed"])
     kept = [h for h in rec["after"] if h not in added]
-    sent = [q["list"] for q in r.requests.values() if q["ts"] <= rec["ts"]]
-    asked = sent[-1] if sent else []
+    req = r.requests.get(rec.get("prior_request"))
+    asked = req["list"] if req else []
+    if req and req["key"] == "input":
+        ordered = _responses_before(r, asked, kept + rec["removed"], size)
+        if ordered is not None:
+            return ordered
     if len(asked) == len(kept) + sum(1 for h in asked if h in removed) and removed <= set(asked):
         rest = iter(kept)                        # item for item what was asked (an API's ids are not sent back to it)
         return [h if h in removed else next(rest) for h in asked]
@@ -268,11 +301,16 @@ def _before(r: calltrace.Reader, rec: dict[str, Any]) -> list[str]:
     return out + [h for h in rec["removed"] if h not in placed]
 
 
-def _rows(r: calltrace.Reader, rec: dict[str, Any]) -> list[dict[str, Any]]:
+def _rows(r: calltrace.Reader, rec: dict[str, Any], noted: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """The items of an edit in reading order: {"op": kept | removed | added | changed, "old": hash, "new": hash}.
     Two items in the same place are one changed item when they are the same tool call or its result, or the edit
     replaced as many items as it wrote, each with one of its kind; otherwise the old ones went and new ones came."""
-    before, after = _before(r, rec), rec["after"]
+    size = None
+    if noted and "before" not in rec:
+        event = _nearby(rec, noted)
+        if type(event.get("items_before")) is int:
+            size = event["items_before"]
+    before, after = _before(r, rec, size), rec["after"]
     rows: list[dict[str, Any]] = []
     kind = lambda h: item_summary(r.blobs.get(h))["kind"]                                    # noqa: E731
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
@@ -299,15 +337,19 @@ def _journal_edits(d: Path) -> list[dict[str, Any]]:
     return [ev for ev in export.journal(d) if ev.get("kind") in ("transcript_edit", "compaction")]
 
 
+def _nearby(rec: dict[str, Any], noted: list[dict[str, Any]]) -> dict[str, Any]:
+    wanted = "compaction" if rec.get("when") == "compaction" else "transcript_edit"
+    near = [ev for ev in noted if ev["kind"] == wanted and abs(float(ev.get("ts") or 0) - rec["ts"]) <= NEAR_S]
+    return min(near, key=lambda ev: (ev.get("turn") != rec.get("turn"), abs(ev["ts"] - rec["ts"])), default={})
+
+
 def _summary(r: calltrace.Reader, rec: dict[str, Any], n: int, noted: list[dict[str, Any]],
              rows: list[dict[str, Any]]) -> dict[str, Any]:
     size = lambda h: text_size(r.blobs.get(h))[0] if h else 0                                # noqa: E731
     count = lambda op: sum(1 for row in rows if row["op"] == op)                             # noqa: E731
     when = str(rec.get("when") or "")
     who = "you" if when == "between turns" else "compaction" if when == "compaction" else "model"
-    wanted = "compaction" if who == "compaction" else "transcript_edit"
-    near = [ev for ev in noted if ev["kind"] == wanted and abs(float(ev.get("ts") or 0) - rec["ts"]) <= NEAR_S]
-    note = min(near, key=lambda ev: abs(ev["ts"] - rec["ts"])) if near else {}
+    note = _nearby(rec, noted)
     return {"n": n, "ts": rec["ts"], "turn": rec.get("turn"), "when": when, "who": who,
             "kept": count("kept"), "removed": count("removed"), "added": count("added"), "changed": count("changed"),
             "items_before": sum(1 for row in rows if row["old"]), "items_after": len(rec["after"]),
@@ -323,7 +365,7 @@ def history(d: Path) -> list[dict[str, Any]]:
     names an edit for detail(); it does not change as the session goes on."""
     r = reader(d)
     noted = _journal_edits(d)
-    return [_summary(r, rec, n, noted, _rows(r, rec)) for n, rec in enumerate(r.edits, 1)]
+    return [_summary(r, rec, n, noted, _rows(r, rec, noted)) for n, rec in enumerate(r.edits, 1)]
 
 
 def _said(r: calltrace.Reader, rec: dict[str, Any]) -> dict[str, Any]:
@@ -331,8 +373,8 @@ def _said(r: calltrace.Reader, rec: dict[str, Any]) -> dict[str, Any]:
     and the commands it ran (those that name the transcript, when any does). The model's own account of the edit."""
     if rec.get("when") in ("between turns", "compaction"):
         return {}
-    asked = [q["n"] for q in r.requests.values() if q["ts"] <= rec["ts"]]
-    if not asked:
+    asked = rec.get("prior_request")
+    if asked is None:
         return {}
     said: list[str] = []
     thought: list[str] = []
@@ -360,10 +402,10 @@ def _said(r: calltrace.Reader, rec: dict[str, Any]) -> dict[str, Any]:
             fn = call.get("function") or {} if isinstance(call, dict) else {}
             commands.append(_call_text(fn.get("name"), fn.get("arguments")))
 
-    for item in r.output(asked[-1]) or []:
+    for item in r.output(asked) or []:
         read(item)
     if not any(thought):
-        thought = [str(x.get("text") or "") for x in r.notes if x.get("kind") == "summary" and x.get("n") == asked[-1]]
+        thought = [str(x.get("text") or "") for x in r.notes if x.get("kind") == "summary" and x.get("n") == asked]
     naming = [c for c in commands if "transcript" in c]
     short = lambda xs: "\n\n".join(x.strip() for x in xs if x and x.strip())[:SAID_MAX]      # noqa: E731
     return {"said": short(said), "thought": short(thought), "commands": [c[:SAID_MAX] for c in naming or commands]}
@@ -377,8 +419,9 @@ def detail(d: Path, n: int, full: bool = False) -> dict[str, Any] | None:
     if not 1 <= n <= len(r.edits):
         return None
     rec = r.edits[n - 1]
-    found = _rows(r, rec)
-    head = _summary(r, rec, n, _journal_edits(d), found)
+    noted = _journal_edits(d)
+    found = _rows(r, rec, noted)
+    head = _summary(r, rec, n, noted, found)
     # an item's share of the tokens the API counted for the whole context before the edit; a quarter of its
     # characters when no request had reported usage
     per_char = head["tokens_before"] / head["chars_before"] if head["tokens_before"] and head["chars_before"] else 0.25

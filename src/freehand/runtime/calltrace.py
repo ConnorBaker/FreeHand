@@ -54,6 +54,11 @@ def _sha(text: str | bytes) -> str:
     return hashlib.sha256(text.encode("utf-8") if isinstance(text, str) else text).hexdigest()
 
 
+def item_key(value: Any) -> str:
+    """Reference an item by its recorded JSON representation, without writing a trace."""
+    return _sha(_json(value))
+
+
 def mark_cache_points(items: list[Any], points: list[int] | None) -> list[Any]:
     """*items* with a prompt-cache breakpoint on the last content block of each item in *points*; the items passed in
     are not changed."""
@@ -161,6 +166,8 @@ class Reader:
                 rec["list"] = last = last[:rec["keep"]] + rec["add"]
                 self.requests[rec["n"]] = rec
             elif rec.get("kind") == "edit":
+                # An edit and the following call can have the same millisecond timestamp. File order is definitive.
+                rec["prior_request"] = next(reversed(self.requests), None)
                 self.edits.append(rec)
             elif rec.get("kind") == "response":
                 self.responses.setdefault(rec["n"], []).append(rec)

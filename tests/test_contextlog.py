@@ -147,3 +147,35 @@ def test_chat_completions_items_are_paired_by_tool_call_too(tmp_path):
     assert [(i["op"], i["kind"]) for i in found["items"]] == [("kept", "user"), ("kept", "call"), ("changed", "result")]
     assert found["items"][2]["lines"] == [["-", "a"], ["-", "b"], ["-", "c"], ["+", "[cut]"]]
     assert (found["said"], found["commands"]) == ("Cutting the listing.", ["$ edit transcript.json"])
+
+
+def test_legacy_responses_trace_restores_omitted_ids_in_order_without_a_new_request_only_tail(tmp_path):
+    d, log = claude_session(tmp_path)
+    question = {"type": "message", "role": "user", "content": "evaluate"}
+    cmd = call("bash", 1, command="true")
+    out = {"type": "function_call_output", "call_id": cmd["call_id"], "output": "ok"}
+    explanation = say("Work is done.")
+    note = {"type": "message", "role": "developer", "content": "Reminder."}
+    old = [question, cmd, out, note, note, explanation, note]
+    wire = [{k: v for k, v in row.items() if k != "id"} for row in old]
+    log.request({"input": wire + [note]}, "input", 3)
+    log.edit(3, "mid-turn", old, [question, explanation, note])
+    reader = calltrace.Reader(calltrace.trace_dir(d))
+    before = reader.edits[0].pop("before")
+    assert contextlog._before(reader, reader.edits[0], len(before)) == before
+    noted = [{"kind": "transcript_edit", "items_before": len(before), "ts": reader.edits[0]["ts"]}]
+    ops = [row["op"] for row in contextlog._rows(reader, reader.edits[0], noted)]
+    assert ops.count("kept") == 3 and ops.count("removed") == 4 and len(ops) == 7
+
+
+def test_same_millisecond_edit_and_next_request_use_trace_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(calltrace.time, "time", lambda: 1234.567)
+    d, log = claude_session(tmp_path)
+    prompt = {"type": "message", "role": "user", "content": "test"}
+    old = [prompt, say("past")]
+    first = log.request({"input": old}, "input", 1)
+    log.response(first, True, output=[say("first response")])
+    log.edit(1, "mid-turn", old, [prompt])
+    second = log.request({"input": [prompt]}, "input", 2)
+    log.response(second, True, output=[say("next response")])
+    assert contextlog.detail(d, 1)["said"] == "first response"
