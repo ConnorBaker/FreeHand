@@ -1229,9 +1229,13 @@ class Agent:
         offset = meta.get("journal_position")
         self._goal_usage = {}
         journal = self.log_dir / "journal.jsonl"
+        if offset is not None and (type(offset) is not int or not 0 <= offset <= self.journal_position()):
+            # A shorter or replaced journal isn't a trusted continuation of this metadata snapshot.
+            self.meta["cost_known"] = False
+            offset = None
         if journal.is_file():
             with journal.open("rb") as records:
-                if type(offset) is int and 0 <= offset <= self.journal_position():
+                if offset is not None:
                     records.seek(offset)
                 for line in records:
                     try:
@@ -1252,7 +1256,16 @@ class Agent:
                         continue
                     if not valid:
                         continue  # no trusted baseline (e.g. a copied conversation)
+                    # Never roll back absolute counters or let a later good record hide an accounting gap.
+                    totals = ("model_calls", "cache_keepalives", "cost_usd", "input_tokens", "cached_tokens",
+                              "output_tokens", "reasoning_tokens", "cache_write_tokens", "cache_keepalive_cost_usd")
+                    if any(type(checkpoint.get(k, 0)) not in (int, float)
+                           or not checkpoint.get(k, 0) >= self.meta.get(k, 0) for k in totals):
+                        self.meta["cost_known"] = False
+                        continue
+                    known = self.meta.get("cost_known", True) and checkpoint.get("cost_known", True)
                     self.meta.update({k: checkpoint[k] for k in _USAGE_KEYS if k in checkpoint})
+                    self.meta["cost_known"] = known
                     self._goal_usage = checkpoint.get("goal", {})
         self.meta["turn"] = last if valid else max(last, self._output_turn)
 

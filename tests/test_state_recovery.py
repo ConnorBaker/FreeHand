@@ -184,3 +184,68 @@ def test_stale_counters_restore_usage_once_without_charging_output_numbers(tmp_p
             current.tool_bash({"command": "echo overwrite"}, 1)
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("damage", ["shorten", "append_older", "torn_then_valid"])
+def test_older_journal_cannot_undo_usage_or_restore_unknown_cost(tmp_path, damage):
+    server = FakeResponses([[say("one")], [say("two")], [say("unexpected")]])
+    try:
+        h = make_session(tmp_path, server.url, max_cost_usd=0.007)
+        mod = load_runtime(h)
+        a = mod.Agent(h)
+        a.start()
+        a.submit("first")
+        journal = h / "log/journal.jsonl"
+        earlier = journal.read_bytes()
+        a.submit("second")
+        saved = meta(h)
+        assert saved["cost_usd"] > 0.007
+        if damage == "shorten":
+            journal.write_bytes(earlier)
+        elif damage == "append_older":
+            journal.write_bytes(journal.read_bytes() + earlier)
+        else:
+            a.journal("model_call", usage_checkpoint=a._usage_checkpoint())
+            good = journal.read_bytes()[saved["journal_position"]:]
+            journal.write_bytes(journal.read_bytes() + b'{"partial":\n' + good)
+        b = mod.Agent(h)
+        b.start()
+        assert b.meta["cost_usd"] == saved["cost_usd"] and b.meta["model_calls"] == 2
+        assert not b.meta["cost_known"]
+        assert b.submit("stop")[0] == "stopped_max_cost" and len(server.requests) == 2
+    finally:
+        server.close()
+
+
+def test_fork_keeps_journal_and_billed_metadata_in_one_snapshot(tmp_path, monkeypatch):
+    import shutil
+    from freehand import session
+    from freehand.runtime.agent import Agent, SessionBusy
+
+    if session.fcntl is None:
+        pytest.skip("requires session locking")
+    server = FakeResponses([[say("one")], [say("two")]])
+    try:
+        h = session.create(tmp_path, interactive=True, overrides={"api_base": server.url, "auth": "none"})
+        a = Agent(h)
+        a.start()
+        a.submit("first")
+        copy, attempts = shutil.copy2, []
+
+        def interleave(src, dst, **kwargs):
+            result = copy(src, dst, **kwargs)
+            if src == h / "log/journal.jsonl":
+                with pytest.raises(SessionBusy):
+                    a.submit("second")
+                attempts.append(src)
+            return result
+
+        monkeypatch.setattr(shutil, "copy2", interleave)
+        with a._session_lock(), pytest.raises(RuntimeError, match="working"):
+            session.fork(h)
+        branch = session.fork(h)
+        assert len(attempts) == 1 and len(server.requests) == 1
+        assert meta(branch)["cost_usd"] == meta(h)["cost_usd"] and meta(branch)["model_calls"] == 1
+        assert a.submit("second")[0] == "replied" and meta(h)["model_calls"] == 2
+    finally:
+        server.close()

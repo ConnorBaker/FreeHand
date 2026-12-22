@@ -37,7 +37,11 @@ rather than overwriting evidence.
   The downstream stale-counter extension comes from local fault injection: death after the journal append, after
   tool observation, or after transcript replacement could all reuse a previous log. Allocate exclusively. An output
   number is not a goal step. Include pending IDs even before a log exists (`test_recovery.py`, high-water gap).
-  Journal usage snapshots are absolute; replay only the tail after the metadata cursor.
+  Journal usage snapshots are absolute; replay the tail after the metadata cursor. Local fault injection with
+  a shorter journal and a concurrent fork showed why totals cannot go backwards: neither an older checkpoint
+  nor a later good record repairs an accounting gap. Retain the baseline and block capped spending when cost
+  is unknown. Terminal and browser forks must hold the source locks through the copy of journal and metadata.
+  Retest the cursor and interleaved-copy cases in `test_state_recovery.py` and branching in `test_server.py`.
   Don't infer a bill from a missing response. Old sessions without a trusted baseline retain unknown-cost semantics.
 - Keep `tests/test_state_recovery.py`, `tests/test_stop_under_lock.py` and `tests/test_transcript.py` passing.
   The lock is the existing advisory session lock on platforms with `flock`, not a guarantee against out-of-band edits.

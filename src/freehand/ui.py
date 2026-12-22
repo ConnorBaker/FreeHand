@@ -3214,7 +3214,13 @@ class Interactive:
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
+        try:
+            with session.locked(self.dir):
+                self.agent.sync()
+                d = session.fork_locked(self.dir, list(self.agent.items), self.messages())
+        except RuntimeError as exc:
+            self.say(f"Cannot fork: {exc}", "dim")
+            return
         self.open(d)
         self.forget_inputs()
         self.start_over()

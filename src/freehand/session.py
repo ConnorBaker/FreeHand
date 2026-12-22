@@ -773,6 +773,13 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
+    with locked(d):
+        return fork_locked(d, items, messages, rewind_users)
+
+
+def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict[str, Any]] | None,
+                rewind_users: int | None = None) -> Path:
+    """Hold locked(d) from choosing a cut point until the journal and its usage cursor have both been copied."""
     import shutil
 
     if items is None:
@@ -789,11 +796,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     (new / "log").mkdir(exist_ok=True)
     if (d / "log" / "journal.jsonl").exists():
         shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")
-    meta = {}
-    try:
-        meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
-    except (FileNotFoundError, ValueError):
-        pass
+    meta = src.get("meta", {})
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
         with open(new / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": round(time.time(), 3), "turn": meta.get("turn", 0), "kind": "rewind",
