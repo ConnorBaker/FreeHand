@@ -741,6 +741,11 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
+_USAGE_KEYS = ("model_calls", "input_tokens", "cached_tokens", "output_tokens", "cache_write_tokens",
+               "reasoning_tokens", "cost_usd", "cost_known", "model_latency_s", "last_context_tokens",
+               "cache_keepalives", "cache_keepalive_cost_usd", "worker_tokens_by_goal")
+
+
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -814,6 +819,9 @@ class Agent:
         self.provider: Any = _providers.get(None)
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
+        self._journal_lock = threading.Lock()
+        self._output_turn = 0
+        self._goal_usage: dict[str, Any] = {}
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -957,8 +965,13 @@ class Agent:
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        # A watcher and the main loop can both append. Never splice a receipt onto a torn last record.
+        with self._journal_lock, (self.log_dir / "journal.jsonl").open("a+b") as f:
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write((json.dumps(rec, ensure_ascii=False) + "\n").encode())
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1156,28 +1169,76 @@ class Agent:
 
     def save_meta(self) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        write_json(self.state_dir / "meta.json", self.meta)
+        self.meta["journal_position"] = self.journal_position()
         if self.active_goal and self.active_goal.state["status"] == "active":
             self.save_goal(self.active_goal.snapshot())
+        elif self._goal_usage and (goal := self.read_goal()):
+            self.save_goal(goal)
+        write_json(self.state_dir / "meta.json", self.meta)
+        self._goal_usage = {}
 
-    def _recover_turn(self) -> int:
-        # A crash can leave an output on disk before the corresponding journal entry or counter update.
-        last = 0
+    def journal_position(self) -> int:
+        try:
+            return (self.log_dir / "journal.jsonl").stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    def _usage_checkpoint(self) -> dict[str, Any]:
+        # Absolute values, not increments: a crash between saving goal.json and meta.json cannot double charge.
+        usage = {k: self.meta[k] for k in _USAGE_KEYS if k in self.meta}
+        if self.active_goal:
+            snap = self.active_goal.snapshot()
+            usage["goal"] = {k: snap[k] for k in ("worker_scope", "steps", "run_steps", "tokens_used") if k in snap}
+        return usage
+
+    def _recover_counters(self, meta: dict[str, Any]) -> None:
+        # A valid but stale counter is not an allocation guarantee. Keep output numbering out of goal budgets.
         for path in self.out_dir.iterdir():
-            match = re.fullmatch(r"t([0-9]+)_c[0-9]+\.txt", path.name)
+            match = re.fullmatch(r"t([0-9]{1,18})_c[0-9]+\.txt", path.name)
             if match:
-                last = max(last, int(match[1]))
+                self._output_turn = max(self._output_turn, int(match[1]))
+        valid = type(meta.get("turn")) is int and meta["turn"] >= 0
+        last = meta["turn"] if valid else 0
+        offset = meta.get("journal_position")
+        self._goal_usage = {}
         journal = self.log_dir / "journal.jsonl"
         if journal.is_file():
             with journal.open("rb") as records:
+                if type(offset) is int and 0 <= offset <= self.journal_position():
+                    records.seek(offset)
                 for line in records:
                     try:
                         record = json.loads(line)
-                    except (ValueError, RecursionError):  # The last write may have been interrupted.
+                    except (ValueError, RecursionError):
+                        self.meta["cost_known"] = False
                         continue
-                    if isinstance(record, dict) and type(record.get("turn")) is int:
-                        last = max(last, record["turn"])
-        return last
+                    if not isinstance(record, dict) or type(record.get("turn")) is not int:
+                        continue
+                    turn = record["turn"]
+                    last = max(last, turn)
+                    if record.get("kind") not in ("model_call", "cache_keepalive"):
+                        continue
+                    checkpoint = record.get("usage_checkpoint")
+                    if not isinstance(checkpoint, dict):
+                        if valid and turn > meta["turn"]:
+                            self.meta["cost_known"] = False  # legacy receipt without an accounting boundary
+                        continue
+                    if not valid:
+                        continue  # no trusted baseline (e.g. a copied conversation)
+                    self.meta.update({k: checkpoint[k] for k in _USAGE_KEYS if k in checkpoint})
+                    self._goal_usage = checkpoint.get("goal", {})
+        self.meta["turn"] = last if valid else max(last, self._output_turn)
+
+    def _resume_locked(self) -> None:
+        # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
+        disk = read_json(self.state_dir / "meta.json", {})
+        if (self.provider.open_calls(self.items) or not isinstance(disk, dict)
+                or disk.get("journal_position", 0) != self.journal_position()
+                or disk.get("journal_position") != self.meta.get("journal_position")
+                or disk.get("transcript_sha", "") != self.meta.get("transcript_sha")):
+            self.load_state()
+            self.context_est = None
+        self.repair_tool_pairs()
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
@@ -1185,8 +1246,7 @@ class Agent:
         if not isinstance(meta, dict):
             meta = {}
         self.meta.update(meta)
-        if type(meta.get("turn")) is not int or meta["turn"] < 0:
-            self.meta["turn"] = self._recover_turn()
+        self._recover_counters(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         boundary = self.meta.get("transcript_edit_base_len")
         self.edit_boundary = boundary if self.edited_pending and type(boundary) is int and boundary >= 0 else None
@@ -1520,6 +1580,7 @@ class Agent:
             m["cache_keepalives"] = m.get("cache_keepalives", 0) + 1
             m["cache_keepalive_cost_usd"] = round(m.get("cache_keepalive_cost_usd", 0.0) + cost, 6)
             self.journal("cache_keepalive", ok=True, hit=hit, input_tokens=inp, cached_tokens=cached,
+                         usage_checkpoint=self._usage_checkpoint(),
                          cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
             return
         m["model_calls"] += 1
@@ -1528,6 +1589,7 @@ class Agent:
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                     usage_checkpoint=self._usage_checkpoint(),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
@@ -1655,7 +1717,7 @@ class Agent:
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
     def out_path(self, k: int) -> Path:
-        return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
+        return self.out_dir / f"t{max(self.meta['turn'], self._output_turn):03d}_c{k}.txt"
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
@@ -1690,7 +1752,7 @@ class Agent:
             if _osutil.WINDOWS:
                 return f"bash: {_osutil.NO_BASH}; the command was not run"
             shell = "bash"
-        with open(outfile, "wb") as f:
+        with open(outfile, "xb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
             argv = [shell, "-lc", cmd]
@@ -1927,8 +1989,6 @@ class Agent:
             self.provider.apply_window(self)
         self.load_prompt()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
-        if resumed:
-            self.repair_tool_pairs()
         return resumed
 
     def run(self) -> int:
@@ -1944,8 +2004,16 @@ class Agent:
                 self.log(f"start: model={self.cfg['model']} effort={self.cfg['reasoning_effort']} "
                          f"api={self.cfg['api_base']}")
             else:
+                self.repair_tool_pairs()
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            try:
+                status, summary = self.run_turn(interactive=False)
+            except Exception:
+                # Never save a stale copy in main() after releasing ownership.
+                self.meta.update(status="error", crashes=self.meta["crashes"] + 1,
+                                 finish_summary="harness process crashed; see .state/last_error.txt")
+                self.save_meta()
+                raise
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -1954,7 +2022,7 @@ class Agent:
         Raises SessionBusy while another Freehand process runs a turn of this session."""
         # Unlocked, this save could land inside another process's turn and replace what that turn had written.
         with self._session_lock():
-            self.sync()
+            self._resume_locked()
             self.load_transcript_if_edited(when="between turns")
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
@@ -1980,6 +2048,10 @@ class Agent:
                 or any(state.get(k) is not None and (type(state[k]) is not int or state[k] < 1)
                        for k in ("step_budget", "token_budget"))):
             return {}
+        usage = self._goal_usage
+        if (usage.get("worker_scope") and usage["worker_scope"] == state.get("worker_scope")
+                and usage["steps"] >= state["steps"] and usage["tokens_used"] >= state.get("tokens_used", 0)):
+            state.update(usage)
         return state
 
     def goal_status(self) -> str:
@@ -2046,7 +2118,7 @@ class Agent:
         KeyboardInterrupt goes on to the caller."""
         with self._session_lock():
             try:
-                self.sync()                 # first, so that a stop before the turn began tidies the session as it is
+                self._resume_locked()
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
@@ -2108,8 +2180,8 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         self.turn_start_meta = self.meta.copy()
         _workers.begin(self.h, self.meta, interactive)
-        if self.meta.get("parent_goal"):
-            self.save_meta()  # visible during the first model call, before it reports any usage
+        # Establish a trusted usage baseline even if the first call dies before the end of its batch.
+        self.save_meta()
         start_turn = self.meta["turn"]
         waiting = False
         try:
@@ -2188,6 +2260,7 @@ class Agent:
             if rollback is not None:  # Background results and messages can arrive during a forced summary.
                 rollback[0].extend(self.items[pending_start:])
             m["turn"] += 1
+            self._output_turn = max(self._output_turn + 1, m["turn"])
             if rollback is None:
                 # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.
                 before = self.items, self.edited_pending, self.edit_boundary
@@ -2442,15 +2515,6 @@ def main() -> int:
     except BaseException:  # noqa: BLE001
         tb = traceback.format_exc()
         agent.log("crash:\n" + tb)
-        agent.meta["status"] = "error"
-        agent.meta["crashes"] += 1
-        agent.meta["finish_summary"] = "harness process crashed; see .state/last_error.txt"
-        if agent.state_loaded:
-            try:
-                agent.save_transcript(good=False)
-                agent.save_meta()
-            except Exception:  # noqa: BLE001
-                pass
         (agent.state_dir / "last_error.txt").write_text(tb, encoding="utf-8")
         return 1
 

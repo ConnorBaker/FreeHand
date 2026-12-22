@@ -128,3 +128,59 @@ def test_recovery_retries_transcript_reads_without_normalizing_bytes(tmp_path, m
     assert agent.meta["cost_known"] is False
     assert agent.transcript_sha == ("" if fallback else runtime.sha(raw))
     assert len(attempts) == 2
+
+
+def test_opening_incomplete_history_is_read_only_and_a_stale_reader_reloads(tmp_path):
+    server = FakeResponses([[say("new answer")], [say("last answer")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        mod = load_runtime(h)
+        writer = mod.Agent(h)
+        writer.start()
+        writer.items = [call("bash", 1, command="true")]
+        writer.save_transcript(good=False)
+        writer.save_meta()
+        before = (h / "transcript.json").read_bytes()
+        reader = mod.Agent(h)
+        with writer._session_lock():
+            reader.start()
+            assert (h / "transcript.json").read_bytes() == before
+        reader.start()
+        assert (h / "transcript.json").read_bytes() == before
+        writer.submit("other client")
+        reader.submit("continue")
+        assert "new answer" in str(server.requests[-1]["input"])
+        assert "other client" in str(transcript(h))
+        assert len([i for i in transcript(h) if i.get("type") == "function_call_output"]) == 1
+    finally:
+        server.close()
+
+
+def test_stale_counters_restore_usage_once_without_charging_output_numbers(tmp_path):
+    server = FakeResponses([[say("warm")], [call("bash", 1, command="echo saved")],
+                            [call("bash", 2, command="echo later")]])
+    try:
+        runtime = load_runtime(h := make_session(tmp_path, server.url, max_turns=1))
+        first = runtime.Agent(h)
+        first.start()
+        first.submit("warm")
+        counters = first.state_dir / "meta.json"
+        stale = counters.read_bytes()
+        first.submit("start", goal="test")
+        goal = first.read_goal()
+        first.save_goal(dict(goal, status="active", tokens_used=0, steps=0))
+        counters.write_bytes(stale)
+        (first.out_dir / "t999_c1.txt").write_text("keep")
+        current = runtime.Agent(h)
+        current.start()
+        assert current.meta["turn"] == 2 and current.meta["model_calls"] == 2
+        assert current.read_goal()["tokens_used"] == 151
+        current.submit("continue", goal="resume")
+        assert (first.out_dir / "t999_c1.txt").read_text() == "keep"
+        assert "later" in (first.out_dir / "t1000_c1.txt").read_text()
+        assert current.read_goal()["steps"] == 2 and current.read_goal()["tokens_used"] == 303
+        assert meta(h)["model_calls"] == 3 and meta(h)["input_tokens"] == 3003
+        with pytest.raises(FileExistsError):
+            current.tool_bash({"command": "echo overwrite"}, 1)
+    finally:
+        server.close()

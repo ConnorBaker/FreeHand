@@ -1,0 +1,20 @@
+# Interruption recovery on the experimental goals branch
+
+This is a downstream integration guide. Start at `85fb57e` (the pre-recovery fork). The references below are
+**design references, not dependencies or wholesale cherry-picks**. Compare the linked head with the eventual merge,
+then rerun the indicated regressions before dropping a local change. Upstream numbers refer to microsoft/FreeHand.
+
+## Ownership and accounting
+
+- [#685](https://github.com/microsoft/FreeHand/pull/685) at
+  [`70ae0019`](https://github.com/microsoft/FreeHand/blob/70ae0019bbab1e950eb1db1ef5783d20211a8d26/src/freehand/runtime/agent.py#L1768-L1820)
+  motivated earlier checkpointing. Unlike its check-then-repair path, merely opening a session must not repair history.
+  Reload under exclusive ownership before a repair, and keep ownership until writes finish, including failure cleanup.
+- [#587](https://github.com/microsoft/FreeHand/pull/587) `ff2aa9a` and
+  [#623](https://github.com/microsoft/FreeHand/pull/623) `2285506` cover missing counters and provisional edits.
+  The downstream stale-counter extension comes from local fault injection: death after the journal append, after
+  tool observation, or after transcript replacement could all reuse a previous log. Allocate exclusively. An output
+  number is not a goal step. Journal usage snapshots are absolute; replay only the tail after the metadata cursor.
+  Don't infer a bill from a missing response. Old sessions without a trusted baseline retain unknown-cost semantics.
+- Keep `tests/test_state_recovery.py`, `tests/test_stop_under_lock.py` and `tests/test_transcript.py` passing.
+  The lock is the existing advisory session lock on platforms with `flock`, not a guarantee against out-of-band edits.
