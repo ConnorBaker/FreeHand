@@ -1176,7 +1176,7 @@ def test_web_e2e_goal_menu_completion_and_local_status(tmp_path, chrome_page):
         chrome_page.wait_for("input.value === '/goal '")
         _type(chrome_page, "check the output")
         _press(chrome_page, "Enter", 13)
-        chrome_page.wait_for("log.textContent.includes('Goal complete') && !view.state.busy")
+        chrome_page.wait_for("log.textContent.includes('Goal complete') && !view.state.busy && !view.sending")
         _type(chrome_page, "/goal")
         _press(chrome_page, "Enter", 13)
         chrome_page.wait_for("$('notice').textContent.includes('check the output') && !view.sending")
@@ -1197,7 +1197,8 @@ def test_web_e2e_goal_budget_pauses_once_then_edits_and_resumes(tmp_path, chrome
         chrome_page.wait_for("view.commands.some(c => c.name === 'goal')")
         _type(chrome_page, "/goal --steps 1 check output")
         _press(chrome_page, "Enter", 13)
-        chrome_page.wait_for("log.textContent.includes('Step budget reached') && !view.state.busy")
+        # A fast turn can finish on the event stream while Enter is still guarded against double submission.
+        chrome_page.wait_for("log.textContent.includes('Step budget reached') && !view.state.busy && !view.sending")
         assert chrome_page.eval("log.textContent.split('Step budget reached').length") == 2
         assert not chrome_page.eval("log.textContent.includes('stopped_goal_limit')")
         _type(chrome_page, "/goal edit")
