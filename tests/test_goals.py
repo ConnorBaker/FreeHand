@@ -447,7 +447,9 @@ def test_web_derives_only_for_direct_messages_and_pauses_before_spending_more(tm
             assert client.request(url, payload)[1]["result"] == "started"
             wait_until(lambda: not c.busy, what="web derivation")
         assert all(t["name"] != "create_goal" for t in srv.requests[0]["tools"])
-        assert [len(r["tools"]) for r in srv.requests[1:]] == [4, 4, 3]
+        ordinary = {"bash", "request_user_input", "get_goal", "update_goal"}
+        deriving = ordinary | {"create_goal"}
+        assert [{t["name"] for t in r["tools"]} for r in srv.requests[1:]] == [deriving, deriving, ordinary]
         assert c.agent.read_goal()["status"] == "complete" and c.agent.read_goal()["steps"] == 3
     finally:
         client.close()

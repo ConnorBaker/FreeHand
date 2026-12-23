@@ -151,3 +151,19 @@ def test_headless_followup_does_not_advertise_or_run_the_tool(tmp_path, isolated
         assert not ctl.state()["questions"]
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_handoff_closes_questions_even_after_the_turn_ended(tmp_path, isolated_home, wait):
+    srv = FakeResponses([[ask(wait=wait)], [say("waiting")]])
+    try:
+        ctl = start(tmp_path, srv)
+        wait_until(lambda: ctl.state()["questions"] and (wait or not ctl.busy))
+        question, = ctl.state()["questions"]
+        assert ctl.handoff(2)
+        assert not ctl.state()["questions"] and not ctl.agent.provider.open_calls(ctl.agent.items)
+        with pytest.raises(control.ControlError):
+            ctl.answer(question["id"], ["CSV", "stale.csv"])
+        assert len(srv.requests) == (1 if wait else 2)
+    finally:
+        srv.close()

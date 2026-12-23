@@ -989,6 +989,7 @@ class Controller:
                 self._title_cancelled = True  # also closes the gap before the title agent registers
                 if self._title_agent:
                     self._title_agent.cancel()
+            self.questions.clear()
             if active:
                 self.stopping = True
                 self.agent.cancel(drain_until=deadline)

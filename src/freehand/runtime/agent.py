@@ -1002,7 +1002,7 @@ class Agent:
     def load_config(self) -> None:
         p = self.h / "config.json"
         try:
-            raw = p.read_bytes()
+            raw = _osutil.read_bytes(p)
         except FileNotFoundError:
             raw = write_json(p, DEFAULT_CONFIG)
         try:
@@ -1028,7 +1028,7 @@ class Agent:
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
         try:
-            raw = p.read_bytes()
+            raw = _osutil.read_bytes(p)
         except FileNotFoundError:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
@@ -1139,6 +1139,8 @@ class Agent:
             self.meta["transcript_edit_base_len"] = self.edit_boundary
         else:
             self.meta.pop("transcript_edit_base_len", None)
+        if not self.edited_pending:
+            self.meta.pop("transcript_edit_images", None)
         raw = write_json(self.h / "transcript.json", {"items": self.items}, self.recovery.committing)
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
@@ -1162,7 +1164,7 @@ class Agent:
         follows that output so it preserves the conversation prefix of reasoning already generated."""
         p = self.h / "transcript.json"
         try:
-            raw = p.read_bytes()
+            raw = _osutil.read_bytes(p)
         except FileNotFoundError:
             return
         digest = sha(raw)
@@ -1187,7 +1189,12 @@ class Agent:
         self.saved_len = len(items)
         self.transcript_sha = digest
         self.edited_pending = True
-        self.edit_boundary = len(items)
+        self.meta.pop("transcript_edit_images", None)
+        self.edit_boundary = before if append_view else len(items)
+        if append_view:
+            # These images follow the native tool exchange, not the original prefix on disk. On rejection
+            # remove only the images; keep the entire exchange and any later input, including across resume.
+            self.meta["transcript_edit_images"] = [before + len(tail), len(extra)]
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail and not append_view else ""
         self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
@@ -1217,7 +1224,7 @@ class Agent:
         except SessionChanged:
             return False
         try:
-            if sha((self.h / "transcript.json").read_bytes()) != theirs:
+            if sha(_osutil.read_bytes(self.h / "transcript.json")) != theirs:
                 return False
         except FileNotFoundError:
             return False
@@ -1265,7 +1272,7 @@ class Agent:
             raise ValueError("Check the saved transcript before changing this conversation.")
         if self.edited_pending:
             good = self.state_dir / "transcript.last_good.json"
-            if not good.is_file() or sha(good.read_bytes()) != self.transcript_sha:
+            if not good.is_file() or sha(_osutil.read_bytes(good)) != self.transcript_sha:
                 raise ValueError("Resolve the pending transcript edit before changing this conversation.")
             self.edited_pending, self.edit_boundary = False, None
         self._reconcile()
@@ -1306,10 +1313,11 @@ class Agent:
                 # An offline edit hasn't been accepted just because it passed structural validation.
                 self.edited_pending = True
                 self.edit_boundary = len(self.items)
+                self.meta.pop("transcript_edit_images", None)
             self.transcript_sha = digest
         except (ValueError, RecursionError):
             good = self.state_dir / "transcript.last_good.json"
-            self.items = _transcript.load(good.read_bytes(), self.provider.name)
+            self.items = _transcript.load(_osutil.read_bytes(good), self.provider.name)
             self.edited_pending = False
             self.transcript_sha = ""  # Revisit the edit through the normal validation and reporting path.
         self.saved_len = len(self.items)
@@ -1806,13 +1814,14 @@ class Agent:
             self._check_cancel()
             self.recovery.update(outfile.stem, state="dispatching", position=self.recovery.position(),
                                  background=background, timeout=timeout, header=f.tell())
-            argv = [shell, "-lc", cmd]
+            env = _osutil.bash_env(env)
             with self._cancel_lock:
                 self._check_admission()
                 if self._admission and op:
                     self._admission.export(env, op["id"])
-                p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+                argv = _osutil.bash_argv(shell, cmd, env)
+                p = _osutil.popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, env=env)
         try:
             self.recovery.update(outfile.stem, state="running")
         except BaseException:
@@ -1873,7 +1882,12 @@ class Agent:
         with self._cleanup_lock:
             if p.poll() is not None:
                 return
-            stopped = self._stopping[p] = _processes.terminate(p)
+            if _osutil.WINDOWS:
+                _osutil.kill_tree(p)
+                stopped = False  # the fallback cannot verify all descendants
+            else:
+                stopped = _processes.terminate(p)
+            self._stopping[p] = stopped
         if not stopped:
             self.journal("cleanup_unverified", pid=p.pid)
             self.log("Command stopped or stopping; descendant cleanup could not be verified.")
@@ -1882,7 +1896,7 @@ class Agent:
                    background: bool = False) -> str:
         killed = False
         try:
-            rc = p.wait(timeout=timeout) if background else self._wait_command(p, timeout)
+            rc = _osutil.wait(p, timeout=timeout) if background else self._wait_command(p, timeout)
         except KeyboardInterrupt:
             self._kill_bash(p)
             rc = p.wait()
@@ -2474,7 +2488,14 @@ class Agent:
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     try:
                         tail = self.items[self.edit_boundary:] if self.edit_boundary is not None else []
-                        self.items = _transcript.load(last_good.read_bytes(), self.provider.name, tail=tail) + tail
+                        span = self.meta.get("transcript_edit_images")
+                        if (self.edit_boundary is not None and isinstance(span, list) and len(span) == 2
+                                and all(type(n) is int and n >= 0 for n in span)):
+                            at, count = span[0] - self.edit_boundary, span[1]
+                            if (0 <= at <= len(tail) - count and all(_image_message(it) for it in tail[at:at + count])):
+                                del tail[at:at + count]
+                        accepted = _transcript.load(_osutil.read_bytes(last_good), self.provider.name, tail=tail)
+                        self.items = accepted + tail
                     except (ValueError, RecursionError) as invalid:
                         return "error", f"Cannot restore the last accepted transcript: {invalid}"
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"

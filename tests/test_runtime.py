@@ -515,7 +515,8 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    inputs = [request["input"] for request in srv.requests]
+    from freehand.runtime.progress import old_note
+    inputs = [[it for it in request["input"] if not old_note(it)] for request in srv.requests]
     assert len(inputs) == 3
     images = []
     for i, (previous, sent) in enumerate(zip(inputs, inputs[1:])):
@@ -751,3 +752,46 @@ def test_an_edit_counts_as_viewing_images_only_when_it_adds_images_and_nothing_e
     assert mod.viewed_images(before, [before[0], *labelled[1:2], *before[2:]]) is None
     assert mod.viewed_images(before, [{"role": "user", "content": "rewritten"}, *before[1:], appended[-1]]) is None
     assert mod.viewed_images(before, [*before[1:], appended[-1]]) is None   # an item dropped as well
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_rejected_appended_images_keep_the_native_tool_exchange(tmp_path, resume):
+    cmd = "echo ran >> effects\n" + IMAGE_INTO_TRANSCRIPT + "\n" + IMAGE_INTO_TRANSCRIPT
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if len(requests) == 2:
+                reply(self, 422, {"error": {"message": "messages.1.content: invalid type"}})
+            else:
+                output = [call("bash", 1, command=cmd)] if len(requests) == 1 else [say("recovered")]
+                reply(self, 200, {"status": "completed", "output": output,
+                                  "usage": {"input_tokens": 12, "output_tokens": 3}})
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, max_turns=1 if resume else 5)
+        (tmp_path / "work/img.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+        runtime = load_runtime(h)
+        if resume:
+            runtime.Agent(h).run()
+            cfg = h / "config.json"
+            cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "max_turns": 5}))
+        assert runtime.Agent(h).run() == 0
+        assert len(requests) == 3
+        def _image(it):
+            return any(p.get("type") == "input_image" for p in it.get("content", []) if isinstance(p, dict))
+
+        assert sum(_image(it) for it in requests[1]["input"]) == 2
+        retry = requests[2]["input"]
+        assert not any(_image(it) for it in retry)
+        assert [it["type"] for it in retry if it.get("call_id")] == ["function_call", "function_call_output"]
+        assert (tmp_path / "work/effects").read_text().splitlines() == ["ran"]
+        assert "transcript_edit_images" not in meta(h)
+    finally:
+        server.shutdown()
+        server.server_close()

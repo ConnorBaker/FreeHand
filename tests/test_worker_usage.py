@@ -36,7 +36,7 @@ def test_only_direct_sessions_and_live_workers_count(tmp_path, isolated_home):
     with a._session_lock():
         assert workers.usage(lead.h, lead.meta) == expected
         assert "incomplete" in lead.worker_summary()
-    if workers.fcntl is not None:  # a killed process cannot remain live just by leaving its last receipt
+    if workers.osutil.can_lock():  # a killed process cannot remain live just by leaving its last receipt
         expected["active"] = 0
     assert workers.usage(lead.h, lead.meta, {"tokens_used": 5}) == expected  # legacy goal: no scope
     assert "Session uncached" in lead.worker_summary({"tokens_used": 5})

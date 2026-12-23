@@ -54,7 +54,7 @@ def test_rewind_retains_spending_by_another_client(conversation, monkeypatch, in
     assert len(server.requests) == 2
 
 
-@pytest.mark.skipif(session.fcntl is None, reason="requires session locking")
+@pytest.mark.skipif(not session.osutil.can_lock(), reason="requires session locking")
 def test_busy_rewind_cannot_write_or_restore_files(conversation, monkeypatch):
     writer, _ = conversation
     h = writer.h
@@ -98,7 +98,7 @@ def test_rewind_revalidates_after_unlocked_confirmation(conversation, monkeypatc
     def restore(commit, **kwargs):
         if kwargs.get("force"):
             pytest.fail("restored a stale selection")
-        if session.fcntl is not None:
+        if session.osutil.can_lock():
             with pytest.raises(SessionBusy):
                 writer.submit("cannot interleave")
         raise SnapshotConflict(["file"])
@@ -114,7 +114,7 @@ def test_rewind_revalidates_after_unlocked_confirmation(conversation, monkeypatc
     assert "Cannot rewind" in app.c.file.getvalue()
 
 
-@pytest.mark.skipif(session.fcntl is None, reason="requires session locking")
+@pytest.mark.skipif(not session.osutil.can_lock(), reason="requires session locking")
 def test_managed_rewind_holds_both_locks_through_message_commit(tmp_path, monkeypatch):
     monkeypatch.setattr(control.Controller, "watch", lambda self: None)
     h = session.create(tmp_path, interactive=True, overrides={"auth": "none"})
@@ -205,7 +205,7 @@ def history_files(h):
                                                        ".state/meta.json", ".state/transcript.last_good.json")}
 
 
-@pytest.mark.skipif(session.fcntl is None, reason="requires session locking")
+@pytest.mark.skipif(not session.osutil.can_lock(), reason="requires session locking")
 def test_switch_is_exclusive_including_config_commit(conversation, monkeypatch):
     writer, server = conversation
     h = writer.h

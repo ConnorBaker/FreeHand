@@ -240,7 +240,7 @@ def test_fork_keeps_journal_and_billed_metadata_in_one_snapshot(tmp_path, monkey
     from freehand import session
     from freehand.runtime.agent import Agent, SessionBusy
 
-    if session.fcntl is None:
+    if not session.osutil.can_lock():
         pytest.skip("requires session locking")
     server = FakeResponses([[say("one")], [say("two")]])
     try:
