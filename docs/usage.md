@@ -130,9 +130,17 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
-Use `/context edits last full` to expand long cuts in the terminal. The viewer reads the saved call trace;
-older traces may not contain the complete pre-edit history. Neither viewer changes your context.
 
+### Inspecting context
+
+`/context view` shows the current transcript by item type and estimated token share. For example, if a long
+build log is taking up most of the window, look for it under **Largest items**. If the model later replaces
+that log with a short summary, `/context edits last` shows the before-and-after diff. Use `/context edits` to
+pick an earlier edit or `/context edits 2 full` to expand folded lines in the second edit.
+
+In the browser, open `/context` and switch between **Now** and **Edits**, or click an edit in the conversation.
+These views read local data without changing the transcript or calling the model. Older traces may not record
+the full pre-edit history. In the terminal, `/context` without arguments opens the transcript in your editor.
 
 ## Session goals
 
