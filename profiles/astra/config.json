@@ -1,0 +1,16 @@
+{
+  "model": "gpt-6.3-astra",
+  "model_options": {
+    "gpt-6.3-astra": {
+      "reasoning_effort": "max",
+      "context_window": 272000
+    }
+  },
+  "compaction": {
+    "enabled": true,
+    "threshold_tokens": 220000,
+    "reserve_tokens": 32768,
+    "keep_recent_tokens": 50000
+  },
+  "theme": "dark"
+}

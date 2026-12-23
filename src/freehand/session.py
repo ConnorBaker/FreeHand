@@ -157,9 +157,13 @@ def settings_path() -> Path:
 def read_settings() -> dict[str, Any]:
     """The person's settings; {} when there is no file. A file that is not a JSON object raises SettingsError, so
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
-    path = settings_path()
+    return read_settings_file(settings_path())
+
+
+def read_settings_file(path: Path) -> dict[str, Any]:
+    """Validate settings without creating a home directory (also used for profile previews)."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = osutil.read_text(path)
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -177,6 +181,14 @@ def read_settings() -> dict[str, Any]:
         validate(data.get("compaction"))
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
+    per_model = data.get("model_options")
+    if per_model is not None and not isinstance(per_model, dict):
+        raise SettingsError(f"{path}: model_options must be a JSON object ({{...}}) of model IDs, not "
+                            f"{type(per_model).__name__}. Fix it, or move the file away to start from the defaults.")
+    for model, options in (per_model or {}).items():
+        if not isinstance(options, dict):
+            raise SettingsError(f"{path}: model_options[{model!r}] must be a JSON object ({{...}}), not "
+                                f"{type(options).__name__}. Fix it, or move the file away to start from the defaults.")
     return data
 
 

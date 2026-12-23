@@ -83,6 +83,9 @@
         {
           inherit freehand;
           default = freehand;
+          install-astra-profile = pkgs.writeShellScriptBin "install-astra-profile" ''
+            exec ${pkgs.python314}/bin/python3 -IB ${self}/scripts/install-astra-profile.py "$@"
+          '';
         }
       );
 
