@@ -113,9 +113,7 @@ def account(meta: dict[str, Any], tokens: int) -> None:
         counts[scope] += tokens
 
 
-def _running(state: Path, meta: dict[str, Any]) -> bool:
-    if meta.get("status") != "running":
-        return False
+def _holds_session_lock(state: Path) -> bool:
     if fcntl is None:
         return True
     # A killed worker leaves stale metadata. Don't take an exclusive lock, create a file, or wait for a live one.
@@ -169,7 +167,7 @@ def usage(parent: Path, meta: dict[str, Any], goal: dict[str, Any] | None = None
             result["sessions"] += 1
             result["worker_tokens"] += amount
             if (not scope or data.get("parent_goal") == scope) and data.get("status") == "running":
-                if _running(state, data):
+                if _holds_session_lock(state):
                     result["active"] += 1
                 elif data.get("parent_operation"):
                     result["unavailable"] += 1  # the owner died without final accounting

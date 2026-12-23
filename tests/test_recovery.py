@@ -59,6 +59,27 @@ def start(h):
     return agent
 
 
+def test_one_commit_retires_the_batch_and_delivered_receipts_together(tmp_path, monkeypatch):
+    server = FakeResponses([[call("bash", 1, command="true")], [say("done")]])
+    try:
+        a = Agent(make_session(tmp_path, server.url))
+        a.start()
+        a.recovery.interrupt(None, neutral=True)
+        snapshots = []
+        save = a.recovery.save
+
+        def record():
+            save()
+            snapshots.append((bool(a.recovery.batch), bool(a.recovery.markers)))
+
+        monkeypatch.setattr(a.recovery, "save", record)
+        assert a.submit("continue") == ("replied", "done")
+        assert (True, True) in snapshots and snapshots[-1] == (False, False)
+        assert (False, True) not in snapshots and not a.recovery.path.exists()
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("cut", ["tool_start", "dispatch", "journal", "tool_end", "transcript"])
 def test_hard_exit_does_not_repeat_or_invent_results(tmp_path, cut):
     server = FakeResponses([[say("warm")], [call("bash", 1, command="echo one >> effects; echo evidence"),

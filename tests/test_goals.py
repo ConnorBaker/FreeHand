@@ -119,6 +119,23 @@ def test_step_budget_resume_edit_and_clear_with_session_lock(tmp_path, srv):
     assert not b.read_goal() and len(srv.requests) == 7
 
 
+def test_token_budget_is_checked_again_between_commands_in_one_reply(tmp_path, srv, monkeypatch):
+    srv.script = [[call("bash", 1, command="true"), call("bash", 2, command="touch forbidden")]]
+    a = start(tmp_path, srv)
+    run = a.tool_bash
+
+    def with_keepalive(args, k):
+        result = run(args, k)
+        a.account({"usage": {"input_tokens": 100}}, keepalive=True)
+        return result
+
+    monkeypatch.setattr(a, "tool_bash", with_keepalive)
+    assert a.submit("/goal task", goal="--tokens 200 task")[0] == "stopped_goal_budget"
+    assert a.read_goal()["tokens_used"] == 250 and not (tmp_path / "work" / "forbidden").exists()
+    assert a.items[-1]["output"] == "Token budget reached. No further commands were run."
+    assert not a.provider.open_calls(a.items)
+
+
 def test_token_budget_counts_uncached_input_and_output_across_resumes(tmp_path, srv):
     srv.script = [[call("get_goal", 1)], [call("bash", 2, command="touch forbidden")],
                   [say("Other work")], [complete()], [say("Finished")]]

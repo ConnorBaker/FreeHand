@@ -751,11 +751,6 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
-_USAGE_KEYS = ("model_calls", "input_tokens", "cached_tokens", "output_tokens", "cache_write_tokens",
-               "reasoning_tokens", "cost_usd", "cost_known", "model_latency_s", "last_context_tokens",
-               "cache_keepalives", "cache_keepalive_cost_usd", "worker_tokens_by_goal")
-
-
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -779,7 +774,6 @@ class Agent:
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
-        self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
@@ -835,9 +829,7 @@ class Agent:
         self._journal_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._stopping: dict[subprocess.Popen, bool] = {}
-        self._output_turn = 0
         self.recovery = _recovery.Recovery(root, write_json)
-        self._goal_usage: dict[str, Any] = {}
 
     @property
     def tools(self) -> list[dict[str, Any]]:
@@ -876,19 +868,6 @@ class Agent:
             self.neutral_stop = False
             self._drain_until = None
 
-    def handoff(self, grace_s: float) -> None:
-        """Close admission now; give already dispatched commands a single shared deadline. No extra model turn."""
-        with self._cancel_lock:
-            deadline = time.monotonic() + grace_s
-            if self._cancel.is_set() and self._drain_until is None:
-                return  # never turn an emergency stop back into a graceful one
-            self._drain_until = min(self._drain_until or deadline, deadline)
-            if self._admission:
-                self._admission.close()
-            self.neutral_stop = True
-            self._cancel.set()
-        self.cancel(drain=True)
-
     def _set_abort(self, fn: Callable[[], None] | None) -> None:
         with self._cancel_lock:
             self._abort = fn
@@ -899,18 +878,25 @@ class Agent:
             except Exception:  # noqa: BLE001
                 pass
 
-    def cancel(self, *, keep_background: bool = False, drain: bool = False) -> None:
-        """Interrupt foreground work. A session shutdown takes precedence over a terminal interrupt."""
+    def cancel(self, *, keep_background: bool = False, drain_until: float | None = None) -> None:
+        """Stop dispatch immediately. Only a planned controller handoff lets admitted commands drain."""
         with self._cancel_lock:
+            if drain_until is not None:
+                if self._cancel.is_set() and self._drain_until is None:
+                    return  # never downgrade an emergency stop or extend an earlier deadline
+                if self._drain_until is not None:
+                    drain_until = min(self._drain_until, drain_until)
+                if self._admission:
+                    self._admission.close()
+                self.neutral_stop = True
             if not self._cancel.is_set() or not keep_background:
                 self._keep_background = keep_background
+            self._drain_until = drain_until
             self._cancel.set()
-            if not drain:
-                self._drain_until = None
             proc, resp, abort = self._proc, self._resp, self._abort
         with self._inbox_lock:
             self._inbox_lock.notify()
-        if proc is not None and not drain:
+        if proc is not None and drain_until is None:
             self._kill_bash(proc)
         if abort is not None:
             try:
@@ -1006,7 +992,7 @@ class Agent:
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
         # A watcher and the main loop can both append. Never splice a receipt onto a torn last record.
-        with self._journal_lock, (self.log_dir / "journal.jsonl").open("a+b") as f:
+        with self._journal_lock, self.recovery.journal.open("a+b") as f:
             if f.tell():
                 f.seek(-1, os.SEEK_END)
                 if f.read(1) != b"\n":
@@ -1101,8 +1087,7 @@ class Agent:
                               f"not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
-            self.save_transcript()
-            self.save_meta()
+            self.save_state()
 
     def append_note(self, text: str) -> None:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
@@ -1121,8 +1106,7 @@ class Agent:
             self.notes.append(f"[harness] {added} tool call(s) had no result because the agent process stopped "
                               "before they returned; outcomes unknown. Check effects before repeating work.")
             self.journal("tool_result_repair", added=added)
-            self.save_transcript()
-            self.save_meta()
+            self.save_state()
         return added
 
     # ---- classifier refusals ------------------------------------------------------------------------------------- #
@@ -1164,6 +1148,15 @@ class Agent:
         if good and not self.edited_pending:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
 
+    def save_state(self) -> None:
+        self.save_transcript()
+        self.save_meta()
+
+    def commit_batch(self, receipts: set[str] | None = None) -> None:
+        # A failed history write must leave both the batch and outstanding notifications recoverable.
+        self.save_state()
+        self.recovery.complete(receipts)
+
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit
         follows that output so it preserves the conversation prefix of reasoning already generated."""
@@ -1172,7 +1165,8 @@ class Agent:
             raw = p.read_bytes()
         except FileNotFoundError:
             return
-        if sha(raw) == self.transcript_sha:
+        digest = sha(raw)
+        if digest == self.transcript_sha:
             return
         tail = self.items[self.saved_len:]
         try:
@@ -1180,7 +1174,7 @@ class Agent:
         except (ValueError, RecursionError) as exc:
             self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
                               "the previous transcript is used.")
-            self.transcript_sha = sha(raw)
+            self.transcript_sha = digest
             return
         before = self.saved_len
         old = self.items[:before]
@@ -1191,7 +1185,7 @@ class Agent:
         self.trace.edit(self.meta["turn"], when, old, items)
         self.items = self.items + extra if append_view else items + tail
         self.saved_len = len(items)
-        self.transcript_sha = sha(raw)
+        self.transcript_sha = digest
         self.edited_pending = True
         self.edit_boundary = len(items)
         self.meta["transcript_edits"] += 1
@@ -1233,86 +1227,23 @@ class Agent:
 
     def save_meta(self) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        self.meta["journal_position"] = self.journal_position()
+        self.meta["journal_position"] = self.recovery.position()
         if self.active_goal and self.active_goal.state["status"] == "active":
             self.save_goal(self.active_goal.snapshot())
-        elif self._goal_usage and (goal := self.read_goal()):
+        elif self.recovery.goal_usage and (goal := self.read_goal()):
             self.save_goal(goal)
         write_json(self.state_dir / "meta.json", self.meta)
-        self._goal_usage = {}
-
-    def journal_position(self) -> int:
-        try:
-            return (self.log_dir / "journal.jsonl").stat().st_size
-        except FileNotFoundError:
-            return 0
+        self.recovery.goal_usage = {}
 
     def _usage_checkpoint(self) -> dict[str, Any]:
-        # Absolute values, not increments: a crash between saving goal.json and meta.json cannot double charge.
-        usage = {k: self.meta[k] for k in _USAGE_KEYS if k in self.meta}
-        if self.active_goal:
-            snap = self.active_goal.snapshot()
-            keys = ("worker_scope", "recovery_scope", "steps", "run_steps", "tokens_used")
-            usage["goal"] = {k: snap[k] for k in keys if k in snap}
-        return usage
-
-    def _recover_counters(self, meta: dict[str, Any]) -> None:
-        # A valid but stale counter is not an allocation guarantee. Keep output numbering out of goal budgets.
-        for path in self.out_dir.iterdir():
-            match = re.fullmatch(r"t([0-9]{1,18})_c[0-9]+\.txt", path.name)
-            if match:
-                self._output_turn = max(self._output_turn, int(match[1]))
-        valid = type(meta.get("turn")) is int and meta["turn"] >= 0
-        last = meta["turn"] if valid else 0
-        offset = meta.get("journal_position")
-        self._goal_usage = {}
-        journal = self.log_dir / "journal.jsonl"
-        if offset is not None and (type(offset) is not int or not 0 <= offset <= self.journal_position()):
-            # A shorter or replaced journal isn't a trusted continuation of this metadata snapshot.
-            self.meta["cost_known"] = False
-            offset = None
-        if journal.is_file():
-            with journal.open("rb") as records:
-                if offset is not None:
-                    records.seek(offset)
-                for line in records:
-                    try:
-                        record = json.loads(line)
-                    except (ValueError, RecursionError):
-                        self.meta["cost_known"] = False
-                        continue
-                    if not isinstance(record, dict) or type(record.get("turn")) is not int:
-                        continue
-                    turn = record["turn"]
-                    last = max(last, turn)
-                    if record.get("kind") not in ("model_call", "cache_keepalive"):
-                        continue
-                    checkpoint = record.get("usage_checkpoint")
-                    if not isinstance(checkpoint, dict):
-                        if valid and turn > meta["turn"]:
-                            self.meta["cost_known"] = False  # legacy receipt without an accounting boundary
-                        continue
-                    if not valid:
-                        continue  # no trusted baseline (e.g. a copied conversation)
-                    # Never roll back absolute counters or let a later good record hide an accounting gap.
-                    totals = ("model_calls", "cache_keepalives", "cost_usd", "input_tokens", "cached_tokens",
-                              "output_tokens", "reasoning_tokens", "cache_write_tokens", "cache_keepalive_cost_usd")
-                    if any(type(checkpoint.get(k, 0)) not in (int, float)
-                           or not checkpoint.get(k, 0) >= self.meta.get(k, 0) for k in totals):
-                        self.meta["cost_known"] = False
-                        continue
-                    known = self.meta.get("cost_known", True) and checkpoint.get("cost_known", True)
-                    self.meta.update({k: checkpoint[k] for k in _USAGE_KEYS if k in checkpoint})
-                    self.meta["cost_known"] = known
-                    self._goal_usage = checkpoint.get("goal", {})
-        self.meta["turn"] = last if valid else max(last, self._output_turn)
+        return _recovery.usage_checkpoint(self.meta, self.active_goal)
 
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
         self.session_config()
         disk = read_json(self.state_dir / "meta.json", {})
         if (self.recovery.path.exists() or self.provider.open_calls(self.items) or not isinstance(disk, dict)
-                or disk.get("journal_position", 0) != self.journal_position()
+                or disk.get("journal_position", 0) != self.recovery.position()
                 or disk.get("journal_position") != self.meta.get("journal_position")
                 or disk.get("transcript_sha", "") != self.meta.get("transcript_sha")):
             self.load_state()
@@ -1349,9 +1280,6 @@ class Agent:
 
     def _reconcile(self) -> None:
         self.recovery.load()
-        # A crash before opening the log (or a non-Bash call) leaves a reservation but no file.
-        for key in self.recovery.operations:
-            self._output_turn = max(self._output_turn, int(key[1:key.index("_")]))
         self.recovery.restore(self)
         self.repair_tool_pairs()
 
@@ -1361,7 +1289,7 @@ class Agent:
         if not isinstance(meta, dict):
             meta = {}
         self.meta.update(meta)
-        self._recover_counters(meta)
+        self.recovery.recover_counters(self.meta, meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         boundary = self.meta.get("transcript_edit_base_len")
         self.edit_boundary = boundary if self.edited_pending and type(boundary) is int and boundary >= 0 else None
@@ -1825,8 +1753,7 @@ class Agent:
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
         self.edit_boundary = len(self.items)
-        self.save_transcript()
-        self.save_meta()
+        self.save_state()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
                               reason=reason, fallback=not opts["enabled"])
@@ -1834,7 +1761,7 @@ class Agent:
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
     def out_path(self, k: int) -> Path:
-        return self.out_dir / f"t{max(self.meta['turn'], self._output_turn):03d}_c{k}.txt"
+        return self.out_dir / f"t{max(self.meta['turn'], self.recovery.output_turn):03d}_c{k}.txt"
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
         gate = self.tools_gate
@@ -1877,7 +1804,7 @@ class Agent:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
             self._check_cancel()
-            self.recovery.update(outfile.stem, state="dispatching", position=self.journal_position(),
+            self.recovery.update(outfile.stem, state="dispatching", position=self.recovery.position(),
                                  background=background, timeout=timeout, header=f.tell())
             argv = [shell, "-lc", cmd]
             with self._cancel_lock:
@@ -2128,8 +2055,7 @@ class Agent:
         self.meta["finish_summary"] = summary
         (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
         self.journal("finish", status=status, summary=summary[:2000])
-        self.save_transcript()
-        self.save_meta()
+        self.save_state()
         cost = f"${self.meta['cost_usd']:.2f}" if self.meta.get("cost_known", True) else "cost unknown"
         self.log(f"finished: {status} after {self.meta['turn']} turns, {cost}")
 
@@ -2141,7 +2067,6 @@ class Agent:
             previous.close()
         self.provider = _providers.get(self.cfg.get("provider"))
         resumed = self.load_state()
-        self.state_loaded = True
         if self.provider.name == _providers.COPILOT:
             self.provider.apply_window(self)
         self.load_prompt()
@@ -2194,26 +2119,7 @@ class Agent:
         write_json(self.state_dir / "goal.json", state)
 
     def read_goal(self) -> dict[str, Any]:
-        try:
-            state = read_json(self.state_dir / "goal.json", {})
-        except ValueError:
-            return {}
-        if (not isinstance(state, dict) or not isinstance(state.get("objective"), str)
-                or not isinstance(state.get("criteria", ""), str) or type(state.get("deriving", False)) is not bool
-                or (state.get("deriving") and "criteria" in state)
-                or not isinstance(state.get("status"), str) or type(state.get("steps")) is not int
-                or any(k in state and (not isinstance(state[k], str) or not re.fullmatch("[0-9a-f]{32}", state[k]))
-                       for k in ("worker_scope", "recovery_scope"))
-                or any(type(state.get(k, 0)) is not int or state.get(k, 0) < 0
-                       for k in ("tokens_used", "time_used_seconds", "run_steps"))
-                or any(state.get(k) is not None and (type(state[k]) is not int or state[k] < 1)
-                       for k in ("step_budget", "token_budget"))):
-            return {}
-        usage = self._goal_usage
-        if (_goals.recovery_scope(usage) and _goals.recovery_scope(usage) == _goals.recovery_scope(state)
-                and usage["steps"] >= state["steps"] and usage["tokens_used"] >= state.get("tokens_used", 0)):
-            state.update(usage)
-        return state
+        return _goals.read(self.state_dir / "goal.json", self.recovery.goal_usage)
 
     def goal_status(self) -> str:
         state = self.read_goal()
@@ -2268,7 +2174,7 @@ class Agent:
         lines = [f"{key}  PID {pid}  {cmd}" for key, pid, cmd in jobs] or ["No running background commands."]
         if pending := self.pending_status():
             lines.append(pending)
-        if recent := _recovery.recent(self.log_dir / "journal.jsonl"):
+        if recent := _recovery.recent(self.recovery.journal):
             lines.extend(["Recent exits:", *recent])
         return "\n".join(lines)
 
@@ -2362,7 +2268,7 @@ class Agent:
             self.save_meta()
             return status, summary
 
-    def interrupted(self) -> None:
+    def interrupted(self, partial: dict[str, Any] | None = None) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
         self.recovery.restore(self, interrupted=True)
@@ -2371,14 +2277,14 @@ class Agent:
         # A draining command can finish a valid edit even though _wait_bash exits via cancellation.
         # Close the unsaved tool tail first so it can be validated alongside the provisional prefix.
         self.load_transcript_if_edited(when="mid-turn")
+        if partial is not None:
+            self.items.append(partial)  # keep it after the validated prefix, in the same save as the stop
         goal = self.active_goal
         scope = goal.scope if goal and not goal.outcome else None
         self.recovery.interrupt(scope, neutral=self.neutral_stop or not self._interactive)
         self.journal("interrupt", **({"reason": "handoff"} if self._drain_until is not None else {}))
         self.meta["status"] = "running" if self._background else "idle"
-        self.save_transcript()
-        self.save_meta()
-        self.recovery.complete()
+        self.commit_batch()
 
     def run_turn(self, interactive: bool = False, on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
@@ -2436,6 +2342,11 @@ class Agent:
         delivering: dict[str, dict[str, Any]] = {}
         rollback: tuple[list[dict[str, Any]], bool, int | None] | None = None
 
+        def context_full() -> tuple[str, str]:
+            window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+            return "context_full", (f"the context no longer fits the model's window{window} tokens "
+                                    f"(last request: {self.meta['last_context_tokens']:,} tokens before this turn)")
+
         def limit() -> tuple[str, str] | None:
             if self.meta["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
@@ -2485,7 +2396,7 @@ class Agent:
             if rollback is not None:  # Background results and messages can arrive during a forced summary.
                 rollback[0].extend(self.items[pending_start:])
             m["turn"] += 1
-            self._output_turn = max(self._output_turn + 1, m["turn"])
+            self.recovery.output_turn = max(self.recovery.output_turn + 1, m["turn"])
             if rollback is None:
                 # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.
                 before = self.items, self.edited_pending, self.edit_boundary
@@ -2529,7 +2440,7 @@ class Agent:
             self.observe("model_call", turn=m["turn"])
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
-                self.initial_meter = m["turn"] - empty_replies == start_turn + 1 and not waiting
+                self.initial_meter = m["turn"] - empty_replies == start_turn + 1
                 self.request_note = "\n".join(notes)
                 original = self.items
                 if candidate is not None:
@@ -2550,16 +2461,13 @@ class Agent:
                     if rollback is None and self.compact_context(force=True):
                         rollback = before
                         continue
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
+                    return context_full()
                 if rollback is not None and exc.rejects_transcript_edit():
                     # Retrying the restored, over-threshold history would pay for the same summary again.
                     self.items, self.edited_pending, self.edit_boundary = rollback
                     self.context_est = _compaction.context_tokens(self)
                     self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
-                    self.save_transcript()
-                    self.save_meta()
+                    self.save_state()
                     return "error", ("The service rejected the compacted conversation. Restored the original and "
                                      "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 last_good = self.state_dir / "transcript.last_good.json"
@@ -2574,8 +2482,7 @@ class Agent:
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
                     self.journal("transcript_revert", error=exc.body[:1500])
                     self.edited_pending = False
-                    self.save_transcript()
-                    self.save_meta()
+                    self.save_state()
                     continue
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
@@ -2592,8 +2499,7 @@ class Agent:
                                          "so every image attached so far was removed from your transcript. "
                                          "Inspect such files with bash before viewing them. Error: " + exc.body[:1000])
                     self.journal("image_strip", error=exc.body[:1000])
-                    self.save_transcript()
-                    self.save_meta()
+                    self.save_state()
                     continue
                 if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
                         and self.provider.strip_reasoning(self.items)):
@@ -2601,8 +2507,7 @@ class Agent:
                     self.append_note("[harness] the API rejected earlier reasoning items (HTTP 400), so "
                                      "they were removed from your transcript. Error: " + exc.body[:1000])
                     self.journal("reasoning_strip", error=exc.body[:1000])
-                    self.save_transcript()
-                    self.save_meta()
+                    self.save_state()
                     continue
                 if exc.code == USAGE_LIMIT_CODE:
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
@@ -2611,9 +2516,7 @@ class Agent:
                         r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
                         r"exceeded the model's context size",
                         exc.body, re.I):
-                    window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-                    return "context_full", (f"the context no longer fits the model's window{window} tokens "
-                                            f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
+                    return context_full()
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
@@ -2628,20 +2531,18 @@ class Agent:
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
-                self.save_transcript()
-                self.save_meta()
-                self.recovery.acknowledge(receipts)
+                self.commit_batch(receipts)
                 return "stopped_refusal", refused
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
-            if not calls and not reply.strip() and resp.get("status") != "incomplete":
+            # Reaching the output limit isn't a decision to stop. A cut-off reply gets another call.
+            ended = not calls and resp.get("status") != "incomplete"
+            if ended and not reply.strip():
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
                 retry_note = "\n".join(notes)
                 self.items.extend(item for item in new_items if item.get("role") == "user")
-                self.save_transcript()
-                self.save_meta()
-                self.recovery.acknowledge(receipts)
+                self.commit_batch(receipts)
                 delivering.clear()
                 if empty_replies >= 3:
                     return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
@@ -2669,8 +2570,8 @@ class Agent:
             reporting = bool(goal and goal.outcome)
             for k, call in enumerate(calls, 1):
                 self._check_admission()
-                key = self.out_path(k).stem
-                name = call.get("name")
+                path = self.out_path(k)
+                key, name = path.stem, call.get("name")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
@@ -2678,35 +2579,30 @@ class Agent:
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                goal_tool = name in ("get_goal", "create_goal", "update_goal")
-                if goal and (reporting or goal_tool or goal.token_limit()):
-                    # Pair even rejected calls. A budget stop or a reporting-only reply cannot run a command.
-                    if reporting:
-                        result = "The goal has ended. No further commands were run."
-                    elif goal.token_limit() and name != "update_goal":
-                        result = "Token budget reached. No further commands were run."
-                    elif (result is None and name == "update_goal" and (self._background or unseen)
-                          and args.get("status") in ("complete", "blocked")):
+                blocked = goal.tool_block(name) if goal else None
+                if goal and (blocked or name in _goals.TOOL_NAMES):
+                    result = blocked or result  # even a rejected call needs a paired result
+                    if (result is None and name == "update_goal" and (self._background or unseen)
+                            and args.get("status") in ("complete", "blocked")):
                         # A command may already have exited but its result has not reached the model yet.
                         result = "Inspect pending background results before ending the goal. The goal is still active."
                         # Only a live job can wake the wait. Other receipts ride normal budgeted turns.
                         waiting = bool(self._background) and len(calls) == 1
                     elif result is None:
-                        self.recovery.update(key, state="dispatching", position=self.journal_position())
+                        self.recovery.update(key, state="dispatching", position=self.recovery.position())
                         result = goal.tool(name, args, alone=len(calls) == 1 and resp.get("status") == "completed")
                     self.recovery.reply(key, result)
                     self.journal("goal_tool", tool=name)
                     self.items.append(self.provider.tool_result(call.get("call_id"), result))
                     outcomes.append((str(name), "get_goal" if name == "get_goal" else result))
                     continue
-                background = name == "bash" and result is None and args.get("background")
+                output = str(path) if name == "bash" and result is None else None
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False),
                              operation=self.recovery.operations[key]["id"],
-                             **({"output": str(self.out_path(k))} if name == "bash" and result is None else {}),
-                             **({"background_id": self.out_path(k).stem} if background else {}))
+                             **({"output": output} if output else {}),
+                             **({"background_id": key} if output and args.get("background") else {}))
                 # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                self.observe("tool_start", name=name, args=args, output=output)
                 if result is None:
                     try:
                         if name == "bash":
@@ -2737,10 +2633,7 @@ class Agent:
                 if goal and not goal.outcome:
                     meter += "\n" + goal.meter()
                 self.journal("status_line", text=meter)
-            self.save_transcript()
-            self.save_meta()
-            self.recovery.complete()
-            self.recovery.acknowledge(receipts)
+            self.commit_batch(receipts)
             delivering.clear()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             if goal:
@@ -2751,20 +2644,17 @@ class Agent:
                     if reporting or reply.strip() or goal.outcome[0] != "complete" or limit():
                         return "replied", reply
                     continue
-                if self._background and not calls and resp.get("status") != "incomplete":
-                    # Wait on the job, not an immediate goal reminder. A completion or a steer wakes us once.
-                    waiting = True
-                    continue
+            if ended and self._background:
+                # Wait for a completion or a steer rather than polling or sending a goal reminder.
+                waiting = True
+                continue
+            if goal:
                 if goal.stalled(reply, outcomes):
                     return "stopped_goal_stalled", "No progress: the same result repeated three times"
-                if not calls and resp.get("status") != "incomplete":
+                if ended:
                     goal.pending = True
-                continue
-            # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
-            if not calls and resp.get("status") != "incomplete":
-                if not self._background:
-                    return ("replied" if interactive else "done"), reply
-                waiting = True
+            elif ended:
+                return ("replied" if interactive else "done"), reply
 
 
 def main() -> int:

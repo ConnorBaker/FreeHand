@@ -260,9 +260,6 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
     return out
 
 
-said_item = ui.said_item
-
-
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False) -> None:
         self.dir, self.cwd = session_dir, cwd
@@ -895,23 +892,11 @@ class Controller:
             text = self.mcp_refresh + "\n\n" + text
         self.mcp_refresh = None
         t0 = time.time()
-        kept: dict[str, Any] | None = None
+        kept = False
 
         def stopped() -> None:
-            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
-            # another window had started meanwhile.
-            # The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
-            # the person read and answers is what the model goes on from. A call that had ended put its own there.
             nonlocal kept
-            cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
-            kept = said_item(self.agent.provider.name, cut) if cut else None
-            if kept:
-                self.agent.journal("assistant", text=cut)
-            self.agent.interrupted()
-            if kept:
-                self.agent.items.append(kept)
-                self.agent.save_transcript()
-                self.agent.save_meta()
+            kept = ui.stop_reply(self.agent, self._said, self._said_at)
 
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
@@ -926,7 +911,7 @@ class Controller:
             paused = goal and self.agent.read_goal().get("status") == "paused"
             summary = "Goal paused · /goal resume to continue" if paused else ""
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": summary,
-                                       "kept": bool(kept)}
+                                       "kept": kept}
             return False
         except SessionBusy:
             ready.wait()
@@ -992,6 +977,7 @@ class Controller:
         """
         if not math.isfinite(grace_s) or not 0 <= grace_s <= 3600:
             raise ValueError("handoff grace must be between 0 and 3600 seconds")
+        deadline = time.monotonic() + grace_s
         with self.lock:
             worker, title = self.worker, self._title_thread
             active = self.busy
@@ -1005,10 +991,10 @@ class Controller:
                     self._title_agent.cancel()
             if active:
                 self.stopping = True
-                self.agent.handoff(grace_s)
+                self.agent.cancel(drain_until=deadline)
         if active and worker:
             self.emit({"type": "stopping"})
-            worker.join(grace_s)
+            worker.join(max(0, deadline - time.monotonic()))
             if worker.is_alive():
                 with self.lock:
                     if self.worker is worker and self.busy:

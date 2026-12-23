@@ -872,6 +872,7 @@ def test_leaving_says_the_tokens_and_the_cost(tmp_path):
 
 
 def test_a_reply_stopped_midway_is_kept_for_the_model_as_in_the_browser(tmp_path):
+    from unittest.mock import patch
     from test_web_server_extras import Stalls
     srv = Stalls()
     try:
@@ -879,8 +880,11 @@ def test_a_reply_stopped_midway_is_kept_for_the_model_as_in_the_browser(tmp_path
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         drv.send("tell me\r")
         wait_until(lambda: drv.app._said == "Half of a reply", what="the start of the reply")
-        drv.send("\x1b")
-        drv.wait_idle()
+        agent = drv.app.agent
+        with patch.object(agent, "save_transcript", wraps=agent.save_transcript) as save:
+            drv.send("\x1b")
+            drv.wait_idle()
+        save.assert_called_once()  # no intermediate stop checkpoint missing the text already visible to the user
         drv.turn("go on")
         drv.quit()
     finally:

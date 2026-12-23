@@ -6,6 +6,7 @@ import json
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 try:
@@ -43,6 +44,7 @@ TOOLS = [
          "reason": {"type": "string", "description": "Brief verification evidence or the specific blocker."}},
          "required": ["status"], "additionalProperties": False}},
 ]
+TOOL_NAMES = tuple(tool["name"] for tool in (*TOOLS, CREATE))
 
 
 def argument(text: str) -> str | None:
@@ -103,6 +105,30 @@ def recovery_scope(state: dict[str, Any]) -> str | None:
     return state.get("worker_scope") or state.get("recovery_scope")
 
 
+def read(path: Path, usage: dict[str, Any]) -> dict[str, Any]:
+    """Read a valid saved goal, including newer journaled totals only for the same run scope."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    if (not isinstance(state, dict) or not isinstance(state.get("objective"), str)
+            or not isinstance(state.get("criteria", ""), str) or type(state.get("deriving", False)) is not bool
+            or (state.get("deriving") and "criteria" in state)
+            or not isinstance(state.get("status"), str) or type(state.get("steps")) is not int
+            or any(k in state and (not isinstance(state[k], str) or not re.fullmatch("[0-9a-f]{32}", state[k]))
+                   for k in ("worker_scope", "recovery_scope"))
+            or any(type(state.get(k, 0)) is not int or state.get(k, 0) < 0
+                   for k in ("tokens_used", "time_used_seconds", "run_steps"))
+            or any(state.get(k) is not None and (type(state[k]) is not int or state[k] < 1)
+                   for k in ("step_budget", "token_budget"))):
+        return {}
+    scope = recovery_scope(usage)
+    if (scope and scope == recovery_scope(state)
+            and usage["steps"] >= state["steps"] and usage["tokens_used"] >= state.get("tokens_used", 0)):
+        state.update(usage)
+    return state
+
+
 def usage(state: dict[str, Any]) -> str:
     tokens, budget = state.get("tokens_used", 0), state.get("token_budget")
     spent = f"{tokens:,}/{budget:,}" if budget else f"{tokens:,}"
@@ -147,21 +173,20 @@ class Run:
         self.prior_steps = self.state["steps"]
         self.prior_time = self.state.get("time_used_seconds", 0)
         self.prior_tokens = self.state.get("tokens_used", 0)
-        self.initial_tokens = self.token_count()
+        self.initial_tokens = workers.tokens(agent.meta)
         self.goal_turn = 1
         self.pending = False
         self.outcome: tuple[str, str] | None = None
         self.repeated = 0
         self.last = b""
 
-    def token_count(self) -> int:
-        return workers.tokens(self.agent.meta)
+    def tokens_used(self) -> int:
+        return self.prior_tokens + max(0, workers.tokens(self.agent.meta) - self.initial_tokens)
 
     def snapshot(self) -> dict[str, Any]:
         steps = self.agent.meta["turn"] - self.start
-        tokens = self.prior_tokens + max(0, self.token_count() - self.initial_tokens)
         elapsed = self.prior_time + int(time.monotonic() - self.started)
-        return dict(self.state, steps=self.prior_steps + steps, run_steps=steps, tokens_used=tokens,
+        return dict(self.state, steps=self.prior_steps + steps, run_steps=steps, tokens_used=self.tokens_used(),
                     time_used_seconds=elapsed)
 
     def meter(self) -> str:
@@ -173,7 +198,7 @@ class Run:
 
     def token_limit(self) -> tuple[str, str] | None:
         token_limit = self.state.get("token_budget")
-        if token_limit and self.snapshot()["tokens_used"] >= token_limit:
+        if token_limit and self.tokens_used() >= token_limit:
             return "stopped_goal_budget", "Token budget reached"
         return None
 
@@ -237,6 +262,14 @@ class Run:
                 "and try safe alternatives, respecting refusals and permissions. Mark blocked only for the same real "
                 "impasse on three consecutive goal turns in this run. Use paused only if the user requests it. "
                 "After a successful update give a concise final answer.\nUser objective: " + objective(state))
+
+    def tool_block(self, name: str | None) -> str | None:
+        # Check each call: a cache refresh during the preceding command can consume the remaining budget.
+        if self.outcome:
+            return "The goal has ended. No further commands were run."
+        if name != "update_goal" and self.token_limit():
+            return "Token budget reached. No further commands were run."
+        return None
 
     def tool(self, name: str, args: dict[str, Any], *, alone: bool) -> str:
         state = self.snapshot()

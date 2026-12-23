@@ -2,6 +2,7 @@
 import json
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -64,6 +65,35 @@ def test_handoff_drains_without_dispatching_another_command_or_waking(tmp_path, 
     assert "t001_c1: exit 0" in sent and "previous run was stopped" in sent
     assert "deferred" not in sent and "too late" not in sent
     assert not b.recovery.path.exists()
+
+
+def test_controller_does_not_restart_the_grace_period_after_notifying_listeners(setup, monkeypatch):
+    c, _ = setup
+    clock = Mock()
+    clock.monotonic.side_effect = [100, 103]
+    monkeypatch.setattr(control, "time", clock)
+    worker = Mock()
+    worker.is_alive.side_effect = [True, False, False]
+    worker.join.side_effect = lambda _: setattr(c, "busy", False)
+    c.worker, c.busy = worker, True
+    try:
+        assert c.handoff(5)
+        worker.join.assert_called_once_with(2)
+    finally:
+        c.worker, c.busy = None, False
+
+
+def test_repeated_handoff_can_only_shorten_a_drain(setup):
+    c, _ = setup
+    a = c.agent
+    a.cancel(drain_until=100)
+    a.cancel(drain_until=200)
+    assert a._drain_until == 100
+    a.cancel(drain_until=90)
+    assert a._drain_until == 90
+    a.cancel()
+    a.cancel(drain_until=200)
+    assert a._drain_until is None
 
 
 @pytest.mark.parametrize("emergency", [True, False])

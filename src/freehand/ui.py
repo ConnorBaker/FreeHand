@@ -1333,6 +1333,17 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
+def stop_reply(agent: Agent, text: str, start: int) -> bool:
+    """Under submit's session lock, keep the visible part of a reply unless it already reached the transcript."""
+    cut = text.strip() if len(agent.items) == start else ""
+    if cut and (item := said_item(agent.provider.name, cut)):
+        agent.journal("assistant", text=cut)
+        agent.interrupted(item)
+        return True
+    agent.interrupted()
+    return False
+
+
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -2177,18 +2188,7 @@ class Interactive:
         t0 = time.time()
 
         def stopped() -> None:
-            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
-            # another window had started meanwhile.
-            # what the person read of a stopped reply is what the model goes on from, as in the browser
-            cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
-            kept = said_item(self.agent.provider.name, cut) if cut else None
-            if kept:
-                self.agent.journal("assistant", text=cut)
-            self.agent.interrupted()
-            if kept:
-                self.agent.items.append(kept)
-                self.agent.save_transcript()
-                self.agent.save_meta()
+            stop_reply(self.agent, self._said, self._said_at)
 
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,

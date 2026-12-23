@@ -217,6 +217,24 @@ def test_older_journal_cannot_undo_usage_or_restore_unknown_cost(tmp_path, damag
         server.close()
 
 
+def test_torn_record_keeps_later_receipts_but_blocks_capped_spending(tmp_path):
+    from freehand.runtime.agent import Agent
+
+    h = make_session(tmp_path, "http://127.0.0.1:1", max_cost_usd=1)
+    a = Agent(h)
+    a.start()
+    a.save_meta()
+    (h / "log/journal.jsonl").write_bytes(b'{"torn":\n')
+    a.meta.update(turn=2, model_calls=2, cost_usd=0.25)
+    a.journal("model_call", usage_checkpoint=a._usage_checkpoint())
+    a.journal("tool_result", tool="bash", exit_code=7, output="t002_c1.txt")
+    b = Agent(h)
+    b.start()
+    assert b.meta["model_calls"] == 2 and b.meta["cost_usd"] == 0.25 and not b.meta["cost_known"]
+    assert "t002_c1: exit 7" in b.job_command("/ps", "")
+    assert b.submit("continue")[0] == "stopped_max_cost"
+
+
 def test_fork_keeps_journal_and_billed_metadata_in_one_snapshot(tmp_path, monkeypatch):
     import shutil
     from freehand import session

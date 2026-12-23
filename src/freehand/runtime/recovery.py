@@ -1,4 +1,4 @@
-"""One session's write-ahead tool batch, not a queue of actions to retry. See docs/interruption-recovery.md."""
+"""Recover usage and tool outcomes, never actions to retry. See docs/interruption-recovery.md."""
 from __future__ import annotations
 
 import hashlib
@@ -7,23 +7,41 @@ import re
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 class RecoveryError(RuntimeError):
     """Stop before dispatch if the outstanding checkpoint cannot be preserved."""
 
 
-def records(path: Path, position: int):
-    if path.is_file():
-        with path.open("rb") as f:
-            if 0 <= position <= path.stat().st_size:
-                f.seek(position)
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
+# Absolute totals must not go backwards, even when the journal has been replaced or truncated.
+_TOTALS = ("model_calls", "input_tokens", "cached_tokens", "output_tokens", "cache_write_tokens",
+           "reasoning_tokens", "cost_usd", "cache_keepalives", "cache_keepalive_cost_usd")
+_USAGE_KEYS = _TOTALS + ("cost_known", "model_latency_s", "last_context_tokens", "worker_tokens_by_goal")
+
+
+def usage_checkpoint(meta: dict[str, Any], goal: Any) -> dict[str, Any]:
+    usage = {k: meta[k] for k in _USAGE_KEYS if k in meta}
+    if goal:
+        snap = goal.snapshot()
+        keys = ("worker_scope", "recovery_scope", "steps", "run_steps", "tokens_used")
+        usage["goal"] = {k: snap[k] for k in keys if k in snap}
+    return usage
+
+
+def records(path: Path, position: int) -> Iterator[dict[str, Any] | None]:
+    """A torn line is a gap for accounting, but doesn't invalidate later tool receipts."""
+    if not path.is_file():
+        return
+    with path.open("rb") as f:
+        if 0 <= position <= path.stat().st_size:
+            f.seek(position)
+        for line in f:
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                yield None
+            else:
                 if isinstance(event, dict):
                     yield event
 
@@ -37,6 +55,53 @@ class Recovery:
         self.markers: dict[str, str] = {}
         self.batch: dict[str, Any] = {}
         self.operations: dict[str, dict[str, Any]] = {}
+        self.output_turn = 0
+        self.goal_usage: dict[str, Any] = {}
+
+    def position(self) -> int:
+        try:
+            return self.journal.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    def recover_counters(self, meta: dict[str, Any], saved: dict[str, Any]) -> None:
+        """Replay only the tail after the saved cursor. Output filenames are reservations, not billed steps."""
+        for path in (self.journal.parent / "outputs").iterdir():
+            match = re.fullmatch(r"t([0-9]{1,18})_c[0-9]+\.txt", path.name)
+            if match:
+                self.output_turn = max(self.output_turn, int(match[1]))
+        valid = type(saved.get("turn")) is int and saved["turn"] >= 0
+        last = saved["turn"] if valid else 0
+        offset = saved.get("journal_position")
+        self.goal_usage = {}
+        if offset is not None and (type(offset) is not int or not 0 <= offset <= self.position()):
+            meta["cost_known"] = False
+            offset = None
+        for record in records(self.journal, offset or 0):
+            if record is None:
+                meta["cost_known"] = False
+                continue
+            turn = record.get("turn")
+            if type(turn) is not int:
+                continue
+            last = max(last, turn)
+            if not valid or record.get("kind") not in ("model_call", "cache_keepalive"):
+                continue  # no trusted baseline for a copied conversation
+            checkpoint = record.get("usage_checkpoint")
+            if not isinstance(checkpoint, dict):
+                if turn > saved["turn"]:
+                    meta["cost_known"] = False  # legacy receipt without an accounting boundary
+                continue
+            if any(type(checkpoint.get(k, 0)) not in (int, float)
+                   or not checkpoint.get(k, 0) >= meta.get(k, 0) for k in _TOTALS):
+                meta["cost_known"] = False
+                continue
+            # A later valid snapshot must not erase an earlier accounting gap.
+            known = meta.get("cost_known", True) and checkpoint.get("cost_known", True)
+            meta.update({k: checkpoint[k] for k in _USAGE_KEYS if k in checkpoint})
+            meta["cost_known"] = known
+            self.goal_usage = checkpoint.get("goal", {})
+        meta["turn"] = last if valid else max(last, self.output_turn)
 
     def load(self) -> None:
         # The session lock excludes other writers. Watchers only run between load and end of turn.
@@ -53,14 +118,17 @@ class Recovery:
         if not isinstance(self.markers, dict) or not all(isinstance(m, str) for m in self.markers.values()):
             raise RecoveryError("Invalid interruption marker")
         for key, op in self.operations.items():
-            if not re.fullmatch(r"t[0-9]+_c[0-9]+", key) or not isinstance(op, dict):
+            match = re.fullmatch(r"t([0-9]+)_c[0-9]+", key)
+            if not match or not isinstance(op, dict):
                 raise RecoveryError("Invalid recovery operation")
+            # A crash before opening the log can leave a reservation but no output file.
+            self.output_turn = max(self.output_turn, int(match[1]))
         # A process can die between appending a terminal receipt and updating the pending file.
         pending = {op["id"]: op for op in self.operations.values() if op["state"] in ("dispatching", "running")}
         if pending:
             start = min(op["position"] for op in pending.values())
             for event in records(self.journal, start):
-                if event.get("kind") == "tool_result" and (op := pending.get(event.get("operation"))):
+                if event and event.get("kind") == "tool_result" and (op := pending.get(event.get("operation"))):
                     self._terminal(op, event["exit_code"], event["duration_s"], event["killed"])
             for op in pending.values():
                 if op["state"] in ("dispatching", "running"):
@@ -129,8 +197,11 @@ class Recovery:
                 self.batch["committed"] = hashlib.sha256(raw).hexdigest()
                 self.save()
 
-    def complete(self) -> None:
+    def complete(self, received: set[str] | None = None) -> None:
+        """After the transcript and metadata commit, retire the batch and delivered IDs in one write."""
         with self.lock:
+            if not self.batch and not received:
+                return
             if self.batch:
                 for key in self.batch["keys"]:
                     op = self.operations[key]
@@ -139,7 +210,10 @@ class Recovery:
                     else:
                         del self.operations[key]
                 self.batch = {}
-                self.save()
+            if received:
+                self.markers = {k: m for k, m in self.markers.items() if m not in received}
+                self.operations = {key: op for key, op in self.operations.items() if op["id"] not in received}
+            self.save()
 
     def interrupt(self, scope: str | None, *, neutral: bool) -> None:
         with self.lock:
@@ -184,13 +258,6 @@ class Recovery:
         with self.lock:
             return any(op.get("scope") in (None, scope) and op["id"] not in received
                        for op in self.operations.values())
-
-    def acknowledge(self, received: set[str]) -> None:
-        if received:
-            with self.lock:
-                self.markers = {k: m for k, m in self.markers.items() if m not in received}
-                self.operations = {key: op for key, op in self.operations.items() if op["id"] not in received}
-                self.save()
 
     def restore(self, agent: Any, *, interrupted: bool = False) -> None:
         """Only under exclusive ownership. Reconstruct missing results without executing a single call."""
@@ -249,9 +316,7 @@ class Recovery:
                     reply = "[outcome unknown; inspect partial effects before retrying]"
             agent.items.append(agent.provider.tool_result(op["call"], reply))
         if not interrupted:
-            agent.save_transcript()
-            agent.save_meta()
-            self.complete()
+            agent.commit_batch()
 
 
 def describe(key: str, op: dict[str, Any]) -> str:
@@ -278,7 +343,7 @@ def recent(path: Path) -> list[str]:
         start = max(0, path.stat().st_size - 128 * 1024)
         rows = []
         for event in records(path, start):
-            if event.get("kind") == "tool_result" and event.get("tool") == "bash":
+            if event and event.get("kind") == "tool_result" and event.get("tool") == "bash":
                 key = Path(str(event.get("output"))).stem
                 if re.fullmatch(r"t[0-9]+_c[0-9]+", key) and type(event.get("exit_code")) is int:
                     rows.append(describe(key, {**event, "header": 0}))
