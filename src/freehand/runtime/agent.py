@@ -1291,6 +1291,32 @@ class Agent:
             self.context_est = None
         self._reconcile()
 
+    def prepare_history_change(self) -> None:
+        """Under the session lock, before a destructive cut or conversion. Never advance the journal cursor
+        from a client's cached counters, even if the transcript happens to have the same contents."""
+        history = self.h / "transcript.json"
+        if not history.exists() and (self.items or self.transcript_sha):
+            raise ValueError("The saved transcript is missing. Check this session before changing it.")
+        self.load_state()
+        self.context_est = None
+        # A cut or conversion cannot safely use an unedited, uncut backup on a subsequent API rejection.
+        # A completed save can also be ahead of meta.json, but then the backup already matches exactly.
+        if not self.transcript_sha and (history.exists() or self.meta.get("transcript_sha")):
+            raise ValueError("Check the saved transcript before changing this conversation.")
+        if self.edited_pending:
+            good = self.state_dir / "transcript.last_good.json"
+            if not good.is_file() or sha(good.read_bytes()) != self.transcript_sha:
+                raise ValueError("Resolve the pending transcript edit before changing this conversation.")
+            self.edited_pending, self.edit_boundary = False, None
+        self._reconcile()
+
+    def rewind_locked(self, cut: int, users: int) -> None:
+        """Commit a validated conversation cut. Unreported operations still describe real external effects."""
+        self.items = self.items[:cut]
+        self.save_transcript()
+        self.journal("rewind", users=users)
+        self.save_meta()
+
     def _reconcile(self) -> None:
         self.recovery.load()
         # A crash before opening the log (or a non-Bash call) leaves a reservation but no file.

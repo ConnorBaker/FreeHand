@@ -42,6 +42,13 @@ rather than overwriting evidence.
   nor a later good record repairs an accounting gap. Retain the baseline and block capped spending when cost
   is unknown. Terminal and browser forks must hold the source locks through the copy of journal and metadata.
   Retest the cursor and interleaved-copy cases in `test_state_recovery.py` and branching in `test_server.py`.
+  A local two-client replay found that a stale rewind reduced two billed calls to one, advanced the journal
+  cursor and reopened a spent cap. Rewind (including browser Try again) must reload under ownership, reconcile
+  the pending batch before cutting history and keep the locks through the message index save. Recheck terminal
+  choices after each unlocked confirmation. A cut must not promote an unaccepted edit or leave an uncut
+  rollback copy. Refuse an unresolved edit rather than lose the person's changes. A journal-only exit 19
+  must survive as an operation receipt, not reappear as a native exchange in rewound history. Retest both
+  interfaces and the forced-restore and checkpoint interleavings in `tests/test_history_mutations.py`.
   Don't infer a bill from a missing response. Old sessions without a trusted baseline retain unknown-cost semantics.
 - Keep `tests/test_state_recovery.py`, `tests/test_stop_under_lock.py` and `tests/test_transcript.py` passing.
   The lock is the existing advisory session lock on platforms with `flock`, not a guarantee against out-of-band edits.

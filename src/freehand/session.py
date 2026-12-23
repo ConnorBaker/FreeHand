@@ -868,6 +868,16 @@ def session_lock_path(d: Path) -> Path:
     return osutil.session_lock_path(d, auth.home())
 
 
+@contextlib.contextmanager
+def rewinding(agent: Agent, conversation: bool) -> Iterator[None]:
+    """Hold ownership through file restoration, history and message indexes. Standalone runtime directories
+    have the same session lock but no managed snapshot writers."""
+    with locked(agent.h) if agent.h.parent == sessions_dir() else agent._session_lock():
+        if conversation:
+            agent.prepare_history_change()
+        yield
+
+
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""

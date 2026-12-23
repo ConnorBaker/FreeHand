@@ -2356,24 +2356,37 @@ class Interactive:
             return
         what = options[choice][0]
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
-        if "code" in what and record:
+        force = False
+        while True:
             try:
-                try:
-                    self.snaps.restore_to(record["commit"], require_end=True)
-                except SnapshotConflict as exc:
-                    if not self.overwrite_ok(exc):
-                        return
-                    self.snaps.restore_to(record["commit"], require_end=True, force=True)
+                with session.rewinding(self.agent, "conversation" in what):
+                    # Both menus and any overwrite confirmation run unlocked. A different turn can now
+                    # occupy the very same message number, or a context edit can have moved the cut.
+                    current = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
+                    if current != shown or self.messages() != records:
+                        raise ValueError("The conversation changed. Choose the message again.")
+                    if "conversation" in what:
+                        cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
+                        if cut is None:
+                            raise ValueError("A context edit took this message out of the transcript.")
+                    if "code" in what and record:
+                        self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                    if "conversation" in what and cut is not None:
+                        self.agent.rewind_locked(cut, pick)
+                        self.questions.clear()
+                        self.save_messages(records[:max(pick - offset, 0)])
+                break
+            except SnapshotConflict as exc:
+                if force or not self.overwrite_ok(exc):
+                    return
+                force = True
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
+            except (RuntimeError, ValueError, OSError) as exc:
+                self.say(f"Cannot rewind: {exc}", "err")
+                return
         if "conversation" in what and cut is not None:
-            self.agent.items = self.agent.items[:cut]
-            self.agent.save_transcript()
-            self.questions.clear()
-            self.agent.journal("rewind", users=pick)
-            self.agent.save_meta()
-            self.save_messages(records[:max(pick - offset, 0)])
             self.fresh = self.fresh or cut == 0
             self.context_estimate = None
             if "code" not in what and changes:
