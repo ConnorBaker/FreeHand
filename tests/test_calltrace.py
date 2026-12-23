@@ -7,6 +7,8 @@ import sys
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+import pytest
+
 from fakes import load_runtime, make_session, say, send_json, send_sse, stream_events
 from freehand.runtime import calltrace
 from test_runtime import serve
@@ -72,6 +74,40 @@ def test_requests_are_rebuilt_exactly_failures_kept_and_edits_name_what_they_cut
     assert next(e for e in journal if e["kind"] == "model_call")["request"] == 2
 
 
+def test_catching_up_after_an_unlocked_edit_keeps_an_interleaved_request(tmp_path, monkeypatch):
+    writer, editor = calltrace.Trace(tmp_path), calltrace.Trace(tmp_path)
+    first, second, third = ({"input": [{"content": text}]} for text in ("first", "中間", "last"))
+    writer.request(first, "input", 1)
+    editor.sync()
+
+    open_path = Path.open
+    pending = True
+
+    def interleave(path, mode="r", *args, **kwargs):
+        f = open_path(path, mode, *args, **kwargs)
+        if path == tmp_path / "requests.jsonl" and mode.startswith("a") and pending:
+            write = f.write
+
+            def write_after_request(data):
+                # switch_api can record an edit without holding the turn's session lock.
+                nonlocal pending
+                pending = False
+                writer.request(second, "input", 2)
+                return write(data)
+
+            f.write = write_after_request
+        return f
+
+    monkeypatch.setattr(Path, "open", interleave)
+    editor.edit(1, "between turns", first["input"], [])
+    editor.sync()
+    editor.request(third, "input", 3)
+
+    reader = calltrace.Reader(tmp_path)
+    assert list(reader.requests) == [1, 2, 3]
+    assert [reader.body(n) for n in reader.requests] == [first, second, third]
+
+
 def test_the_trace_command_lists_rebuilds_and_verifies(tmp_path, monkeypatch, capsys):
     from freehand import cli, session
     from freehand.runtime.agent import Agent
@@ -124,3 +160,45 @@ def test_removing_a_session_without_confirmation_keeps_it(tmp_path, monkeypatch,
     assert cli.main(["sessions", "rm", d.name]) == 1
     assert "nothing was deleted" in capsys.readouterr().err
     assert d.is_dir()
+
+
+@pytest.mark.parametrize("cut", ["inside the JSON", "inside a character", "then joined by an older version"])
+def test_a_trace_cut_by_a_crash_is_continued_and_still_rebuilt(tmp_path, cut):
+    body = {"model": "m", "input": [{"role": "user", "content": "你好，世界"}]}
+    calltrace.Trace(tmp_path).request(body, "input", 1)
+    blobs, requests = tmp_path / "blobs.jsonl", tmp_path / "requests.jsonl"
+    lines = blobs.read_bytes().splitlines(keepends=True)
+    item = next(line for line in lines if "你".encode() in line)
+    at = item.index("你".encode()) + 1 if cut == "inside a character" else item.index(b'"v":') + 6
+    rest = [line for line in lines if line is not item]
+    if cut == "then joined by an older version":       # which appended the next record onto the cut line
+        rest, tail = rest[:-1], item[:at] + rest[-1]
+    else:
+        tail = item[:at]
+    blobs.write_bytes(b"".join(rest) + tail)            # the write a crash cut
+    requests.write_bytes(requests.read_bytes() + b'{"n":2,"kind":"respo')
+    damaged = blobs.read_bytes(), requests.read_bytes()
+
+    resumed = calltrace.Trace(tmp_path)                 # a resumed session continues the record
+    assert (blobs.read_bytes(), requests.read_bytes()) == damaged    # opening a session writes nothing
+    n = resumed.request(body, "input", 2)
+    resumed.response(n, True, output=[])
+    reader = calltrace.Reader(tmp_path)
+    assert reader.body(n) == body and reader.check(n)
+    assert [rec["kind"] for rec in reader.responses[n]] == ["response"]
+
+
+def test_takeover_after_another_writer_tore_a_record(tmp_path):
+    live = calltrace.Trace(tmp_path)
+    body = {"input": [{"content": "before"}]}
+    live.request(body, "input", 1)
+    second = calltrace.Trace(tmp_path)
+    second.request({"input": [{"content": "other"}]}, "input", 2)
+    for path in (live.requests, live.blobs):
+        with path.open("ab") as f:
+            f.write(b'{"value":"\xf0')
+    live.sync()
+    n = live.request({"input": [{"content": "after"}]}, "input", 3)
+    reader = calltrace.Reader(tmp_path)
+    assert n == 3 and all(reader.check(i) for i in (1, 2, 3))
+    assert reader.body(1) == body

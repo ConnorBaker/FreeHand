@@ -2033,6 +2033,7 @@ class Agent:
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
         if not _osutil.can_lock():
+            self.trace.sync()
             yield
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -2044,6 +2045,7 @@ class Agent:
             except BlockingIOError:
                 raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
             try:
+                self.trace.sync()
                 yield
             finally:
                 _osutil.unlock(f)
