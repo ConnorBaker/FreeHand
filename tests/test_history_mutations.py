@@ -1,13 +1,14 @@
 """Between-turn writes must own the session, including its accounting and pending tool batch."""
 import io
 import json
+import os
 
 import pytest
 from rich.console import Console
 
 from fakes import FakeResponses, call, make_session, meta, say, transcript
 from freehand import control, session, ui
-from freehand.runtime.agent import Agent, SessionBusy
+from freehand.runtime.agent import Agent, SessionBusy, SessionChanged
 from freehand.snapshots import SnapshotConflict
 from test_recovery import crash, start
 
@@ -154,3 +155,144 @@ def test_rewind_cannot_promote_or_discard_an_unresolved_edit(conversation, edit)
         c.rewind(0, "conversation")
     assert (path.read_bytes() if path.exists() else None) == before
     assert good.read_bytes() == original and meta(h) == counters
+
+
+@pytest.mark.parametrize("interface", ["terminal", "browser", "agent"])
+def test_cross_api_switch_keeps_newer_usage_and_history(conversation, monkeypatch, interface):
+    writer, server = conversation
+    h = writer.h
+    if interface == "terminal":
+        app = terminal(writer, monkeypatch)
+        monkeypatch.setattr(app, "models", lambda: ["gemini-example"])
+    elif interface == "browser":
+        c = control.Controller(h, h.parent / "work")
+    else:
+        agent = start(h)
+    assert writer.submit("second question")[0] == "replied"
+    before = meta(h)
+    if interface == "terminal":
+        app.command("/model gemini-example")
+    elif interface == "browser":
+        c.configure("model", "gemini-example")
+    else:
+        agent.switch_api("gemini-example", "openai-chat")
+    assert meta(h)["model_calls"] == 2 and meta(h)["cost_usd"] == before["cost_usd"]
+    assert "second question" in str(transcript(h))
+    fresh = start(h)
+    assert fresh.provider.name == "openai-chat" and fresh.cfg["model"] == "gemini-example"
+    assert fresh.submit("over budget")[0] == "stopped_max_cost"
+    assert len(server.requests) == 2
+
+
+def test_switch_recovers_native_batch_before_conversion(conversation):
+    writer, server = conversation
+    h = writer.h
+    server.script[1] = [call("bash", 1, command="echo once >> effects; echo proof; exit 19")]
+    crash(h, "journal")
+    c = control.Controller(h, h.parent / "work")
+    c.configure("model", "gemini-example")
+    a = start(h)
+    a.add_user_context("local note")
+    assert a.provider.name == "openai-chat" and not a.provider.open_calls(a.items)
+    output, = [item for item in a.items if item.get("role") == "tool"]
+    assert "proof" in output["content"] and "exit 19" in output["content"]
+    assert a.read_goal()["tokens_used"] == 151 and "t002_c1: exit 19" in a.goal_status()
+    assert len(server.requests) == 2 and (h.parent / "work/effects").read_text() == "once\n"
+
+
+def history_files(h):
+    return {name: (h / name).read_bytes() for name in ("config.json", "transcript.json", "log/journal.jsonl",
+                                                       ".state/meta.json", ".state/transcript.last_good.json")}
+
+
+@pytest.mark.skipif(session.fcntl is None, reason="requires session locking")
+def test_switch_is_exclusive_including_config_commit(conversation, monkeypatch):
+    writer, server = conversation
+    h = writer.h
+    c = control.Controller(h, h.parent / "work")
+    app = terminal(writer, monkeypatch)
+    monkeypatch.setattr(app, "models", lambda: ["gemini-example"])
+    before = history_files(h)
+    with writer._session_lock():
+        with pytest.raises(control.ControlError, match="another|working"):
+            c.configure("model", "gemini-example")
+        app.command("/model gemini-example")
+        with pytest.raises(SessionBusy):
+            writer.switch_api("gemini-example", "openai-chat")
+    assert history_files(h) == before and len(server.requests) == 1
+    assert app.agent.provider.name == c.agent.provider.name == "openai-responses"
+    assert "another" in app.c.file.getvalue()
+    replace, checked = os.replace, []
+
+    def interleave(src, dst):
+        if dst in (h / "config.json", h / "transcript.json", h / ".state/meta.json"):
+            with pytest.raises(SessionBusy):
+                writer.add_user_context("other window")
+            checked.append(dst.name)
+        return replace(src, dst)
+
+    monkeypatch.setattr("os.replace", interleave)
+    c.configure("model", "gemini-example")
+    assert sorted(checked) == ["config.json", "meta.json", "transcript.json"]
+
+
+def test_original_client_cannot_overwrite_a_different_provider(conversation):
+    writer, server = conversation
+    h = writer.h
+    stale = control.Controller(h, h.parent / "work")
+    control.Controller(h, h.parent / "work").configure("model", "gemini-example")
+    saved = history_files(h)
+    with pytest.raises(control.ControlError, match="reopen"):
+        stale.rewind(0, "conversation")
+    with pytest.raises(control.ControlError, match="reopen"):
+        stale.configure("model", "another-gpt")
+    with pytest.raises(control.ControlError, match="reopen"):
+        stale.send("wrong API")
+    with pytest.raises(SessionChanged, match="reopen"):
+        writer.submit("wrong API")
+    assert len(server.requests) == 1 and history_files(h) == saved
+
+
+def test_refused_switch_leaves_provisional_history_and_settings_untouched(conversation):
+    writer, server = conversation
+    h = writer.h
+    c = control.Controller(h, h.parent / "work")
+    (h / "transcript.json").write_text(json.dumps([*transcript(h), say("provisional")]))
+    before = history_files(h)
+    with pytest.raises(control.ControlError, match="pending transcript edit"):
+        c.configure("model", "gemini-example")
+    assert history_files(h) == before and c.agent.provider.name == "openai-responses"
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("action", ["rewind", "switch"])
+def test_unknown_recovery_refuses_history_changes_before_writing(conversation, action):
+    writer, server = conversation
+    h = writer.h
+    c = control.Controller(h, h.parent / "work")
+    path = h / ".state/recovery.json"
+    path.write_text('{"version": 999}')
+    before = history_files(h)
+    with pytest.raises(control.ControlError, match="Unknown recovery checkpoint"):
+        if action == "rewind":
+            c.rewind(0, "conversation")
+        else:
+            c.configure("model", "gemini-example")
+    assert path.read_text() == '{"version": 999}' and history_files(h) == before
+    assert c.agent.provider.name == "openai-responses" and len(server.requests) == 1
+
+
+def test_stale_clients_cannot_fork_history_with_another_format(tmp_path, monkeypatch):
+    monkeypatch.setattr(control.Controller, "watch", lambda self: None)
+    h = session.create(tmp_path, interactive=True, overrides={"auth": "none"})
+    writer = start(h)
+    writer.add_user_context("shared")
+    c = control.Controller(h, tmp_path)
+    app = terminal(writer, monkeypatch)
+    writer.switch_api("gemini-example", "openai-chat")
+    saved = history_files(h)
+    with pytest.raises(control.ControlError, match="reopen"):
+        c.branch(0)
+    app.fork()
+    assert "Cannot fork" in app.c.file.getvalue() and "reopen" in app.c.file.getvalue()
+    assert list(session.sessions_dir().iterdir()) == [h] and history_files(h) == saved

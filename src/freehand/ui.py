@@ -44,7 +44,7 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, contextlog, export, hooks, inputs, meter,
                       questions, session, style, tui, usercommands)
 from freehand.runtime import auth, goals, osutil, providers
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -1763,7 +1763,7 @@ class Interactive:
                     session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
                     window = session.context_window(str(self.agent.cfg["model"]))
                     if window and window != self.agent.cfg.get("context_window"):
-                        self.set_session_config("context_window", window)
+                        session.change_setting(self.agent, "context_window", window)
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
@@ -2012,6 +2012,9 @@ class Interactive:
         else:
             try:
                 self.agent.add_user_context(shared)
+            except SessionChanged as exc:
+                self.renderer.notice(str(exc), "warn")
+                return
             except SessionBusy:
                 self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
                                      "this output was not shared.", "warn")
@@ -2147,6 +2150,11 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, *, goal: str | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+        try:
+            self.agent.session_config()
+        except SessionChanged as exc:
+            self.renderer.close_turn(Text(str(exc), style="err"))
+            return False
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
@@ -2192,7 +2200,7 @@ class Interactive:
             self.renderer.interrupted(goal=bool(goal) and self.agent.read_goal().get("status") == "paused")
             self.return_pending()
             return False
-        except SessionBusy as exc:
+        except (SessionBusy, SessionChanged) as exc:
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
@@ -2240,18 +2248,19 @@ class Interactive:
         return status in ("replied", "done")
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
-    def set_session_config(self, key: str, value: Any) -> None:
-        self.agent.cfg[key] = value
-        path = self.dir / "config.json"
-        cfg = json.loads(osutil.read_text(path))
-        cfg[key] = value
-        session._atomic_write_json(path, cfg)
-
-    def set_config(self, key: str, value: Any) -> None:
-        self.set_session_config(key, value)
+    def set_config(self, key: str, value: Any) -> bool:
+        try:
+            switched = session.change_setting(self.agent, key, value)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.say(str(exc), "err")
+            return False
+        if switched and self.agent.items:
+            name = providers.FORMAT_NAMES[self.agent.provider.name]
+            self.say(f"Switched to the {name} API; the transcript was converted and earlier reasoning left out.", "dim")
         session.save_session_setting(self.agent.cfg, key, value)
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
+        return True
 
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, **more: Any) -> Any:
@@ -2642,28 +2651,9 @@ class Interactive:
                                        subtitle="Did you mean one of these?" if close else "")
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
-            gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(arg, gw) if arg and gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                had_items = bool(self.agent.items)
-                try:                                     # e.g. GPT -> Claude: the transcript changes format
-                    self.agent.switch_api(arg, **route)
-                except ValueError as exc:
-                    self.say(str(exc), "err")
-                    arg = ""
-                else:
-                    for k, v in route.items():
-                        self.set_session_config(k, v)
-                    if had_items:
-                        self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
-                                 "was converted and earlier reasoning left out.", "dim")
-            if arg:
-                effort = self.agent.cfg.get("reasoning_effort")
-                self.set_config("model", arg)
-                for key, value in session.model_changes(self.agent.cfg, arg).items():
-                    self.set_session_config(key, value)
+            effort = self.agent.cfg.get("reasoning_effort")
+            if arg and self.set_config("model", arg):
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-                self.set_session_config("context_window", self.agent.cfg["context_window"])
                 offered = session.model_efforts(self.agent.cfg)
                 if self.agent.cfg.get("reasoning_effort") != effort and offered:
                     self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
@@ -3229,6 +3219,7 @@ class Interactive:
         before = self.dir.name
         try:
             with session.locked(self.dir):
+                self.agent.session_config()  # never fork old-format items with the new provider's config
                 self.agent.sync()
                 d = session.fork_locked(self.dir, list(self.agent.items), self.messages())
         except RuntimeError as exc:

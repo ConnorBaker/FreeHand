@@ -21,7 +21,7 @@ from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, contextlog, export, hooks, inputs, questions, session, ui
 from freehand.runtime import osutil
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -680,6 +680,10 @@ class Controller:
                                    "Your message stays in the input: send it once that turn is done.")
             if osutil.WINDOWS and not osutil.find_bash():
                 raise ControlError(f"Freehand needs Git Bash: {osutil.NO_BASH}. Then restart Freehand and send again.")
+            try:
+                self.agent.session_config()
+            except SessionChanged as exc:
+                raise ControlError(str(exc)) from None
             problem = session.credentials_problem(self.agent.cfg)
             if problem:
                 raise ControlError(problem)
@@ -1082,6 +1086,8 @@ class Controller:
                 else:
                     try:
                         self.agent.add_user_context(shared)
+                    except SessionChanged as exc:
+                        raise ControlError(str(exc)) from None
                     except SessionBusy:
                         # another window runs a turn of this session: its transcript is not this one's to write now
                         share, self.elsewhere = False, True
@@ -1270,6 +1276,7 @@ class Controller:
         self._wait_snapshot()
         try:
             with session.locked(self.dir):
+                self.agent.session_config()  # never fork old-format items with the new provider's config
                 self.agent.sync()
                 return self._branch_locked(n)
         except RuntimeError as exc:
@@ -1364,25 +1371,14 @@ class Controller:
             if self.busy:
                 self.pending[key] = value
                 return
-        self.suggestions.cancel()
-        changes: dict[str, Any] = {key: value}
-        if key == "model":
-            gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(value, gw) if gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
-                    self.agent.switch_api(value, **route)
-                except ValueError as exc:
-                    raise ControlError(str(exc)) from None
-                changes.update(route)
-            changes.update(session.model_changes(self.agent.cfg, value))
-        cfg = json.loads(osutil.read_text((self.dir / "config.json")))
-        cfg.update(changes)
-        session._atomic_write_json(self.dir / "config.json", cfg)
-        self.agent.cfg.update(changes)
-        if key == "progress_updates":
-            self.agent.load_prompt()
-        self.mine()                                  # a switch of API is journaled
+            try:
+                session.change_setting(self.agent, key, value)
+            except (RuntimeError, ValueError, OSError) as exc:
+                raise ControlError(str(exc)) from None
+            self.suggestions.cancel()
+            if key == "progress_updates":
+                self.agent.load_prompt()
+            self.mine()                              # a switch of API is journaled
         if key in ("model", "reasoning_effort"):
             session.save_session_setting(self.agent.cfg, key, value)
         else:

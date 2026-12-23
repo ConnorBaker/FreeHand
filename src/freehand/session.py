@@ -303,6 +303,25 @@ def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> No
     config.update(overrides)
 
 
+def change_setting(agent: Agent, key: str, value: Any) -> bool:
+    """Apply one choice, including its route and model defaults, in one session config replacement.
+    Return whether it also converted the transcript. Don't race a conversion with an unrelated settings write."""
+    changes = {key: value}
+    if key == "model":
+        gw = agent.cfg.get("gateway")
+        route = gateway_route(value, gw) if gw else {}
+        if route and route["provider"] != agent.provider.name:
+            options = model_changes({**agent.cfg, **route}, value)
+            agent.switch_api(value, **route, **options)
+            return True
+        changes.update(model_changes(agent.cfg, value))
+    with agent._session_lock():
+        cfg = agent.session_config()
+        _atomic_write_json(agent.h / "config.json", {**cfg, **changes})
+        agent.cfg.update(changes)
+    return False
+
+
 def save_setting(key: str, value: Any) -> None:
     """Set one key. Raises SettingsError rather than replace a file it could not read."""
     with _settings_lock():

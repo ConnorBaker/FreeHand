@@ -724,6 +724,10 @@ class Cancelled(Exception):
     """The person stopped the turn (Agent.cancel from another thread)."""
 
 
+class SessionChanged(RuntimeError):
+    """Another writer changed the native history format. This instance must not interpret or replace it."""
+
+
 class SessionBusy(RuntimeError):
     """Another Freehand process is currently running a turn in this session directory."""
 
@@ -1053,11 +1057,29 @@ class Agent:
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
+    def session_config(self) -> dict[str, Any]:
+        """Check the format without adopting new settings or endpoints into a running process."""
+        try:
+            cfg = read_json(self.h / "config.json", None)
+        except (OSError, ValueError):
+            cfg = None
+        if not isinstance(cfg, dict):
+            raise SessionChanged("Cannot read the session settings; check config.json and reopen the session.")
+        if (cfg.get("provider") or _providers.RESPONSES) != self.provider.name:
+            raise SessionChanged("The session API changed; reopen the session in a new process before continuing.")
+        return cfg
+
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
-        self.load_transcript_if_edited(when="between turns")
+        with self._session_lock():
+            cfg = self.prepare_history_change()  # settle a batch in its original native format first
+            self._switch_api_locked(model, provider, **settings)
+            cfg.update(model=model, provider=provider, **settings)
+            write_json(self.h / "config.json", cfg)
+
+    def _switch_api_locked(self, model: str, provider: str, **settings: Any) -> None:
         old = self.provider.name
         items = _providers.convert(_images.capture(self), old, provider)
         if items is None:
@@ -1195,6 +1217,11 @@ class Agent:
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
         if not theirs or theirs == self.transcript_sha:
             return False
+        # A watcher can see another client's provider switch before this window is reopened.
+        try:
+            self.session_config()
+        except SessionChanged:
+            return False
         try:
             if sha((self.h / "transcript.json").read_bytes()) != theirs:
                 return False
@@ -1282,6 +1309,7 @@ class Agent:
 
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
+        self.session_config()
         disk = read_json(self.state_dir / "meta.json", {})
         if (self.recovery.path.exists() or self.provider.open_calls(self.items) or not isinstance(disk, dict)
                 or disk.get("journal_position", 0) != self.journal_position()
@@ -1291,9 +1319,10 @@ class Agent:
             self.context_est = None
         self._reconcile()
 
-    def prepare_history_change(self) -> None:
+    def prepare_history_change(self) -> dict[str, Any]:
         """Under the session lock, before a destructive cut or conversion. Never advance the journal cursor
         from a client's cached counters, even if the transcript happens to have the same contents."""
+        cfg = self.session_config()
         history = self.h / "transcript.json"
         if not history.exists() and (self.items or self.transcript_sha):
             raise ValueError("The saved transcript is missing. Check this session before changing it.")
@@ -1309,6 +1338,7 @@ class Agent:
                 raise ValueError("Resolve the pending transcript edit before changing this conversation.")
             self.edited_pending, self.edit_boundary = False, None
         self._reconcile()
+        return cfg
 
     def rewind_locked(self, cut: int, users: int) -> None:
         """Commit a validated conversation cut. Unreported operations still describe real external effects."""
@@ -2276,7 +2306,7 @@ class Agent:
                     self._resume_locked()
                     self.recovery.release_scope(_goals.recovery_scope(self.read_goal()))
                     (self.state_dir / "goal.json").unlink(missing_ok=True)
-            except SessionBusy as exc:
+            except (SessionBusy, SessionChanged) as exc:
                 return str(exc)
             return "Goal cleared. Conversation and files unchanged."
         try:

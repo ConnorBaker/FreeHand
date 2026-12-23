@@ -22,9 +22,9 @@ commit IDs identify the original series on this branch; use the subjects if it h
 For a planned upgrade call `handoff` on the **old** controller if supported, otherwise pause explicitly. Wait for
 ownership to be released. Keep the session directory, including `.state/` and `log/`, together. In the new build
 open the same session and inspect `/goal` and `/ps` before `/goal resume`. Test with a disposable session first:
-a pre-checkpoint runtime cannot retroactively supply missing receipts. Do not switch API formats with an outstanding
-batch or open it in an older writer that ignores the checkpoint. An unknown checkpoint version stops submission
-rather than overwriting evidence.
+a pre-checkpoint runtime cannot retroactively supply missing receipts. Do not open an interrupted session in an
+older writer that ignores the checkpoint. An unknown checkpoint version stops submission, conversation rewind
+and API conversion rather than overwriting evidence.
 
 ## Ownership and accounting
 
@@ -49,6 +49,11 @@ rather than overwriting evidence.
   rollback copy. Refuse an unresolved edit rather than lose the person's changes. A journal-only exit 19
   must survive as an operation receipt, not reappear as a native exchange in rewound history. Retest both
   interfaces and the forced-restore and checkpoint interleavings in `tests/test_history_mutations.py`.
+  The same replay through a Responses → Chat gateway kept the newer text but lost its bill. Switching before
+  recovery also stranded an old-format batch. Under one session lock, reconcile with the original provider,
+  convert the resulting history and persist the route and model options together. Other clients still using
+  the old format must reopen in a new process, not overwrite or fork the converted history. This serializes
+  writers; it does not make multiple file replacements one atomic filesystem operation.
   Don't infer a bill from a missing response. Old sessions without a trusted baseline retain unknown-cost semantics.
 - Keep `tests/test_state_recovery.py`, `tests/test_stop_under_lock.py` and `tests/test_transcript.py` passing.
   The lock is the existing advisory session lock on platforms with `flock`, not a guarantee against out-of-band edits.
