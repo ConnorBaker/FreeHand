@@ -1768,13 +1768,29 @@ class Interactive:
                              + (f" · {share:.0%} context" if share else "") + (f" · {tail}" if tail else ""))
 
     def refresh_models_later(self) -> None:
+        agent = self.agent  # the terminal can move to another session during discovery
+
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    window = session.context_window(str(self.agent.cfg["model"]))
-                    if window and window != self.agent.cfg.get("context_window"):
-                        session.change_setting(self.agent, "context_window", window)
+                cfg = agent.cfg.copy()
+                if (not session.models_stale() or cfg.get("gateway") or not plan_signs(cfg)
+                        or str(cfg.get("api_base")).rstrip("/") != auth.RESOURCE):
+                    return
+                session.refresh_models(auth.Store().access_token(), auth.RESOURCE)
+                model = cfg["model"]
+                window = session.model_changes(cfg, model)["context_window"]
+                if not window or window == cfg.get("context_window"):
+                    return
+                with agent._session_lock():
+                    saved = agent.session_config()
+                    # A model selected for this run must not change the saved model's window. Nor may an
+                    # in-flight refresh overwrite a newer choice made by another window.
+                    keys = ("model", "api_base", "context_window", "model_options", "model_defaults")
+                    if any(agent.cfg.get(k) != cfg.get(k) for k in keys):
+                        return
+                    if all(saved.get(k) == cfg.get(k) for k in keys):
+                        session._atomic_write_json(agent.h / "config.json", {**saved, "context_window": window})
+                    agent.cfg["context_window"] = window
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
         threading.Thread(target=work, name="freehand-models", daemon=True).start()

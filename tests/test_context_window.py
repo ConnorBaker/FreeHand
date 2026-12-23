@@ -59,6 +59,26 @@ def test_new_sessions_take_the_window_from_the_cache_then_the_table(tmp_path, mo
     assert session.context_window("unknown-model") is None
 
 
+@pytest.mark.parametrize("settings, expected", [
+    ({}, 272000),
+    ({"context_window": 400000}, 400000),
+    ({"context_window": 400000, "model_options": {"example": {"context_window": 128000}}}, 128000),
+])
+def test_model_refresh_respects_configured_windows(tmp_path, monkeypatch, settings, expected):
+    session.write_settings({"model": "example", **settings})
+    d = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(d, tmp_path)
+    monkeypatch.setattr(ui.auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(ui.auth.Store, "access_token", lambda self: "test")
+    models = [{"slug": "example", "context_window": 272000}]
+    monkeypatch.setattr(ui.auth, "get_json", lambda *a, **kw: {"models": models})
+    monkeypatch.setattr(ui.threading.Thread, "start", ui.threading.Thread.run)  # finish the refresh before checking
+    app.refresh_models_later()
+    assert session.context_window("example") == 272000
+    assert app.agent.cfg["context_window"] == expected
+    assert json.loads((d / "config.json").read_text())["context_window"] == expected
+
+
 def test_an_overflow_ends_the_turn_as_context_full(tmp_path):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -141,3 +161,26 @@ def test_every_claude_or_gpt_model_with_a_window_has_a_price():
     from freehand.runtime import agent
     missing = [m for m in session.CONTEXT_WINDOWS if m.startswith(("claude-", "gpt-")) and m not in agent.PRICING]
     assert not missing, missing
+
+
+def test_refresh_cannot_write_temporary_model_window_over_saved_session(tmp_path, monkeypatch):
+    d = session.create(tmp_path, interactive=True, overrides={"model": "gpt-6.1-sol"})
+    app = ui.Interactive(d, tmp_path)
+    saved = (d / "config.json").read_bytes()
+    session.apply_run_overrides(app.agent.cfg, {"model": "example"})
+    monkeypatch.setattr(ui, "plan_signs", lambda cfg: True)
+    monkeypatch.setattr(ui.auth.Store, "access_token", lambda self: None)
+    monkeypatch.setattr(ui.threading.Thread, "start", ui.threading.Thread.run)
+    monkeypatch.setattr(ui.auth, "get_json", lambda *a, **kw: {"models": [{"slug": "example", "context_window": 72000}]})
+    app.refresh_models_later()
+    assert app.agent.cfg["context_window"] == 72000
+    assert (d / "config.json").read_bytes() == saved
+
+
+def test_background_discovery_only_uses_the_plan_service(tmp_path, monkeypatch):
+    d = session.create(tmp_path, interactive=True, overrides={"api_base": "http://127.0.0.1:1", "auth": "chatgpt"})
+    app = ui.Interactive(d, tmp_path)
+    monkeypatch.setattr(ui.threading.Thread, "start", ui.threading.Thread.run)
+    monkeypatch.setattr(ui.auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(ui.auth.Store, "access_token", lambda self: pytest.fail("unrelated service"))
+    app.refresh_models_later()

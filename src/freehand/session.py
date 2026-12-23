@@ -309,8 +309,10 @@ def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> No
     model in use rather than the one the session was saved with."""
     if not overrides:
         return
-    if "model" in overrides:
-        config.update(model_changes({**config, **overrides}, str(overrides["model"])))
+    model = overrides.get("model")
+    # Repeating the saved model is not a model switch; keep the session's saved settings (such as explicit effort).
+    if model and str(model) != config.get("model"):
+        config.update(model_changes({**config, **overrides}, str(model)))
     # Only inherited settings should be fitted to the model, not an explicit --effort.
     config.update(overrides)
 

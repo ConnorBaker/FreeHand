@@ -105,3 +105,11 @@ def test_plan_sign_in_cost_is_labelled_as_api_equivalent(tmp_path):
     assert "≈$0.42 at API prices" in ui.status_text(agent)
     agent.meta["auth"] = "api_key"
     assert "· $0.42" in ui.status_text(agent) and "API prices" not in ui.status_text(agent)
+
+
+@pytest.mark.parametrize("inp,rates", [(272000, (8, .4, 10, 40)), (272001, (16, .8, 20, 60))])
+def test_astra_63_prices_the_entire_request_at_one_tier(tmp_path, inp, rates):
+    counts = (inp - 120000, 90000, 30000, 4000)
+    totals = charge(tmp_path, "gpt-6.3-astra", usage(inp, *counts[1:]))
+    expected = sum(n * rate for n, rate in zip(counts, rates)) / 1_000_000
+    assert totals["cost_known"] and totals["cost_usd"] == pytest.approx(expected)

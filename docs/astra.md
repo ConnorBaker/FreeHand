@@ -59,3 +59,11 @@ freehand login --no-browser
 Open the printed link on the computer running SSH. Do not share the URL or copy `auth.json`. For API billing
 instead, use `freehand login openai` and verify the active connection with `freehand status`. Check that your
 connection offers Astra with `freehand models` before starting work. The installer makes no network requests.
+
+## Cost display
+
+For new calls the built-in estimate uses the published standard API rates (USD per million tokens,
+30-minute cache writes): input/cached read/write/output **8 / 0.40 / 10 / 40**, or **16 / 0.80 / 20 / 60**
+for the full request above 272,000 input tokens. The window preference doesn't set that pricing boundary.
+Plan usage is an API equivalent, not a subscription invoice. Other tiers, discounts and retention periods can
+differ. No past calls are repriced and unknown past spending stays unknown.
