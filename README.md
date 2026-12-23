@@ -17,6 +17,9 @@
 
 # Freehand
 
+> **Experimental fork: `experiment/freehand-goals`.** See [changes and sources](#what-this-fork-changes).
+> The paper and benchmark results below describe [upstream Freehand][upstream], not this fork.
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->
@@ -52,6 +55,132 @@ them well: with weaker models, traditional harnesses still do better ([Results](
   without WSL. [Build from source](docs/windows.md).
 - **[2026.12]** ⭐ Thank you to everyone who starred Freehand! See them all on the [stargazers page](https://microsoft.github.io/FreeHand/stargazers/).
 - **[2026.12]** 📄 Released the [Freehand paper](https://arxiv.org/abs/2612.02442) and open-sourced `freehand-ai` on [PyPI](https://pypi.org/project/freehand-ai/).
+
+## What this fork changes
+
+From this checkout, `nix run . -- --help` runs the fork and `nix build .` builds it. The [Nix flake](flake.nix)
+uses `uv2nix` and `uv.lock` to keep the Anthropic SDK version this branch needs. The [installers below](#install)
+install upstream Freehand, not these changes.
+
+- **[Session goals](docs/usage.md#session-goals).** Start a goal with `/goal OBJECTIVE` in the terminal or browser.
+  Set optional step and token limits, or use `/goal --derive OBJECTIVE` to let the model add completion criteria.
+  A paused goal stays paused until `/goal resume`. The model reports its own evidence for completion.
+- **[Named agents](docs/usage.md#named-agents) and usage.** Run a Markdown role as a headless child session.
+  JSON output distinguishes one invocation from lifetime usage. `/goal` shows lead, direct worker and combined
+  usage separately. The goal's token limit covers the lead, **not** its workers.
+- **[Managed Bash jobs](docs/usage.md#interruptions-and-handoff).** A completion wakes a waiting session without
+  polling the model. Inspect live jobs and recent exits with `/ps` or request a stop with `/stop ID`. This does
+  not track arbitrary detached commands.
+- **Editable context.** Freehand validates edits against the provider's format and preserves newer tool exchanges
+  and messages if the provider rejects an edit. `/context view` and `/context edits` show composition and changes
+  without a model call. Usage meters and progress reminders travel with the request, not the editable transcript.
+- **[Recovery and handoff](docs/interruption-recovery.md).** Freehand records command outcomes separately from
+  conversation text. Recovery never reruns a command or reattaches to a saved PID. Rewind and API conversion
+  reconcile interrupted work under the session lock or refuse the change. Rewinding does not refund spending.
+  `Controller.handoff()` lets a caller stop admitting new work and give running commands time to finish.
+
+The [global instructions snapshot](docs/AGENTS.global.md) tracks `~/.freehand/AGENTS.md` separately from the
+[repository rules](AGENTS.md). It includes local context guidance and NixOS/Bash 5.3 examples. Freehand does
+not load or sync the copy automatically. To refresh it, review the global file for private content, then run
+`cp "${FREEHAND_HOME:-$HOME/.freehand}/AGENTS.md" docs/AGENTS.global.md` and review the diff.
+
+<details>
+<summary>Where the implementations came from</summary>
+
+These are adaptations of contributor patches to [microsoft/FreeHand][upstream], not just design references.
+The links pin the PR heads we used. The local commit identifies the first integration, before follow-up changes.
+
+| Change | Upstream PR and author | Source revision | Local commit |
+| --- | --- | --- | --- |
+| Native transcript validation | [#639][pr639] · vbp1 | [`942911a65b1d`][src639] | `cdb64e5` |
+| Responses context estimate | [#748][pr748] · McHersheys | [`fe6b19507a4e`][src748] | `cdb64e5` |
+| Rollback after a rejected edit | [#604][pr604] · RealThanhNguyxn | [`0dbe247af1d0`][src604] | `e54e4e0` |
+| Named headless agents | [#773][pr773] · barnuri | [`69afcaf20382`][src773] | `2dd0352` |
+| Per-invocation counters only | [#894][pr894] · barnuri | [`9c2eb5e2fadc`][src894] | `2ca64cc` |
+| Terminal and browser goals | [#687][pr687] · alzahrani-khalid | [`d4e7ae9b7121`][src687] | `b9702c3` |
+| Managed background Bash | [#607][pr607] · vbp1 | [`575c9bf73ca1`][src607] | `84a0b33` |
+| Context inspection and diffs | [#309][pr309] · jeffarese | [`ec563a64df44`][src309] | `3b59da2` |
+
+The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
+(`8eb8d66`), opt-in goal derivation (`4735565`), request-local meters and retries (`d6b7af8`, `85fb57e`), worker
+accounting (`adee946`) and reconstructing edits from older traces (`d64a75a`).
+
+The [recovery guide](docs/interruption-recovery.md#when-updating-freehand) maps the local implementation to
+source revisions and regression tests. We used [#685][pr685], [#587][pr587], [#623][pr623] and [#456][pr456]
+as design references for persistence, [#414][pr414] and [#617][pr617] for shutdown, and [#751][pr751] for `/ps`.
+We compared [#553][pr553] but did not use its hooks to decide when a save was complete. The guide also credits
+Perdura, Gemini CLI, OpenCode, Ply, Claude Code, Codex and the OpenAI Agents SDK for specific design comparisons.
+Local crash and concurrent-client tests led to the [rewind and provider fixes](tests/test_history_mutations.py)
+(`bab8e41`, `621c175`).
+
+</details>
+
+<details>
+<summary>How large was the fork at <code>621c175</code>, and why?</summary>
+
+From the [common ancestor `d9feaa6`][base] to `621c175`, the fork changed **53 files (+7,250 / −476)**.
+Of the 6,774 net new lines, 3,243 were tests, 2,996 were under `src/`, 311 were documentation and 224 were
+Nix packaging and ignore rules. These figures predate this README section and the global instructions snapshot.
+
+| Feature group at each stage | Net source lines | Net test lines |
+| --- | ---: | ---: |
+| Transcript validation, estimation and rollback | 173 | 269 |
+| Named agents and per-run usage | 101 | 95 |
+| Goals and goal derivation | 513 | 494 |
+| Managed Bash | 161 | 415 |
+| Context inspector | 834 | 338 |
+| Meters, worker totals, older traces and retries | 299 | 280 |
+| Recovery, handoff and follow-up fixes | 915 | 1,352 |
+
+The context inspector needs both terminal and browser views plus trace reconstruction. Recovery has to preserve
+what ran, what the provider saw and what was billed across crashes, edits and multiple clients. The last two fixes
+alone added 298 test lines for 90 net source lines.
+
+At [Microsoft's `e8dfbed`][comparison], the fork had 33 commits not on upstream main (including one merge),
+and upstream had six not in the fork: Windows preview ([#930][pr930]), deduplication of streamed Responses
+items ([#570][pr570]), sidebar search ([#931][pr931]), Anthropic model listing ([#913][pr913]), Git discard
+on symlinks ([#932][pr932]) and Electron packaging ([#937][pr937]). The Windows preview alone produced the
+same seven conflicting files as a trial merge of all six commits.
+
+Comparing those tips directly counts **both** sides (158 files, +7,902 / −4,319). For the fork's changes alone,
+use `git diff --stat d9feaa6 621c175` or, with a current upstream remote, `git diff --stat upstream/main...HEAD`.
+
+</details>
+
+[upstream]: https://github.com/microsoft/FreeHand
+[base]: https://github.com/microsoft/FreeHand/commit/d9feaa6ac6102d75e39293385e6c9cf4fed4ab20
+[comparison]: https://github.com/microsoft/FreeHand/commit/e8dfbed8698628f766c4ee719cbe7df94e4cf20e
+[pr639]: https://github.com/microsoft/FreeHand/pull/639
+[src639]: https://github.com/microsoft/FreeHand/commit/942911a65b1d07e41904aef389e15155d584f5eb
+[pr748]: https://github.com/microsoft/FreeHand/pull/748
+[src748]: https://github.com/microsoft/FreeHand/commit/fe6b19507a4eeded05461e8221d0b2e184619df1
+[pr604]: https://github.com/microsoft/FreeHand/pull/604
+[src604]: https://github.com/microsoft/FreeHand/commit/0dbe247af1d027402958e81c2bd31d5cd2ba803f
+[pr773]: https://github.com/microsoft/FreeHand/pull/773
+[src773]: https://github.com/microsoft/FreeHand/commit/69afcaf203826be1a8550764d1bbe72d9b4233b1
+[pr894]: https://github.com/microsoft/FreeHand/pull/894
+[src894]: https://github.com/microsoft/FreeHand/commit/9c2eb5e2fadcb1b60ea62303b06d33f3f07170c0
+[pr687]: https://github.com/microsoft/FreeHand/pull/687
+[src687]: https://github.com/microsoft/FreeHand/commit/d4e7ae9b712148d2b37eb612d421f3a33a5e2d88
+[pr607]: https://github.com/microsoft/FreeHand/pull/607
+[src607]: https://github.com/microsoft/FreeHand/commit/575c9bf73ca1757f6634e12ded6974e50211b1ea
+[pr309]: https://github.com/microsoft/FreeHand/pull/309
+[src309]: https://github.com/microsoft/FreeHand/commit/ec563a64df44144af9b178041ea1190f254bb4f9
+
+[pr685]: https://github.com/microsoft/FreeHand/pull/685
+[pr587]: https://github.com/microsoft/FreeHand/pull/587
+[pr623]: https://github.com/microsoft/FreeHand/pull/623
+[pr456]: https://github.com/microsoft/FreeHand/pull/456
+[pr414]: https://github.com/microsoft/FreeHand/pull/414
+[pr617]: https://github.com/microsoft/FreeHand/pull/617
+[pr751]: https://github.com/microsoft/FreeHand/pull/751
+[pr553]: https://github.com/microsoft/FreeHand/pull/553
+[pr930]: https://github.com/microsoft/FreeHand/pull/930
+[pr570]: https://github.com/microsoft/FreeHand/pull/570
+[pr931]: https://github.com/microsoft/FreeHand/pull/931
+[pr913]: https://github.com/microsoft/FreeHand/pull/913
+[pr932]: https://github.com/microsoft/FreeHand/pull/932
+[pr937]: https://github.com/microsoft/FreeHand/pull/937
 
 ## Install
 
