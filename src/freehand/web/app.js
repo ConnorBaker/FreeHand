@@ -6187,23 +6187,13 @@ function contextEdits(list, shown) {
 async function drawContext() {
   const load = sessionLoad;
   const request = ++drawerRequest;
-  const fresh = () => load === sessionLoad && request === drawerRequest;
-  const data = await api(at("context"));
-  if (!fresh()) return;
-  let body;
-  if (contextShown.edits) {
-    const list = (await api(at("context/edits"))).edits;
-    if (!fresh()) return;
-    let n = contextShown.n;
-    if (contextShown.at != null && list.length) {            // the edit a line of the conversation is about
-      n = list.reduce((a, b) => (Math.abs(b.ts - contextShown.at) < Math.abs(a.ts - contextShown.at) ? b : a)).n;
-    }
-    if (!list.some((e) => e.n === n)) n = list.length ? list[list.length - 1].n : null;
-    Object.assign(contextShown, { n, at: null });
-    const shown = n ? await api(at(`context/edits/${n}${contextShown.full ? "?full=1" : ""}`)) : null;
-    if (!fresh()) return;
-    body = contextEdits(list, shown);
-  } else body = contextNow(data);
+  const { edits, n, at: timestamp, full } = contextShown;
+  const query = new URLSearchParams({ show: n || 0, full: full ? 1 : 0 });
+  if (timestamp != null) query.set("at", timestamp);
+  const data = await api(at(edits ? `context/edits?${query}` : "context"));
+  if (load !== sessionLoad || request !== drawerRequest) return;
+  if (edits) Object.assign(contextShown, { n: data.shown?.n ?? null, at: null });
+  const body = edits ? contextEdits(data.edits, data.shown) : contextNow(data);
   const scroll = view.drawer === "context" ? $("drawer-body").scrollTop : 0;
   openDrawer("context", "The model's context", contextTools(data.path), body);
   if (contextShown.full) $("drawer-body").scrollTop = scroll;        // "Show every line" keeps the place

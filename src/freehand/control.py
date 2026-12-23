@@ -1339,6 +1339,13 @@ class Controller:
             e["note"] = ui.edit_summary(e)
         return {"edits": found}
 
+    def context_drawer(self, n: int, at: float | None, full: bool) -> dict[str, Any]:
+        entries, shown = contextlog.drawer(self.dir, n, at, full)
+        edits = [{"n": e["n"], "turn": e["turn"], "who": e["who"], "note": ui.edit_summary(e)} for e in entries]
+        if shown:
+            shown["note"] = edits[shown["n"] - 1]["note"]
+        return {"edits": edits, "shown": shown, "path": str(self.dir / "transcript.json")}
+
     def context_edit(self, n: int, full: bool = False) -> dict[str, Any]:
         """One edit, item by item: what it removed, wrote and changed, and what the model said before making it.
         Long cuts are folded unless *full*."""

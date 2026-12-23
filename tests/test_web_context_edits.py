@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import threading
+from unittest.mock import patch
 
 import test_web_e2e as e2e
 from fakes import FakeResponses, say
-from freehand import control, server, session
+from freehand import contextlog, control, server, session
 from freehand.runtime.agent import Agent
 from test_contextlog import SAID, edited_session
 from test_server import Client
@@ -36,6 +37,26 @@ def test_the_api_lists_the_edits_and_says_what_one_did(tmp_path):
         c.close()
 
 
+def test_drawer_compares_only_the_selected_edit_and_reuses_the_trace(tmp_path):
+    d = edited_session(tmp_path, edits=2)
+    c = Client(tmp_path)
+    try:
+        at = f"/api/sessions/{d.name}/context/edits"
+        _, history = c.request(at)
+        first = history["edits"][0]
+        with patch.object(contextlog, "_rows", wraps=contextlog._rows) as compare:
+            status, data = c.request(at + f"?show=0&at={first['ts']}&full=1")
+        assert status == 200 and compare.call_count == 1
+        assert data["path"] == str(d / "transcript.json")
+        assert data["shown"] == c.request(at + "/1?full=1")[1]
+        assert [e["note"] for e in data["edits"]] == [e["note"] for e in history["edits"]]
+        assert c.request(at + "?show=0")[1]["shown"]["n"] == 2
+        assert c.request(at + "?show=1")[1]["shown"]["n"] == 1
+        assert c.request(at + "?show=1&at=bad")[0] == 400
+    finally:
+        c.close()
+
+
 def test_a_session_nobody_edited_has_no_edits(tmp_path):
     srv = FakeResponses([[say("Hi.")]])
     try:
@@ -48,7 +69,9 @@ def test_a_session_nobody_edited_has_no_edits(tmp_path):
         srv.close()
     c = Client(tmp_path)
     try:
-        assert c.request(f"/api/sessions/{d.name}/context/edits") == (200, {"edits": []})
+        at = f"/api/sessions/{d.name}/context/edits"
+        assert c.request(at) == (200, {"edits": []})
+        assert c.request(at + "?show=0") == (200, {"edits": [], "shown": None, "path": str(d / "transcript.json")})
     finally:
         c.close()
 
@@ -65,8 +88,12 @@ def test_the_line_about_an_edit_opens_the_drawer_on_what_it_changed(tmp_path, is
         page.wait_for("Boolean(view.overview && view.overview.version)")
         page.eval(f"void openSession({d.name!r})")
         page.wait_for("document.querySelectorAll('#log .ctx button.what').length === 2")
+        page.eval("performance.clearResourceTimings()")
         page.eval("document.querySelectorAll('#log .ctx button.what')[0].click()")           # the first edit's line
         page.wait_for(f"view.drawer === 'context' && {drawer}.includes('Edit 1 of 2')")
+        requests = page.eval("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname)"
+                             ".filter(p => p.includes('/context'))")
+        assert requests == [f"/api/sessions/{d.name}/context/edits"]
         text = page.eval(drawer)
         assert "What the model said before it edited" in text and SAID in text
         assert "[listing trimmed]" in text and "more removed lines" in text and "−line 150" not in text

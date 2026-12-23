@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import difflib
 import json
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,8 @@ def reader(d: Path) -> calltrace.Reader:
 def item_summary(item: Any) -> dict[str, Any]:
     """One item of the transcript for the context view: what it is, how big, and how it starts. The three APIs keep
     different shapes; this reads all of them."""
-    size = len(json.dumps(item, ensure_ascii=False))
+    encoded = json.dumps(item, ensure_ascii=False)
+    size = len(encoded)
     kind, texts = "note", []
     if isinstance(item, dict):
         role, typ = item.get("role"), item.get("type")
@@ -75,7 +77,7 @@ def item_summary(item: Any) -> dict[str, Any]:
                 texts.append(str(item.get("arguments")))
         for call in item.get("tool_calls") or []:
             texts.append(str((call.get("function") or {}).get("arguments") or ""))
-    images = json.dumps(item).count('"input_image"') + json.dumps(item).count('"image"') if size < 5_000_000 else 0
+    images = encoded.count('"input_image"') + encoded.count('"image"') if size < 5_000_000 else 0
     preview = " ".join(" ".join(t for t in texts if t).split())[:160]
     if kind == "user" and preview.startswith("[harness]"):
         kind = "note"
@@ -301,16 +303,8 @@ def _before(r: calltrace.Reader, rec: dict[str, Any], size: int | None = None) -
     return out + [h for h in rec["removed"] if h not in placed]
 
 
-def _rows(r: calltrace.Reader, rec: dict[str, Any], noted: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """The items of an edit in reading order: {"op": kept | removed | added | changed, "old": hash, "new": hash}.
-    Two items in the same place are one changed item when they are the same tool call or its result, or the edit
-    replaced as many items as it wrote, each with one of its kind; otherwise the old ones went and new ones came."""
-    size = None
-    if noted and "before" not in rec:
-        event = _nearby(rec, noted)
-        if type(event.get("items_before")) is int:
-            size = event["items_before"]
-    before, after = _before(r, rec, size), rec["after"]
+def _rows(r: calltrace.Reader, before: list[str], after: list[str]) -> list[dict[str, Any]]:
+    """Pair a changed call or result by ID, then pair equal-sized replacements of the same kinds in order."""
     rows: list[dict[str, Any]] = []
     kind = lambda h: item_summary(r.blobs.get(h))["kind"]                                    # noqa: E731
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
@@ -343,29 +337,55 @@ def _nearby(rec: dict[str, Any], noted: list[dict[str, Any]]) -> dict[str, Any]:
     return min(near, key=lambda ev: (ev.get("turn") != rec.get("turn"), abs(ev["ts"] - rec["ts"])), default={})
 
 
-def _summary(r: calltrace.Reader, rec: dict[str, Any], n: int, noted: list[dict[str, Any]],
-             rows: list[dict[str, Any]]) -> dict[str, Any]:
-    size = lambda h: text_size(r.blobs.get(h))[0] if h else 0                                # noqa: E731
-    count = lambda op: sum(1 for row in rows if row["op"] == op)                             # noqa: E731
+def _heading(r: calltrace.Reader, rec: dict[str, Any], n: int,
+             noted: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+    # The browser's picker needs only labels, not every edit's diff or the size of every blob.
+    note = _nearby(rec, noted)
+    size = note.get("items_before")
+    before = _before(r, rec, size if type(size) is int else None)
     when = str(rec.get("when") or "")
     who = "you" if when == "between turns" else "compaction" if when == "compaction" else "model"
-    note = _nearby(rec, noted)
     return {"n": n, "ts": rec["ts"], "turn": rec.get("turn"), "when": when, "who": who,
-            "kept": count("kept"), "removed": count("removed"), "added": count("added"), "changed": count("changed"),
-            "items_before": sum(1 for row in rows if row["old"]), "items_after": len(rec["after"]),
-            "chars_before": sum(size(row["old"]) for row in rows), "chars_after": sum(size(row["new"]) for row in rows),
-            "tokens_before": note.get("tokens_before"),
+            "items_before": len(before), "items_after": len(rec["after"]), "tokens_before": note.get("tokens_before"),
             "tokens_after": note.get("tokens_after_est", note.get("estimated_tokens_after")),
             "images_before": note.get("images_before"), "images_after": note.get("images_after"),
-            "viewed": note.get("viewed") or None}
+            "viewed": note.get("viewed") or None}, before
+
+
+def _summary(r: calltrace.Reader, rec: dict[str, Any], n: int, noted: list[dict[str, Any]],
+             sizes: dict[str, tuple[int, int]]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    head, before = _heading(r, rec, n, noted)
+    rows = _rows(r, before, rec["after"])
+    counts = Counter(row["op"] for row in rows)
+    head.update({op: counts[op] for op in ("kept", "removed", "added", "changed")})
+    # Unchanged blobs recur on both sides and across edits. Measure each just once for this view.
+    for h in chain(before, rec["after"]):
+        if h not in sizes:
+            sizes[h] = text_size(r.blobs.get(h))
+    head["chars_before"] = sum(sizes[h][0] for h in before)
+    head["chars_after"] = sum(sizes[h][0] for h in rec["after"])
+    return head, rows
 
 
 def history(d: Path) -> list[dict[str, Any]]:
-    """Every context edit of session *d*, oldest first: who made it, in which turn, and how much it changed. "n"
-    names an edit for detail(); it does not change as the session goes on."""
-    r = reader(d)
-    noted = _journal_edits(d)
-    return [_summary(r, rec, n, noted, _rows(r, rec, noted)) for n, rec in enumerate(r.edits, 1)]
+    """All edit summaries, oldest first, including change counts. Numbers are stable as the trace grows."""
+    r, noted = reader(d), _journal_edits(d)
+    sizes: dict[str, tuple[int, int]] = {}
+    return [_summary(r, rec, n, noted, sizes)[0] for n, rec in enumerate(r.edits, 1)]
+
+
+def drawer(d: Path, n: int, at: float | None, full: bool) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Picker and one detail from the same trace. A conversation link selects the closest timestamp."""
+    r, noted = reader(d), _journal_edits(d)
+    if not r.edits:
+        return [], None
+    if at is not None:
+        n = min(range(1, len(r.edits) + 1), key=lambda i: abs(r.edits[i - 1]["ts"] - at))
+    elif not 1 <= n <= len(r.edits):
+        n = len(r.edits)
+    shown = _detail(r, n, full, noted)
+    entries = [shown if i == n else _heading(r, rec, i, noted)[0] for i, rec in enumerate(r.edits, 1)]
+    return entries, shown
 
 
 def _said(r: calltrace.Reader, rec: dict[str, Any]) -> dict[str, Any]:
@@ -418,31 +438,35 @@ def detail(d: Path, n: int, full: bool = False) -> dict[str, Any] | None:
     r = reader(d)
     if not 1 <= n <= len(r.edits):
         return None
+    return _detail(r, n, full, _journal_edits(d))
+
+
+def _detail(r: calltrace.Reader, n: int, full: bool, noted: list[dict[str, Any]]) -> dict[str, Any]:
     rec = r.edits[n - 1]
-    noted = _journal_edits(d)
-    found = _rows(r, rec, noted)
-    head = _summary(r, rec, n, noted, found)
+    sizes: dict[str, tuple[int, int]] = {}
+    head, found = _summary(r, rec, n, noted, sizes)
     # an item's share of the tokens the API counted for the whole context before the edit; a quarter of its
     # characters when no request had reported usage
     per_char = head["tokens_before"] / head["chars_before"] if head["tokens_before"] and head["chars_before"] else 0.25
 
-    def tokens(item: Any) -> int:
-        chars, images = text_size(item)
+    def tokens(h: str) -> int:
+        chars, images = sizes[h]
         return round(chars * per_char) + images * IMAGE_TOKENS_EST
 
     out: list[dict[str, Any]] = []
     for row in found:
-        old, new = r.blobs.get(row["old"]) if row["old"] else None, r.blobs.get(row["new"]) if row["new"] else None
-        shown = item_summary(new if row["new"] else old)
-        entry = {"op": row["op"], "kind": shown["kind"], "tokens": tokens(new if row["new"] else old),
+        h = row["new"] or row["old"]
+        item = r.blobs.get(h)
+        shown = item_summary(item)
+        entry = {"op": row["op"], "kind": shown["kind"], "tokens": tokens(h),
                  "preview": shown["preview"], "images": shown["images"]}
         lines: list[list[str]] = []
         if row["op"] == "changed":
-            entry["tokens_before"] = tokens(old)
-            lines = text_diff(old, new)
+            entry["tokens_before"] = tokens(row["old"])
+            lines = text_diff(r.blobs.get(row["old"]), item)
         elif row["op"] != "kept":
             sign = "-" if row["op"] == "removed" else "+"
-            lines = [[sign, line] for line in _lines(item_text(old if row["op"] == "removed" else new))]
+            lines = [[sign, line] for line in _lines(item_text(item))]
         if row["op"] != "kept":
             shown_lines = lines[:FULL_LINES] if full else fold(lines)
             if len(lines) > FULL_LINES and full:

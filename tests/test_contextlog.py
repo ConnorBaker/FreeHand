@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+from unittest.mock import patch
 
 from fakes import FakeResponses, call, say
 from freehand import contextlog, session
@@ -47,6 +48,16 @@ def edited_session(tmp_path, edits=1):
     return d
 
 
+def test_summary_serializes_each_item_once_and_counts_images():
+    item = {"role": "user", "content": [{"type": "text", "text": "こんにちは"},
+                                       {"type": "image"}, {"type": "input_image"}]}
+    encoded = json.dumps(item, ensure_ascii=False)
+    with patch.object(json, "dumps", wraps=json.dumps) as encode:
+        summary = contextlog.item_summary(item)
+    assert summary == {"kind": "user", "preview": "こんにちは", "images": 2, "chars": len(encoded)}
+    encode.assert_called_once()
+
+
 def test_an_edit_is_read_back_as_the_item_it_rewrote_and_what_the_model_said(tmp_path):
     d = edited_session(tmp_path)
     (e,) = contextlog.history(d)
@@ -85,6 +96,21 @@ def claude_session(tmp_path):
     d = tmp_path / "sessions" / "s1"
     (d / "log").mkdir(parents=True)
     return d, calltrace.Trace(calltrace.trace_dir(d))
+
+
+def test_each_view_measures_a_shared_item_only_once(tmp_path):
+    d, trace = claude_session(tmp_path)
+    kept = {"role": "user", "content": "question"}
+    old = [kept, say("old")]
+    new = [kept, say("new")]
+    trace.edit(1, "between turns", old, new)
+    trace.edit(2, "between turns", new, old)
+    with patch.object(contextlog, "text_size", wraps=contextlog.text_size) as measure:
+        first, second = contextlog.history(d)
+        assert first["chars_before"] == second["chars_after"] and measure.call_count == 3
+        measure.reset_mock()
+        assert contextlog.detail(d, 1)["chars_before"] == first["chars_before"]
+        assert measure.call_count == 3
 
 
 def test_claude_items_are_paired_by_tool_call_and_images_are_never_sent(tmp_path):
@@ -164,7 +190,9 @@ def test_legacy_responses_trace_restores_omitted_ids_in_order_without_a_new_requ
     before = reader.edits[0].pop("before")
     assert contextlog._before(reader, reader.edits[0], len(before)) == before
     noted = [{"kind": "transcript_edit", "items_before": len(before), "ts": reader.edits[0]["ts"]}]
-    ops = [row["op"] for row in contextlog._rows(reader, reader.edits[0], noted)]
+    summary, rows = contextlog._summary(reader, reader.edits[0], 1, noted, {})
+    assert summary["items_before"] == len(before)
+    ops = [row["op"] for row in rows]
     assert ops.count("kept") == 3 and ops.count("removed") == 4 and len(ops) == 7
 
 

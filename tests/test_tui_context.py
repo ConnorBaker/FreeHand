@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+from unittest.mock import Mock, patch
 
 from rich.console import Console
 
@@ -52,6 +53,17 @@ def test_an_edit_is_shown_with_its_bars_what_the_model_said_and_the_diff(tmp_pat
     assert lines[-1] == "/context edits 1 full shows every line"
     whole = text_of(ui.edit_view(contextlog.detail(d, 1, full=True), 96, full=True))
     assert "-line 150" in whole and "more removed lines" not in whole and "full shows every line" not in whole
+
+
+def test_direct_edit_selection_only_compares_that_edit(tmp_path):
+    d = edited_session(tmp_path, edits=2)
+    app = Mock(dir=d)
+    with patch.object(contextlog, "_rows", wraps=contextlog._rows) as compare:
+        ui.Interactive.context(app, "edits last")
+        ui.Interactive.context(app, "edits 1 full")
+        ui.Interactive.context(app, "edits 9")
+    assert compare.call_count == 2 and app.renderer.info.call_count == 2
+    app.say.assert_called_once_with("No edit 9: this session has 2.", "warn")
 
 
 def test_context_edits_picks_an_edit_newest_first_and_context_view_looks_inside(tmp_path):

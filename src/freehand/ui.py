@@ -3081,20 +3081,20 @@ class Interactive:
             self.say("/context opens the transcript in your editor · /context view shows what fills it · "
                      "/context edits [N | last] [full] shows what an edit changed", "dim")
             return
-        found = contextlog.history(self.dir)
-        if not found:
+        count = len(contextlog.reader(self.dir).edits)
+        if not count:
             self.say("Nobody has edited the context in this session yet: the model cuts it when something is no "
                      "longer needed.", "dim")
             return
         if named:
-            n = len(found) if named[0] == "last" else int(named[0])
-            if not 1 <= n <= len(found):
-                self.say(f"No edit {n}: this session has {len(found)}.", "warn")
+            n = count if named[0] == "last" else int(named[0])
+            if not 1 <= n <= count:
+                self.say(f"No edit {n}: this session has {count}.", "warn")
                 return
-        elif len(found) == 1:
+        elif count == 1:
             n = 1
         else:
-            newest = found[::-1]
+            newest = contextlog.history(self.dir)[::-1]
             rows = [(f"{e['n']} · turn {e['turn']} · {edit_who(e)}",
                      f"{edit_summary(e)} · {edit_counts(e)} · {tui.ago(e['ts'])}") for e in newest]
             pick = self.select("Context edits", rows,
