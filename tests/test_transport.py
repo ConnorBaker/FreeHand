@@ -47,6 +47,23 @@ def test_session_uuid_formats_hex_and_keeps_custom_strings():
     assert len(providers._session_uuid("a" * 32)) == 36
 
 
+@pytest.mark.parametrize("custom", ["custom-key", "line\nbreak", " padded ", "\x00", "non-ascii-ä"])
+def test_custom_affinity_values_must_be_safe_for_both_fields(tmp_path, custom):
+    srv = FakeResponses([[say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.meta["session_id"] = custom
+        assert agent.submit("go") == ("replied", "ok")
+    finally:
+        srv.close()
+    expected = custom if custom == "custom-key" else None
+    assert srv.requests[0].get("prompt_cache_key") == expected
+    assert {k.lower(): v for k, v in srv.headers[0].items()}.get("session_id") == expected
+    assert meta(h)["session_id"] == custom
+
+
 @pytest.mark.parametrize("websocket", [False, True])
 def test_replayed_done_executes_the_tool_once(tmp_path, monkeypatch, websocket):
     def replay(response):

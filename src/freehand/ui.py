@@ -1413,6 +1413,8 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        if hasattr(self, "agent"):
+            self.agent.close_transport()
         self.dir = session_dir
         self.agent = Agent(session_dir)
         if session_dir not in self.question_boxes:
@@ -1817,6 +1819,7 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            self.agent.close_transport()
             self.status_cmd.close()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which

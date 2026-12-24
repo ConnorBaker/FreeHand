@@ -218,8 +218,7 @@ class Conversation:
 
     def close(self) -> None:
         self.cancel()
-        self.ctl.closed = True
-        self.ctl.suggestions.cancel()
+        self.ctl.close()
         if self.ctl.tail:
             self.ctl.tail.set()
         if self.finished:
@@ -358,8 +357,7 @@ class Server:
             self.sessions[directory.name] = conv
         except Exception:
             if "ctl" in locals():
-                ctl.closed = True
-                ctl.suggestions.cancel()
+                ctl.close()
             broker.close()
             raise
         return {} if load else {"sessionId": directory.name}

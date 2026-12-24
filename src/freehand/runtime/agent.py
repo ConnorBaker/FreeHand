@@ -1189,8 +1189,7 @@ class Agent:
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
         self.cfg.update(model=model, provider=provider, **settings)
-        if hasattr(self.provider, "close"):
-            self.provider.close()
+        self.close_transport()
         self.provider = _providers.get(provider)
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
@@ -1503,7 +1502,15 @@ class Agent:
             self.meta["throttle_wait_s"] += wait
         return True
 
-    def fallback_http(self, detail: str) -> None:
+    def close_transport(self) -> None:
+        """Release an idle transport when the session changes owners, provider or lifetime."""
+        provider = getattr(self, "provider", None)
+        if hasattr(provider, "close"):
+            provider.close()
+
+    def fallback_http(self, detail: str, *, handshake: Any = None) -> None:
+        if handshake is not None and _non_retryable_error(ModelError(handshake.status, handshake.body)):
+            raise _providers.HTTPStatusError(handshake.status, handshake.body, None) from None
         self._ws_off = True
         message = "Falling back from WebSockets to HTTPS transport."
         self.log(f"{message} {detail}")
@@ -1701,6 +1708,14 @@ class Agent:
                     raise self._gave_up(last) from None
                 retry_after, status = exc.retry_after, exc.status
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
+            except _providers.WebSocketUnconfirmed:
+                self._check_cancel()
+                # A failed attempt belongs in the trace, not the completed usage totals. A spending cap
+                # cannot assume the lost response was free, even after restart before the metadata save.
+                self.meta["cost_known"] = False
+                self.journal("usage_unknown", request=self._req, transport="websocket")
+                raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
+                                    "received it and charged for it. Freehand did not resend it.") from None
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
@@ -1739,13 +1754,6 @@ class Agent:
                 raise
             self._check_cancel()
             if retries >= limit:
-                if getattr(self, "_last_transport", None) == "websocket" and not getattr(self, "_ws_off", False):
-                    if retry_after is not None:
-                        if not self._backoff(retry_after, reason, retries, status, detail, max_retries=limit):
-                            break
-                    self.fallback_http(detail or reason)
-                    retries = 0
-                    continue
                 break
             if retry_after is not None:
                 wait = retry_after
@@ -1756,6 +1764,11 @@ class Agent:
             if not self._backoff(wait, reason, retries, status, detail, max_retries=limit):
                 break
             retries += 1
+            # For an acknowledged but interrupted stream, spend the last allowed retry on HTTP.
+            # A change of transport must never reset the limit or bypass the wait budget.
+            if (retries == limit and isinstance(last, StreamInterrupted)
+                    and self._last_transport == "websocket" and not self._ws_off):
+                self.fallback_http(detail or reason)
         raise self._gave_up(last)
 
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
@@ -2256,9 +2269,7 @@ class Agent:
     def start(self) -> bool:
         """Load state, config and prompt. Returns whether an earlier run of this session was resumed."""
         self.load_config()
-        previous = getattr(self, "provider", None)
-        if hasattr(previous, "close"):
-            previous.close()
+        self.close_transport()
         self.provider = _providers.get(self.cfg.get("provider"))
         resumed = self.load_state()
         if self.provider.name == _providers.COPILOT:

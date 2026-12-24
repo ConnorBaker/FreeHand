@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import select
 import threading
 import time
 import urllib.error
@@ -71,6 +72,10 @@ class StreamFailure(Exception):
                 self.retry_after = _retry_after({"Retry-After": float(error["retry_after_ms"]) / 1000})
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass
+
+
+class WebSocketUnconfirmed(Exception):
+    """Sending response.create began but no reply confirmed the outcome. Not safe to replay."""
 
 
 class StreamInterrupted(Exception):
@@ -208,6 +213,32 @@ def stall_timeout(agent: Any) -> float:
     return response_timeout(agent) * KEEPALIVE_GRACE
 
 
+# The WebSocket of one call is kept for the next one, saving its TCP, TLS and WebSocket handshakes. The service ends a
+# connection after 60 minutes; one older than this is not started on.
+WS_MAX_AGE_S = 55 * 60
+# Nobody reads a kept socket, so pings the service sends meanwhile go unanswered and it may drop the connection (and
+# a ping that did arrive makes the socket readable, so it is not reused anyway). Tool follow-ups come within seconds.
+WS_MAX_IDLE_S = 60.0
+
+
+def _ws_readable(ws: Any) -> bool:
+    """Whether a kept WebSocket has anything to read: the end of the connection or data nobody asked for. Either way
+    the next request does not go out on it."""
+    try:
+        pending = getattr(ws.sock, "pending", None)              # TLS data already decrypted is invisible to select
+        if ws._buf or (pending is not None and pending()):
+            return True
+        return bool(select.select([ws.sock], [], [], 0)[0])
+    except (OSError, ValueError):                                 # e.g. a socket cut by a cancel has no descriptor
+        return True
+
+
+def _trace_note(agent: Any, kind: str, **fields: Any) -> None:
+    trace = getattr(agent, "trace", None)
+    if trace is not None:
+        trace.note(getattr(agent, "_req", None), kind, **fields)
+
+
 image_mime = imagefiles.image_mime
 
 
@@ -231,8 +262,10 @@ def _session_uuid(value: Any) -> str:
     Relays that forward these fields as one conversation identity (for example sub2API, which sets both an upstream
     session_id and conversation_id from them) treat a raw hex key and a hyphenated header as two different sessions,
     which splits the prompt cache across domains. Sending both in the same canonical form keeps one identity per
-    session. Non-UUID values pass through unchanged."""
+    session. Pass through custom values only when safe for both HTTP and the raw WebSocket handshake."""
     text = str(value or "")
+    if not text.isascii() or not text.isprintable() or text != text.strip():
+        return ""
     if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", text, re.I):
         return text
     return str(uuid.UUID(text))
@@ -249,6 +282,36 @@ class Responses:
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
+
+    def __init__(self) -> None:
+        # The WebSocket kept for the next call: (socket, handshake key, opened, idle since), times from monotonic().
+        self._idle: tuple[Any, tuple[Any, ...], float, float] | None = None
+        self._idle_lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._idle_lock:
+            idle, self._idle = self._idle, None
+        if idle is not None:
+            idle[0].close()
+
+    def _take_ws(self, key: tuple[Any, ...]) -> tuple[Any, float] | None:
+        """The kept WebSocket and when it was opened, if the next request can go out on it; otherwise it is closed."""
+        with self._idle_lock:
+            idle, self._idle = self._idle, None
+        if idle is None:
+            return None
+        ws, kept_key, opened, since = idle
+        t = time.monotonic()
+        if kept_key == key and t - opened < WS_MAX_AGE_S and t - since < WS_MAX_IDLE_S and not _ws_readable(ws):
+            return ws, opened
+        ws.close()
+        return None
+
+    def _keep_ws(self, ws: Any, key: tuple[Any, ...], opened: float) -> None:
+        with self._idle_lock:
+            old, self._idle = self._idle, (ws, key, opened, time.monotonic())
+        if old is not None:
+            old[0].close()
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -378,8 +441,8 @@ class Responses:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary"):
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
-        if cfg.get("prompt_cache_key", True):
-            body["prompt_cache_key"] = _session_uuid(agent.meta["session_id"])
+        if cfg.get("prompt_cache_key", True) and (key := _session_uuid(agent.meta["session_id"])):
+            body["prompt_cache_key"] = key
         if cfg.get("max_output_tokens") and not plan:            # rejected with a ChatGPT sign-in
             body["max_output_tokens"] = int(cfg["max_output_tokens"])
         return body
@@ -390,10 +453,10 @@ class Responses:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if cfg.get("prompt_cache_key", True):
+        if "prompt_cache_key" in body:
             # Session affinity. Without this header the ChatGPT sign-in route sent each call to a different cache:
             # 0 of 4 calls hit it on a 8K-token prefix; with it, 98% of the prefix was cached (2026-10-11).
-            headers["session_id"] = _session_uuid(agent.meta["session_id"])
+            headers["session_id"] = body["prompt_cache_key"]
         url = str(cfg["api_base"]).rstrip("/") + "/responses"
         agent.sending(body, "input")
         if self.steerable(agent):
@@ -401,13 +464,18 @@ class Responses:
             try:
                 return self.send_ws(agent, url, headers, body)
             except ws.HandshakeError as exc:
-                if exc.status in (401, 429) or exc.status >= 500:
+                # A missing upgrade route is not a refusal of a prompt. All other HTTP errors must pass
+                # through the same policy, authentication, rate-limit and retry checks as a regular POST.
+                if exc.status not in (404, 405, 426):
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
-                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
-            except (ws.Closed, OSError, TimeoutError) as exc:
+                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", handshake=exc)
+            except (ws.Closed, OSError) as exc:
                 agent._check_cancel()
-                # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
+                if agent._response_started:
+                    raise WebSocketUnconfirmed() from None
+                # A proxy may block the upgrade before a response.create can be sent.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
+        self.close()                                          # a kept WebSocket has no use over HTTP
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -440,21 +508,42 @@ class Responses:
         of its inbox), and the last one's status and usage (the earlier ones are counted here). A response that ends
         in a tool call is not continued by the service: what was steered at it stays in the inbox for the next call."""
         ws_mod = _wsclient()
+        ws_url = "ws" + url[len("http"):] if url.startswith("http") else url
+        u = urllib.parse.urlparse(ws_url)
+        # What the connection was opened with. A new token, session, address or proxy needs a new one.
+        key = (ws_url, tuple(sorted(headers.items())), ws_mod._proxy_for(u.scheme, u.hostname or ""))
+        keep = False                                          # the call ended cleanly: its socket serves the next
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
-            ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
-                                  timeout=response_timeout(agent), on_socket=tracker.track,
-                                  check_cancel=getattr(agent, "_check_cancel", None))
-            agent._response_started = True
+
+            taken = self._take_ws(key)
+            if taken is None:
+                opened = time.monotonic()
+                ws = ws_mod.WebSocket(ws_url, headers, timeout=response_timeout(agent), on_socket=tracker.track,
+                                      check_cancel=getattr(agent, "_check_cancel", None))
+            else:
+                ws, opened = taken
+            try:
+                if taken is None:
+                    _trace_note(agent, "websocket", connection="new", handshake_s=round(time.monotonic() - opened, 3))
+                else:
+                    tracker.track(ws.sock)                    # a cancel or stall of this call cuts it
+                    ws.sock.settimeout(response_timeout(agent))
+                    _trace_note(agent, "websocket", connection="reused")
+            except BaseException:
+                ws.close()
+                raise
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
             lock = threading.Lock()
-            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
+            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True,
+                                     "torn": False}
 
             def send_steer(text: str) -> bool:        # with the lock held
                 try:
                     ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
+                    state["torn"] = True              # part of a frame may be out: the next request would follow it
                     return False
                 state["pending"].append(text)
                 return True
@@ -477,13 +566,19 @@ class Responses:
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
+                agent._check_cancel()
+                # sendall can raise after some or even all bytes went out. The next send might be billed
+                # twice. Do not redial here or let a lost acknowledgement fall through to HTTP.
+                agent._response_started = True
                 ws.send_json(request)
                 watch.start()
                 while True:
                     try:
                         d = ws.recv_json()
-                    except (ws_mod.Closed, OSError) as exc:
-                        if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
+                    except (ws_mod.Closed, OSError, ValueError) as exc:
+                        if not state["current"]:
+                            raise WebSocketUnconfirmed() from None
+                        if watch.fired:
                             raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
                     watch.data()
@@ -531,6 +626,9 @@ class Responses:
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
                             if calls or not (state["pending"] or state["accepted"]):
+                                # A steer unanswered would have its answer arrive during the next call, and one
+                                # accepted but not continued here might be applied to the next response as well.
+                                keep = not (state["pending"] or state["accepted"] or state["torn"])
                                 state["current"], state["open"] = None, False   # what is left waits in the inbox
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
@@ -540,7 +638,19 @@ class Responses:
                     state["open"] = False
                 agent._steer = None
                 agent._resp = None
-                ws.close()
+                if not keep:
+                    ws.close()
+            if keep:
+                with tracker._lock:
+                    # A cut (cancel or stall) leaves the socket shut but not marked closed. Once the tracker lets go
+                    # of the call's sockets, a cancel that comes late cannot cut the one kept for the next call.
+                    keep = not (watch.fired or tracker._aborted or ws.closed)
+                    if keep:
+                        tracker._socks.clear()
+                if not keep:
+                    ws.close()
+        if keep:
+            self._keep_ws(ws, key, opened)
         result = dict(last or {})
         result["output"] = output
         result["_steered"] = consumed

@@ -85,6 +85,9 @@ class Recovery:
             if type(turn) is not int:
                 continue
             last = max(last, turn)
+            if record.get("kind") == "usage_unknown":
+                meta["cost_known"] = False
+                continue
             if not valid or record.get("kind") not in ("model_call", "cache_keepalive"):
                 continue  # no trusted baseline for a copied conversation
             checkpoint = record.get("usage_checkpoint")

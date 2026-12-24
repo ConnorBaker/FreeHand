@@ -50,12 +50,21 @@ historical, not the current distance from Microsoft.
   occurrences in order and retain this fork's `before` **and** `after` lists. `abaca` → `a` removes `baca`,
   not `bc`. Test both directions and reorder-only edits in `test_calltrace.py` and `test_contextlog.py`.
 - **Cache identity** ([#950](https://github.com/microsoft/FreeHand/pull/950), daierenao): normalize compact
-  and hyphenated UUIDs only at the Responses wire boundary. Leave custom keys and stored IDs alone, and send
-  neither affinity field when disabled. See `test_transport.py`.
+  and hyphenated UUIDs only at the Responses wire boundary. Preserve safe custom keys and stored IDs. Omit
+  both fields for disabled caching or invalid header values, including on WebSockets. See `test_transport.py`.
 - **Check effort** ([#269](https://github.com/microsoft/FreeHand/pull/269), gezerui888): adapt the shared
   argument destination, validation and model settings. Also pass the resolved effort to the direct round trip
   and inspect successful traced input, not saved history, for developer meters. `test_providers.py` checks
   both flag positions and deliberately removes the meter to verify the failure case.
+
+- **WebSocket reuse** ([#951](https://github.com/microsoft/FreeHand/pull/951), mdsvr): keep the contributor's
+  per-provider idle socket, expiry checks and handshake diagnostics. Do **not** use a transparent redial:
+  a loopback server received `response.create` before disconnecting, and both the old HTTP fallback and
+  the proposed reconnect could send it again with retries off. Stop on an unconfirmed send, keep the failed
+  trace attempt separate from completed usage, and recover unknown spending from the journal. Explicit
+  connection-limit errors use counted retries; switching transports never resets the stream or wait budget.
+  Dispose on handoff, deletion, shutdown, session or API change. Check `test_websocket_reuse.py`,
+  `test_retry.py`, `test_stream_stall.py`, `test_steering.py`, `test_handoff.py` and `test_server.py`.
 
 ### What to verify at the boundaries
 

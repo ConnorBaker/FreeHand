@@ -89,6 +89,10 @@ install upstream Freehand, not these changes.
 - **[Declined prompts](docs/usage.md#when-a-provider-declines-a-prompt).** Send a different request in the
   same session. A rejected submission stays visible locally but is not added to later model requests.
   Files and accepted exchanges stay in place. Freehand does not automatically retry or switch models.
+- **[WebSocket reuse](docs/config.md#retries-and-recovery).** Eligible interactive Responses calls can share
+  a connection. They still send full requests. If a send may have reached the provider but no acknowledgement
+  arrived, Freehand warns about possible charges and stops instead of silently sending it again. A transport
+  switch cannot extend the stream retry budget. Handoff and session shutdown release the idle socket.
 - **Rate limits.** A temporary HTTP 429 can recover even without a named error code or `Retry-After`.
   Local waits start around five seconds and never exceed a minute each. Explicit server waits, cancellation,
   retry limits and permanent account errors still take precedence.
@@ -134,9 +138,10 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Selective file revert | [#970][pr970] · orhansonmeztr | [`6cc05ba6592a`][src970] | `86f7a4d` |
 | Unsent browser drafts | [#901][pr901] · v1nzzfeat-bit | [`0b62380e0793`][src901] | `9a1bd0f` |
 | Post-edit input checkpoints | [#966][pr966] · kaluli123123 | [`3f6518b5353d`][src966] | `9a1bd0f` |
-| Repeated trace entries | [#494][pr494] · feiiiiii5 | [`945a60e3b054`][src494] | this series |
-| Responses cache identity | [#950][pr950] · daierenao | [`f2f10e27cb0e`][src950] | this series |
-| Diagnostic effort | [#269][pr269] · gezerui888 | [`b6785413335a`][src269] | this series |
+| Repeated trace entries | [#494][pr494] · feiiiiii5 | [`945a60e3b054`][src494] | `9b81b6e` |
+| Responses cache identity | [#950][pr950] · daierenao | [`f2f10e27cb0e`][src950] | `9b81b6e` |
+| Diagnostic effort | [#269][pr269] · gezerui888 | [`b6785413335a`][src269] | `9b81b6e` |
+| Responses WebSocket reuse | [#951][pr951] · mdsvr | [`7ad2adcc7c50`][src951] | this series |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
@@ -170,6 +175,8 @@ See [fork maintenance](docs/fork-maintenance.md) for the integration review, def
 [src950]: https://github.com/microsoft/FreeHand/commit/f2f10e27cb0e1c7313422bf559e81f88d1e1efb1
 [pr269]: https://github.com/microsoft/FreeHand/pull/269
 [src269]: https://github.com/microsoft/FreeHand/commit/b6785413335af0d5d3cf1c7acb8eec3c5361a5ae
+[pr951]: https://github.com/microsoft/FreeHand/pull/951
+[src951]: https://github.com/microsoft/FreeHand/commit/7ad2adcc7c50fc7d4d3246b7224b3ffe8eb8fc00
 [pr639]: https://github.com/microsoft/FreeHand/pull/639
 [src639]: https://github.com/microsoft/FreeHand/commit/942911a65b1d07e41904aef389e15155d584f5eb
 [pr748]: https://github.com/microsoft/FreeHand/pull/748

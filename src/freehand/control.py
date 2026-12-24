@@ -821,6 +821,8 @@ class Controller:
         self.waiting.clear()
         self.deferred.clear()
         problem = self.apply_pending()
+        if self.closed:
+            self.agent.close_transport()
         state = self.state()
         # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
         if stopped is not None:
@@ -991,6 +993,13 @@ class Controller:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
         session._atomic_write_json(self.dir / "messages.json", records)
 
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            if not self.busy:
+                self.agent.close_transport()
+        self.suggestions.cancel()
+
     def handoff(self, grace_s: float = 30) -> bool:
         """Planned owner transfer. True only once the original turn has given up its session lock.
 
@@ -1026,8 +1035,11 @@ class Controller:
         if title:
             title.join(3)
         with self.lock:
-            return (self.worker is worker and not self.busy and not (worker and worker.is_alive())
-                    and not (title and title.is_alive()) and not self.locked_elsewhere())
+            released = (self.worker is worker and not self.busy and not (worker and worker.is_alive())
+                        and not (title and title.is_alive()) and not self.locked_elsewhere())
+            if released:
+                self.agent.close_transport()
+            return released
 
     def interrupt(self) -> None:
         with self.lock:

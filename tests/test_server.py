@@ -1825,3 +1825,31 @@ def test_queued_message_survives_reopening_unless_the_prompt_was_declined(projec
         assert after.count("function_call_output") == 1 and (c.cwd / "calls").read_text() == "once"
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("end", ["handoff", "remove", "shutdown"])
+def test_session_owner_releases_its_idle_socket(tmp_path, end):
+    from fake_ws import FakeResponsesWS
+
+    srv = FakeResponsesWS([[say("ready")]])
+    httpd, hub = server.make_server(tmp_path)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        c.agent.cfg["mid_turn_steering"] = True
+        assert c.send("once") == "started"
+        c.worker.join(8)
+        assert not c.busy and srv.handshakes == 1
+        idle = c.agent.provider._idle[0]
+        assert not idle.closed
+        if end == "handoff":
+            assert c.handoff(2)
+        elif end == "remove":
+            hub.remove(c.dir.name)
+        else:
+            httpd.server_close()
+        assert idle.closed and c.agent.provider._idle is None
+    finally:
+        httpd.server_close()
+        srv.close()

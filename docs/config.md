@@ -41,7 +41,7 @@ replaced by defaults and never written over.
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
 | `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
-| `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
+| `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, shared across transports |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
 | `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
@@ -186,10 +186,25 @@ three attempts so the missing server can be fixed. A configured `retry_budget_s`
 300-second default, remains an additional cap on waits; it is not a wall-clock deadline. Existing sessions keep
 their saved configuration; Settings → Endpoint & gateway sets defaults for new conversations.
 
-WebSocket failures can fall back to HTTPS; the interface announces the switch. Browser/desktop and terminal
-show retry counts, waits and diagnostics. Browser reconnections restore the live retry state. Failed streamed
-blocks are removed together before a new attempt; completed tool results stay. Final errors keep the provider's
-details. The **Try again** button resends the last user message after rewinding only the conversation; files stay.
+Eligible interactive Responses calls reuse one clean WebSocket per session when the address, proxy and
+headers still match. Before using it again, Freehand checks for unread data, 60 seconds of inactivity or
+55 minutes of connection age. It still sends the full request with `store: false`. The local trace records
+whether the connection was new or reused, and the handshake duration for a new connection.
+
+- If an upgrade route is missing or a connection fails before sending, Freehand can use HTTP streaming.
+- Once a send begins, loss of the connection before `response.created` makes delivery uncertain. Freehand
+  stops, reports possible charges and records unknown spending rather than automatically resending. The
+  attempt is not a completed model call. An active `max_cost_usd` cap blocks further spending when prior
+  costs are unknown. An explicit **Try again** may incur another charge.
+- Explicit retryable service errors, including a connection lifetime limit, use normal retry accounting.
+  An interrupted stream after acknowledgement can use its last permitted retry on HTTP. The interface
+  announces the switch. Zero stream retries means no such retry. A
+  [prompt rejection](usage.md#when-a-provider-declines-a-prompt) does not trigger fallback or a retry.
+
+Browser/desktop and terminal show retry counts, waits and diagnostics. Browser reconnections restore the
+live retry state. Failed streamed blocks are removed together before a new attempt; completed tool results
+stay. Final errors keep the provider's details. The **Try again** button resends the last user message after
+rewinding only the conversation; files stay.
 
 ### Reasoning effort
 
