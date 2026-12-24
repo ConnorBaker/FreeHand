@@ -137,6 +137,51 @@ def test_rejected_compaction_restores_history_and_stops_before_paying_again(tmp_
     assert resumed.start() and resumed.items == expected and not resumed.edited_pending
 
 
+@pytest.mark.parametrize("rejected", ["image", "reasoning"])
+def test_continuation_still_drops_a_rejected_image_or_stale_reasoning(tmp_path, rejected):
+    a, mod = agent(tmp_path, max_turns=3)
+    if rejected == "image":
+        a.items[-1]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+        error = "Invalid image: could not process image"
+    else:
+        a.items.append({"type": "reasoning", "id": "rs_old", "summary": [], "encrypted_content": "from-another-model"})
+        error = "The encrypted content for item rs_old could not be verified."
+    a.save_transcript()
+    seen = []
+
+    def respond():
+        seen.append(a._compacting)
+        if a._compacting:
+            return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
+        if seen.count(False) == 1:
+            raise mod.ModelError(400, error)
+        return {"status": "completed", "output": [say("finished")], "usage": {"input_tokens": 100}}
+
+    a.call_model = respond
+    assert a.run_turn(interactive=True) == ("replied", "finished")
+    assert seen == [True, False, False]
+    assert c.text(a.items[0]["content"]) == c.PREFIX + "checkpoint" + c.SUFFIX
+    assert ("input_image" if rejected == "image" else "from-another-model") not in json.dumps(transcript(a.h))
+
+
+def test_repair_does_not_change_the_rollback_copy_on_a_second_rejection(tmp_path):
+    a, mod = agent(tmp_path, max_turns=3)
+    a.items[-1]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+    a.save_transcript()
+    original = transcript(a.h)
+    reasons = iter(["Invalid image", "messages.1.content: invalid type"])
+
+    def respond():
+        if a._compacting:
+            return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
+        raise mod.ModelError(400, next(reasons))
+
+    a.call_model = respond
+    assert a.run_turn()[0] == "error"
+    assert transcript(a.h) == original and a.meta["model_calls"] == 1
+    assert json.loads((a.state_dir / "transcript.last_good.json").read_text())["items"] == original
+
+
 def test_rejected_forced_summary_preserves_a_background_result(tmp_path):
     a, mod = agent(tmp_path, max_turns=3, compaction={"enabled": False})
     original = copy.deepcopy(a.items)
@@ -287,6 +332,25 @@ def test_split_and_rolling_summary(tmp_path, capped):
         srv.close()
 
 
+def test_goal_budget_stops_a_split_summary_before_the_second_request(tmp_path):
+    server = FakeResponses([[say("history")], [say("never requested")]])
+    try:
+        a, _ = agent(tmp_path, server.url, compaction={"keep_recent_tokens": 600})
+        a.items = [user("old"), say("old answer"), user("current"), call("bash", 1, command="cat log"),
+                   {"type": "function_call_output", "call_id": "call_bash_1", "output": "a" * 14000},
+                   call("bash", 2, command="tail log"),
+                   {"type": "function_call_output", "call_id": "call_bash_2", "output": "b" * 3200}]
+        a.save_state()
+        original = copy.deepcopy(a.items)
+        assert a.submit("/goal task", goal="--tokens 100 task")[0] == "stopped_goal_budget"
+        assert len(server.requests) == 1 and not server.requests[0]["tools"]
+        assert "old answer" in str(server.requests[0]) and "cat log" not in str(server.requests[0]["input"])
+        assert a.read_goal()["tokens_used"] == 150 and transcript(a.h)[:len(original)] == original
+        assert not list(a.out_dir.glob("compaction-*.json"))
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("bad", ["empty", "incomplete", "refusal", "tool", "large", "error", "cancel"])
 def test_failed_summary_keeps_original_context_and_settings(tmp_path, bad):
     a, mod = agent(tmp_path)
@@ -364,6 +428,40 @@ def test_overflow_summarizes_once_then_retries(tmp_path, error):
     a.call_model = respond
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
+
+# Wording each service uses for a request that no longer fits, as listed in pi-mono's packages/ai/src/utils/overflow.ts,
+# where the rest of this detection comes from. Without a match the turn ends as a plain error: no fallback summary.
+OVERFLOW_WORDING = {
+    "bedrock": '{"message":"Input is too long for requested model."}',
+    "qwen": '{"error":{"code":"invalid_parameter_error","message":"Range of input length should be [1, 129024]"}}',
+    "zhipu-cn": '{"error":{"code":"1261","message":"Prompt exceeds max length"}}',
+    "copilot": "prompt token count of 140000 exceeds the limit of 128000",
+    "openrouter-poolside": "Input length 300000 exceeds the maximum allowed input length of 262144 tokens.",
+    "together": "The input (300000 tokens) is longer than the model's context length (131072 tokens).",
+    "lm-studio": "The number of tokens to keep from the initial prompt is greater than the context length.",
+    "ds4": "Prompt has 140,000 tokens, but the configured context size is 131,072 tokens",
+}
+
+
+@pytest.mark.parametrize("service", sorted(OVERFLOW_WORDING))
+def test_each_services_overflow_wording_gets_the_fallback_summary(tmp_path, service):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    seen = []
+    def respond():
+        seen.append(a._compacting)
+        if len(seen) == 1:
+            raise mod.ModelError(400, OVERFLOW_WORDING[service])
+        return {"status": "completed", "output": [say("checkpoint" if a._compacting else "finished")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.run_turn(interactive=True) == ("replied", "finished")
+    assert seen == [False, True, False]
+
+
+def test_throttling_that_mentions_tokens_is_not_an_overflow():
+    # Bedrock words throttling as "Too many tokens"; a summary would not help and a retry might.
+    assert not c.overflow(providers.HTTPStatusError(400, "ThrottlingException: Too many tokens, please wait "
+                                                         "before trying again."))
 
 
 def test_overflow_recovery_is_bounded_even_when_new_context_is_still_too_large(tmp_path):
@@ -502,12 +600,12 @@ def test_headless_events_and_main_request_baseline_follow_compaction(tmp_path):
         server.close()
 
 
-def summarizing(a):
+def summarizing(a, input_tokens=100):
     seen = []
     def respond():
         seen.append(a._compacting)
         return {"status": "completed", "output": [say("checkpoint" if a._compacting else "finished")],
-                "usage": {"input_tokens": 100, "output_tokens": 20}}
+                "usage": {"input_tokens": input_tokens, "output_tokens": 20}}
     a.call_model = respond
     return seen
 
@@ -527,6 +625,15 @@ def test_with_summaries_off_a_fallback_waits_for_the_window_edge(tmp_path):
     assert event["reason"] == "fallback" and event["fallback"] is True
     from freehand import ui
     assert ui.compaction_note(event).startswith("Context nearly full, compacted as a fallback: ")
+
+
+def test_fallback_uses_reported_usage_when_estimate_is_low(tmp_path):
+    a, _ = agent(tmp_path, context_window=10000, compaction={"enabled": False, "reserve_tokens": 1000})
+    seen = summarizing(a, input_tokens=9100)
+    assert c.context_tokens(a) < 9000
+    assert a.run_turn(interactive=True) == ("replied", "finished")
+    assert a.submit("continue") == ("replied", "finished")
+    assert seen == [False, True, False]
 
 
 def test_fallback_needs_a_known_window_before_the_overflow(tmp_path):
@@ -587,3 +694,26 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         assert not server.requests
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("resp, said", [
+    ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": [say("half")]},
+     "the summary was cut off at its limit of"),
+    ({"status": "incomplete", "incomplete_details": {"reason": "length"}, "output": [say("half")]},
+     "the summary was cut off at its limit of"),
+    ({"status": "incomplete", "stop_reason": "model_context_window_exceeded", "output": []},
+     "the request for the summary did not fit the model's window"),
+    ({"status": "failed", "output": []}, "the summary did not finish (failed)"),
+    ({"status": "completed", "refusal": {"type": "refusal"}, "output": [say("no")]},
+     "the model refused to write the summary"),
+    ({"status": "completed", "output": [call("bash", 9, command="false")]},
+     "the model called a tool instead of writing the summary"),
+    ({"status": "completed", "output": [say("  ")]}, "the summary came back empty"),
+])
+def test_a_skipped_summary_says_which_check_it_failed(tmp_path, resp, said):
+    a, _ = agent(tmp_path)
+    a.call_model = lambda: {**resp, "usage": {"input_tokens": 100, "output_tokens": 20}}
+    events = []
+    a.compaction_event = lambda kind, **fields: events.append((kind, fields.get("error", "")))
+    assert not a.compact_context()
+    assert events[-1][0] == "compaction_failed" and events[-1][1].startswith(said)

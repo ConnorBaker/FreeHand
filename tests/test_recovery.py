@@ -450,3 +450,47 @@ def test_pre_scope_goal_keeps_its_receipts_but_still_reports_session_worker_tota
         assert json.loads(result)["worker_usage"]["scope"] == "session"
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("cut", ["new_edit", "before_copy", "transcript"])
+def test_removed_reasoning_cannot_erase_a_new_edit_or_duplicate_a_batch(tmp_path, cut, monkeypatch):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    a = start(h)
+    old = {"type": "reasoning", "id": "same", "summary": [], "encrypted_content": "old"}
+    a.items = [a.provider.user([{"type": "input_text", "text": "first"}]), old]
+    a.save_state()
+    new = {**old, "encrypted_content": "new"}
+    response = {"status": "completed", "output": [new, call("bash", 1, command="echo once >> effects")],
+                "input_transformations": [{"type": "reasoning", "id": "same", "action": "removed"}],
+                "usage": {"input_tokens": 180, "output_tokens": 20}}
+    responses = iter([response, {"status": "completed", "output": [say("done")]}])
+    monkeypatch.setattr(a, "call_model", lambda: next(responses))
+    if cut == "new_edit":
+        def edit(kind, data):
+            if kind == "tool_end":
+                items = transcript(h)
+                items[1]["encrypted_content"] = "revised"
+                (h / "transcript.json").write_text(json.dumps({"items": items}))
+        a.observer = edit
+        assert a.submit("second") == ("replied", "done")
+    else:
+        save = a.save_transcript
+
+        def interrupt(*args, **kwargs):
+            if a.recovery.batch:
+                save(good=cut == "transcript")
+                raise OSError("interrupted save")
+            save(*args, **kwargs)
+
+        monkeypatch.setattr(a, "save_transcript", interrupt)
+        with pytest.raises(OSError, match="interrupted save"):
+            a.submit("second")
+        b = start(h)
+        monkeypatch.setattr(b, "call_model", lambda: next(responses))
+        assert b.submit("resume") == ("replied", "done")
+        assert b.meta["input_tokens"] == 180 and b.meta["output_tokens"] == 20
+    items = transcript(h)
+    assert [item["encrypted_content"] for item in items if item["type"] == "reasoning"] == (
+        ["revised", "new"] if cut == "new_edit" else ["new"])
+    assert sum(item["type"] == "function_call_output" for item in items) == 1
+    assert (tmp_path / "work/effects").read_text().splitlines() == ["once"]

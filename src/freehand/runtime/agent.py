@@ -753,6 +753,27 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     return _auth.Store().has_login()
 
 
+def _summary_problem(resp: dict[str, Any], calls: list[Any], reply: str, cap: int) -> str:
+    """Why a context summary cannot be used, in words the person can act on; "" when it can."""
+    if (resp.get("refusal") or resp.get("stop_reason") == "refusal"
+            or any(p.get("type") == "refusal" for item in resp.get("output") or [] if isinstance(item, dict)
+                   for p in item.get("content") or [] if isinstance(p, dict))):
+        return "the model refused to write the summary"
+    if resp.get("status") != "completed":
+        details = resp.get("incomplete_details")
+        reason = (details.get("reason") if isinstance(details, dict) else None) or resp.get("stop_reason")
+        if reason in ("max_output_tokens", "length", "max_tokens"):
+            return f"the summary was cut off at its limit of {cap:,} output tokens"
+        if reason == "model_context_window_exceeded":
+            return "the request for the summary did not fit the model's window"
+        return f"the summary did not finish ({reason or resp.get('status') or 'no status'})"
+    if calls:
+        return "the model called a tool instead of writing the summary"
+    if not reply.strip():
+        return "the summary came back empty"
+    return ""
+
+
 class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
@@ -1446,6 +1467,35 @@ class Agent:
         self.log(f"model call failed {waited}: {err}")
         return err
 
+    def repair_rejected_input(self, exc: ModelError) -> bool:
+        """Repair a tool pair, image or stale reasoning in the request, not an arbitrary manual edit."""
+        if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
+            return True
+        image_rejected = ((exc.status in (400, 422)
+                           and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
+                                or image_input_error(exc.body)))
+                          or (exc.status == 200 and image_input_error(exc.body)))
+        if image_rejected and self.provider.strip_images(self.items):
+            # A rejected image part poisons every later request, including crash resumes: drop the attachments
+            # and keep going rather than losing the run.
+            # strip_images already leaves the existing rejection marker in place of each image.
+            if exc.status in (400, 422):
+                self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
+                                 "so every image attached so far was removed from your transcript. "
+                                 "Inspect such files with bash before viewing them. Error: " + exc.body[:1000])
+            self.journal("image_strip", error=exc.body[:1000])
+            self.save_state()
+            return True
+        if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
+                and self.provider.strip_reasoning(self.items)):
+            # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
+            self.append_note("[harness] the API rejected earlier reasoning items (HTTP 400), so "
+                             "they were removed from your transcript. Error: " + exc.body[:1000])
+            self.journal("reasoning_strip", error=exc.body[:1000])
+            self.save_state()
+            return True
+        return False
+
     def failure_text(self, exc: ModelError) -> str:
         """A failed model call in words the person can act on: who answered, what it means, the service's own
         message, and what to do; the raw body stays in the call trace."""
@@ -1698,6 +1748,8 @@ class Agent:
                 # A split summary can have spent the budget on its first part.
                 if stop := self._budget_stop():
                     raise ValueError(stop)
+                if self.active_goal and (limit_reached := self.active_goal.token_limit()):
+                    raise ValueError(limit_reached[1])
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
@@ -1718,12 +1770,9 @@ class Agent:
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
                 _, calls, reply = self.provider.digest(resp, False)
-                if (resp.get("status") != "completed" or calls or not reply.strip()
-                        or resp.get("refusal") or resp.get("stop_reason") == "refusal"
-                        or any(p.get("type") == "refusal" for item in resp.get("output") or []
-                               if isinstance(item, dict) for p in item.get("content") or []
-                               if isinstance(p, dict))):
-                    raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
+                problem = _summary_problem(resp, calls, reply, cap)
+                if problem:
+                    raise ValueError(problem)
                 parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
             summary = "\n\n".join(parts)
         except Cancelled:
@@ -1739,10 +1788,9 @@ class Agent:
             self.meta["last_context_tokens"], self.context_est = last_context, context_est
             self.save_meta()
         self._check_cancel()
-        kept = prepared["kept"]
+        # Repairs replace content on the message dictionaries. Rollback must retain the unmodified tail.
+        kept = [item.copy() for item in prepared["kept"]]
         if self.provider.name == _providers.ANTHROPIC:
-            # Thinking is bound to the old prefix. Strip it only on copies: the archive and rollback need the original.
-            kept = [item.copy() for item in kept]
             self.provider.strip_reasoning(kept)
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
@@ -2456,7 +2504,6 @@ class Agent:
             retry_note = None
             meter = ""
             self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
                 self.initial_meter = m["turn"] - empty_replies == start_turn + 1
                 self.request_note = "\n".join(notes)
@@ -2481,6 +2528,10 @@ class Agent:
                         continue
                     return context_full()
                 if rollback is not None and exc.rejects_transcript_edit():
+                    # The recent tail can contain the same rejected attachment or stale reasoning even without
+                    # the summary. Repair it once here, without modifying the original on another rejection.
+                    if self.repair_rejected_input(exc):
+                        continue
                     # Retrying the restored, over-threshold history would pay for the same summary again.
                     self.items, self.edited_pending, self.edit_boundary = rollback
                     self.context_est = _compaction.context_tokens(self)
@@ -2509,30 +2560,7 @@ class Agent:
                     self.edited_pending = False
                     self.save_state()
                     continue
-                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
-                    continue
-                image_rejected = ((exc.status in (400, 422)
-                                   and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
-                                        or image_input_error(exc.body)))
-                                  or (exc.status == 200 and image_input_error(exc.body)))
-                if image_rejected and self.provider.strip_images(self.items):
-                    # A rejected image part poisons every later request, including crash resumes: drop the attachments
-                    # and keep going rather than losing the run.
-                    # strip_images already leaves the existing rejection marker in place of each image.
-                    if exc.status in (400, 422):
-                        self.append_note(f"[harness] the API rejected an attached image (HTTP {exc.status}), "
-                                         "so every image attached so far was removed from your transcript. "
-                                         "Inspect such files with bash before viewing them. Error: " + exc.body[:1000])
-                    self.journal("image_strip", error=exc.body[:1000])
-                    self.save_state()
-                    continue
-                if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
-                        and self.provider.strip_reasoning(self.items)):
-                    # Encrypted reasoning only verifies for the model that produced it, e.g. after /model.
-                    self.append_note("[harness] the API rejected earlier reasoning items (HTTP 400), so "
-                                     "they were removed from your transcript. Error: " + exc.body[:1000])
-                    self.journal("reasoning_strip", error=exc.body[:1000])
-                    self.save_state()
+                if self.repair_rejected_input(exc):
                     continue
                 if exc.code == USAGE_LIMIT_CODE:
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
@@ -2552,7 +2580,12 @@ class Agent:
                     goal.reset_audit()
             self.account(resp)
             rollback = None
-            if checkpoint is not None:
+            # Even the last-resort fallback needs actual usage. Fingerprint the accepted candidate (including
+            # staged deliveries), not the state before a POST that may fail or a later, edited transcript.
+            if replaced:
+                self.meta.pop("compaction_usage", None)
+            elif self.cfg.get("context_window") or _compaction.settings(self.cfg)["enabled"]:
+                checkpoint = _compaction.usage_checkpoint(self)
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
@@ -2589,8 +2622,9 @@ class Agent:
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
-            if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
-                self.journal("input_transformations", entries=resp["input_transformations"])
+            transformations = resp.get("input_transformations")
+            if transformations:
+                self.journal("input_transformations", entries=transformations)
             outcomes: list[tuple[str, str]] = []
             reporting = bool(goal and goal.outcome)
             for k, call in enumerate(calls, 1):
@@ -2652,6 +2686,11 @@ class Agent:
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            # Take the recovery delta and load any mid-turn edit before shortening the saved prefix. Never
+            # apply a previous input's transformations to a newer edit or to the response's own reasoning.
+            if (not self.edited_pending and isinstance(transformations, list)
+                    and self.provider.name == _providers.RESPONSES):
+                response_start -= self.provider.prune_transformations(self.items, transformations, response_start)
             self.flush_notes()  # durable notes only; dynamic meters are separate
             if self.cfg.get("status_line", True):
                 meter = self.status_line(response_start)
