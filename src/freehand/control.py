@@ -22,7 +22,7 @@ from typing import Any, Callable, NamedTuple
 from freehand import attachments, contextlog, export, hooks, inputs, questions, session, ui
 from freehand.runtime import osutil
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part
-from freehand.snapshots import SnapshotError, Snapshots
+from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
 OUTPUT_MAX = 20000            # characters of a command's output sent to an interface; the whole is in the session
@@ -1125,9 +1125,9 @@ class Controller:
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
         return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
-    def revert_files(self, paths: list[str]) -> dict[str, Any]:
-        """Put some of the files back as they were before the person's last message (a part of undo()); the model
-        is told with the next message, in the words undo uses."""
+    def revert_files(self, paths: list[str], review: str | None = None) -> dict[str, Any]:
+        """undo() for some of the files; the model is told with the next message, in the words undo uses. When that
+        would lose the person's own changes, nothing is done and "conflicts" names the files until reviewed."""
         self.idle()
         self.invalidate_suggestion()
         self._wait_snapshot()
@@ -1138,14 +1138,19 @@ class Controller:
             raise ControlError("There is no checkpoint to put these files back to.")
         last = entries[-1]
         try:
-            done = self.snaps.restore_paths(last["commit"], paths)
+            done = self.snaps.revert_paths(last["commit"], paths, review)
+        except SnapshotConflict as exc:
+            return {"label": last["label"], "files": [], "conflicts": exc.paths,
+                    "review": exc.review, "overwritten": []}
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         if done:
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
-        return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
+        return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done], "conflicts": [],
+                "overwritten": self.snaps.overwritten[1] if self.snaps.overwritten else [],
+                "put_back": self.snaps.overwritten[0] if self.snaps.overwritten else None}
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
@@ -1171,11 +1176,12 @@ class Controller:
                 or not self.snaps.has_checkpoint(record["commit"])):
             return {"files": [], "off": self.snaps.disabled or "No saved file checkpoint for this message."}
         try:
-            return {"files": self.snaps.preview_restore_to(record["commit"])}
+            files, review = self.snaps.review_restore_to(record["commit"])
+            return {"files": files, "review": review}
         except SnapshotError as exc:
             return {"files": [], "off": str(exc)}
 
-    def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
+    def rewind(self, n: int, what: str, force: bool = False, review: str | None = None) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
         restores them). The notes to the model are the terminal interface's."""
@@ -1185,11 +1191,11 @@ class Controller:
             self.idle()
             try:
                 with session.rewinding(self.agent, what in ("conversation", "both")):
-                    return self._rewind_locked(n, what, force)
+                    return self._rewind_locked(n, what, force, review)
             except (RuntimeError, ValueError, OSError) as exc:
                 raise ControlError(f"Cannot rewind: {exc}") from None
 
-    def _rewind_locked(self, n: int, what: str, force: bool) -> dict[str, Any]:
+    def _rewind_locked(self, n: int, what: str, force: bool, review: str | None) -> dict[str, Any]:
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
             raise ControlError("There is no such message to go back to.")
@@ -1209,6 +1215,8 @@ class Controller:
         code, talk = what in ("code", "both"), what in ("conversation", "both")
         if talk and cut is None:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
+        if code and (force or review is not None) and not changes:
+            raise ControlError("The files or checkpoint changed. Review the changes again before restoring.")
         if code and not talk and not changes:
             raise ControlError("The files have not changed since this message.")
         self.invalidate_suggestion()
@@ -1217,7 +1225,7 @@ class Controller:
         overwritten: list[str] = []
         if code and record and changes:
             try:
-                changes = self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                changes = self.snaps.restore_to(record["commit"], require_end=True, force=force, review=review)
                 overwritten = self.snaps.overwritten[1] if self.snaps.overwritten else []
                 more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
                 listing = ", ".join(p for _, p in changes[:20]) + more
@@ -1236,21 +1244,19 @@ class Controller:
             self.agent.notes.append(f"[harness] the user put the files back as they were before their message "
                                     f"“{firsts[n][:80]}”: {listing}.")
         return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
-                "overwritten": overwritten}
+                "overwritten": overwritten, "put_back": self.snaps.overwritten[0] if overwritten else None}
 
-    def put_back(self) -> dict[str, Any]:
+    def put_back(self, before: str) -> dict[str, Any]:
         """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
         self.idle()
         self.invalidate_suggestion()
         self._wait_snapshot()
         if not self.snaps.overwritten:
             raise ControlError("There are no overwritten changes to put back.")
-        before, paths = self.snaps.overwritten
         try:
-            done = self.snaps.restore_paths(before, paths)
+            done = self.snaps.put_back(before)
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
-        self.snaps.overwritten = None
         if done:
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")

@@ -34,6 +34,13 @@ historical, not the current distance from Microsoft.
   prevent auto-titles and suggestions from resending refused input. Check `test_retry.py`, `test_compaction.py`
   and the real loopback controller in `test_server.py`. This is separate from #977 and from output refusals.
 
+- **Selective revert** ([#970](https://github.com/microsoft/FreeHand/pull/970), orhansonmeztr): reuse
+  the turn's inverse merge and treat unattributed changes as conflicts. The fork replaces blind `force` with
+  a review of the session, checkpoint range, selection, modes and blob IDs. Recompute under the snapshot lock;
+  bind put-back to the overwrite receipt and check every target, including files that should be absent.
+  This lock coordinates Freehand clients, not arbitrary editors during writes. Check `test_snapshots.py`,
+  `test_rewind_preview.py`, `test_gitflow.py` and Chromium `test_web_dialogs.py`.
+
 ### What to verify at the boundaries
 
 - **One execution, one outcome.** Upstream #570 deduplicates replayed stream items before tool dispatch.

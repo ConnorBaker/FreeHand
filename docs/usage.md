@@ -480,6 +480,12 @@ See the [security model](security.md).
 
 ## Undo
 
+**Revert** on a file uses the same turn boundaries as rewind. Freehand first tries to remove just the
+agent's edits. If that is ambiguous, it asks before overwriting your changes. A confirmation only applies to
+that checkpoint and those versions of the files. If another edit intervenes, review again. After an overwrite,
+**Put them back** in the browser (or the next `/undo` in the terminal) can recover your edits, provided the
+restored files have not changed again. The offer belongs to the current client, not a permanent undo stack.
+
 Before each of your messages the files are snapshotted into a private repository for the folder, shared by its
 sessions, in `~/.freehand/snapshots/` (in a git repository it reads the project's own objects instead of copying
 them, and never writes to your repository, index or branches); `/undo` restores them, one turn at a time. Files your `.gitignore` excludes are not

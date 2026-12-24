@@ -396,7 +396,7 @@ def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_c
     assert (work / "a.txt").read_text() == "a1-human\n" and (work / "b.txt").read_text() == "b1-agent\n"
     assert len(snaps.entries()) == 2
 
-    snaps.restore_to(c1, require_end=True, force=True)
+    snaps.restore_to(c1, require_end=True, force=True, review=stopped.value.review)
     assert [(work / p).read_text() for p in ("a.txt", "b.txt", "notes.txt")] == ["a0\n", "b0\n", "n1-human\n"]
     before, paths = snaps.overwritten
     assert paths == ["a.txt"]
@@ -483,7 +483,7 @@ def test_files_whose_lines_cannot_be_merged_are_conflicts(tmp_path):
     with pytest.raises(SnapshotConflict) as stopped:
         snaps.restore_to(c1, require_end=True)
     assert stopped.value.paths == ["new.txt", "pic.bin"]
-    snaps.restore_to(c1, require_end=True, force=True)
+    snaps.restore_to(c1, require_end=True, force=True, review=stopped.value.review)
     assert (work / "pic.bin").read_text() == "\0one" and not (work / "new.txt").exists()
 
 
@@ -575,3 +575,43 @@ def test_diff_counts_edits_without_hiding_line_endings_only_changes(tmp_path):
     assert result['files'][0]['path'] == 'notes.txt' and '-unchanged' in result['patch']
     snaps.undo()
     assert file.read_bytes() == b'old\r\nunchanged\r\n'
+
+
+def test_put_back_checks_all_paths_before_overwriting_or_recreating_any(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"a": "before"})
+    turn("turn", {"a": "agent", "b": "new"})
+    for path in ("a", "b"):
+        (work / path).write_text("mine")
+    with pytest.raises(SnapshotConflict) as stopped:
+        snaps.undo()
+    snaps.undo(force=True, review=stopped.value.review)
+    before, paths = snaps.overwritten
+    assert paths == ["a", "b"] and not (work / "b").exists()
+    with pytest.raises(SnapshotError, match="latest"):
+        snaps.put_back("old receipt")
+    (work / "b").write_text("newer")
+    with pytest.raises(SnapshotError, match="changed"):
+        snaps.put_back(before)
+    assert (work / "b").read_text() == "newer" and (work / "a").read_text() == "before"
+    (work / "b").unlink()
+    snaps.put_back(before)
+    assert [(work / p).read_text() for p in paths] == ["mine", "mine"]
+    assert not snaps.overwritten
+
+
+@pytest.mark.parametrize("folder", [True, False])
+def test_restore_never_replaces_a_new_ignored_path(tmp_path, folder):
+    work, snaps, turn = turns(tmp_path, {"a": "before", "b": "before"})
+    commit = turn("remove", {"a": "changed", "b": None})
+    (work / ".gitignore").write_text("b\n")
+    target = work / "b"
+    if folder:
+        target.mkdir()
+        target /= "ignored"
+    target.write_text("mine")
+    with pytest.raises(SnapshotError, match="directory|not in the current snapshot"):
+        snaps.preview_restore_to(commit)
+    with pytest.raises(SnapshotError, match="directory|not in the current snapshot"):
+        snaps.undo()
+    assert target.read_text() == "mine" and (work / "a").read_text() == "changed"
+    assert snaps.has_checkpoint(commit)

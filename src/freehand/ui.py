@@ -2384,7 +2384,7 @@ class Interactive:
             return
         what = options[choice][0]
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
-        force = False
+        review = None
         while True:
             try:
                 with session.rewinding(self.agent, "conversation" in what):
@@ -2398,16 +2398,17 @@ class Interactive:
                         if cut is None:
                             raise ValueError("A context edit took this message out of the transcript.")
                     if "code" in what and record:
-                        self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                        self.snaps.restore_to(record["commit"], require_end=True,
+                                              force=review is not None, review=review)
                     if "conversation" in what and cut is not None:
                         self.agent.rewind_locked(cut, pick)
                         self.questions.clear()
                         self.save_messages(records[:max(pick - offset, 0)])
                 break
             except SnapshotConflict as exc:
-                if force or not self.overwrite_ok(exc):
+                if review or not self.overwrite_ok(exc):
                     return
-                force = True
+                review = exc.review
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
@@ -2462,14 +2463,13 @@ class Interactive:
     def put_back(self) -> bool:
         """After a forced rewind: offer the person's overwritten changes back. True when that was the undo."""
         before, paths = self.snaps.overwritten or ("", [])
-        self.snaps.overwritten = None
         listing = ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
         if not paths or self.select(f"Put back your changes to {tui.fit(listing, 60)} that the rewind replaced?",
                                     [("No, undo the last turn instead", ""), ("Yes, put them back", "")],
                                     filterable=False) != 1:
             return False
         try:
-            done = self.snaps.restore_paths(before, paths)
+            done = self.snaps.put_back(before)
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return True
@@ -2511,11 +2511,11 @@ class Interactive:
             return
         try:
             try:
-                _, done = self.snaps.undo() or (None, [])
+                _, done = self.snaps.undo(require_end=True) or (None, [])
             except SnapshotConflict as exc:
                 if not self.overwrite_ok(exc):
                     return
-                _, done = self.snaps.undo(force=True) or (None, [])
+                _, done = self.snaps.undo(force=True, review=exc.review) or (None, [])
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return

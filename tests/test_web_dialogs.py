@@ -60,7 +60,7 @@ def test_rewind_names_kept_and_overwritten_changes_and_asks_to_revert_anyway(pag
     page.eval("view.session = 'fixture'; window.answer = 'waiting'; "
               "void confirmRewind('fixture', 0).then(value => answer = value)")
     page.wait_for("held.length === 1")
-    page.eval("held[0].resolve(" + json.dumps({"files": [
+    page.eval("held[0].resolve(" + json.dumps({"review": "v1", "files": [
         {"path": "a.txt", "status": "M", "added": 1, "deleted": 1, "conflict": True},
         {"path": "b.txt", "status": "M", "added": 2, "deleted": 2, "kept": True},
         {"path": "c.txt", "status": "M", "added": 1, "deleted": 1}]}) + ")")
@@ -76,7 +76,26 @@ def test_rewind_names_kept_and_overwritten_changes_and_asks_to_revert_anyway(pag
     review_screenshots(page, "rewind-conflict")
     click(page, '.rewind-confirm')
     page.wait_for("!dialog.open")
-    assert page.eval("answer") == {"what": "both", "force": True}
+    assert page.eval("answer") == {"what": "both", "force": True, "review": "v1"}
+
+
+def test_reverting_a_file_asks_again_before_overwriting_changes(page):
+    hold_requests(page, "path.endsWith('/revert-files') || path.endsWith('/put-back')")
+    page.eval("view.session = 'fixture'; void revertFiles(['a.txt'])")
+    click(page, '#dialog .btn.danger')
+    page.wait_for("held.length === 1")
+    page.eval("held[0].resolve({files: [], conflicts: ['a.txt'], review: 'tag'})")
+    page.wait_for("dialog.open && dialog.textContent.includes('Overwrite your changes?')")
+    review_screenshots(page, "revert-file-conflict")
+    click(page, '#dialog .btn.danger')
+    page.wait_for("held.length === 2")
+    assert page.eval("held[1].body") == {"paths": ["a.txt"], "force": True, "review": "tag"}
+    page.eval("held[1].resolve({files: [{}], put_back: 'id', overwritten: ['a.txt']})")
+    page.wait_for("[...document.querySelectorAll('button')].some(b => b.textContent === 'Put them back')")
+    page.eval("[...document.querySelectorAll('button')].find(b => b.textContent === 'Put them back').click()")
+    page.wait_for("held.length === 3")
+    assert page.eval("held[2].body") == {"before": "id"}
+    assert page.eval("held[2].path") == "/api/sessions/fixture/put-back"
 
 
 @pytest.mark.parametrize("method", ["cancel", "close", "outside", "escape"])

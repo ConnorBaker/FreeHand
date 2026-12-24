@@ -86,6 +86,8 @@ install upstream Freehand, not these changes.
 - **Rate limits.** A temporary HTTP 429 can recover even without a named error code or `Retry-After`.
   Local waits start around five seconds and never exceed a minute each. Explicit server waits, cancellation,
   retry limits and permanent account errors still take precedence.
+- **[File undo](docs/usage.md#undo).** Reverting one file keeps your later edits on other lines. If changes
+  overlap, review them before overwriting. Confirmation and **Put them back** both check for newer edits.
 - **[Recovery and handoff](docs/interruption-recovery.md).** Freehand records command outcomes separately from
   conversation text. Recovery never reruns a command or reattaches to a saved PID. Rewind and API conversion
   reconcile interrupted work under the session lock or refuse the change. Rewinding does not refund spending.
@@ -123,6 +125,7 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Repair rejected continuations | [#906][pr906] · yophon | [`d8662a88286a`][src906] | `c760a35` |
 | Omit rejected reasoning | [#957][pr957] · v1nzzfeat-bit | [`9617eafdd508`][src957] | `c760a35` |
 | Transient HTTP 429 backoff | [#977][pr977] · dancvv | [`95587ea23941`][src977] | `af774f7` |
+| Selective file revert | [#970][pr970] · orhansonmeztr | [`6cc05ba6592a`][src970] | this series |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
@@ -133,6 +136,7 @@ source revisions and regression tests. We used [#685][pr685], [#587][pr587], [#6
 as design references for persistence, [#414][pr414] and [#617][pr617] for shutdown, and [#751][pr751] for `/ps`.
 We compared [#553][pr553] but did not use its hooks to decide when a save was complete. The guide also credits
 Perdura, Gemini CLI, OpenCode, Ply, Claude Code, Codex and the OpenAI Agents SDK for specific design comparisons.
+Same-session prompt rejection handling (`bd7e28b`) is fork-only; #977 supplies rate-limit recovery, not that policy.
 Local crash and concurrent-client tests led to the [rewind and provider fixes](tests/test_history_mutations.py)
 (`b66a49a`, `1802554`).
 
@@ -143,6 +147,8 @@ See [fork maintenance](docs/fork-maintenance.md) for the integration review, def
 [upstream]: https://github.com/microsoft/FreeHand
 [pr977]: https://github.com/microsoft/FreeHand/pull/977
 [src977]: https://github.com/microsoft/FreeHand/commit/95587ea239410619eef1593952f6cab0aebeb152
+[pr970]: https://github.com/microsoft/FreeHand/pull/970
+[src970]: https://github.com/microsoft/FreeHand/commit/6cc05ba6592a765b58f29c5693f00a4ea9ddb6e8
 [pr639]: https://github.com/microsoft/FreeHand/pull/639
 [src639]: https://github.com/microsoft/FreeHand/commit/942911a65b1d07e41904aef389e15155d584f5eb
 [pr748]: https://github.com/microsoft/FreeHand/pull/748

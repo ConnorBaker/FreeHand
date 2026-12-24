@@ -5598,12 +5598,22 @@ const showChanges = guard(async (commit, to, background = false, current = null)
   drawChanges(same);
 });
 async function revertFiles(paths) {
+  const id = view.session, url = at("revert-files");
   const sure = await confirmDialog(`Revert ${paths.length === 1 ? paths[0] : plural(paths.length, "file")}?`,
-    `Back as ${paths.length === 1 ? "it was" : "they were"} ${since(diffData?.data?.label)}. The other files keep `
+    `Takes back what the agent changed ${since(diffData?.data?.label)}. The other files keep `
     + "their changes; the model is told with your next message.", "Revert", { danger: true });
-  if (!sure) return;
-  const done = await api(at("revert-files"), { paths });
-  toast(done.files.length ? `Reverted ${plural(done.files.length, "file")}` : "Nothing to revert");
+  if (!sure || view.session !== id) return;
+  let done = await api(url, { paths });
+  if (done.conflicts?.length) {
+    const force = await confirmDialog("Overwrite your changes?",
+      `${done.conflicts.join(", ")} has changes that may be yours. Reverting replaces them; you can put them back `
+      + "afterwards.", "Revert anyway", { danger: true });
+    if (!force || view.session !== id) return;
+    done = await api(url, { paths, force: true, review: done.review });
+  }
+  toast(done.files.length ? `Reverted ${plural(done.files.length, "file")}` : "Nothing to revert",
+    done.overwritten?.length ? ["Put them back", putBack(id, done.put_back)] : null);
+  if (view.session !== id) return;
   showChanges(null, null, true);
 }
 
@@ -5790,7 +5800,7 @@ function confirmRewind(id, n) {
     files.type = "checkbox";
     files.name = "revert-files";
     files.checked = true;
-    let desiredFiles = true, loading = true, conflicts = 0;
+    let desiredFiles = true, loading = true, conflicts = 0, review;
     label.append(files, el("span", "", "Revert file changes"));
     const listing = el("div", "rewind-files");
     const status = el("p", "rewind-status", "Loading changes…");
@@ -5812,7 +5822,8 @@ function confirmRewind(id, n) {
       event.preventDefault();
       const revert = files.checked && !files.disabled;
       if (confirm.disabled || !active()) return;
-      done({ what: revert ? "both" : "conversation", force: revert && conflicts > 0 });
+      done({ what: revert ? "both" : "conversation", force: revert && conflicts > 0,
+        review: revert ? review : undefined });
     });
     box.onkeydown = (event) => {
       if (event.key === "Enter" && event.target === box && !composing(event)) {
@@ -5861,6 +5872,7 @@ function confirmRewind(id, n) {
         files.disabled = Boolean(data.off) || !data.files.length;
         files.checked = desiredFiles && !files.disabled;
         listing.classList.toggle("not-restoring", !files.checked);
+        review = data.review;
         conflicts = data.files.filter((file) => file.conflict).length;
         relabel();
         status.textContent = data.off || (conflicts
@@ -5921,7 +5933,7 @@ const rewind = guard(async (n, text) => {
   notice("");
   const choice = await confirmRewind(id, n);
   if (!choice || !current()) return;
-  const done = await api(`/api/sessions/${id}/rewind`, { n, what: choice.what, force: choice.force });
+  const done = await api(`/api/sessions/${id}/rewind`, { n, ...choice });
   if (!current()) return;
   if (done.conversation) drawHistory(done.history);
   setState(done.state);
@@ -5932,16 +5944,16 @@ const rewind = guard(async (n, text) => {
   const overwritten = done.overwritten || [];
   toast(overwritten.length ? `rewound; your changes to ${plural(overwritten.length, "file")} were replaced`
     : done.conversation ? "rewound" : `${plural(done.files, "file")} restored`,
-  overwritten.length ? ["Put them back", putBack(id)] : null);
+  overwritten.length ? ["Put them back", putBack(id, done.put_back)] : null);
   refreshChanged();
   loadOverview().catch(() => {});
 }, true);
 
 // What a forced rewind replaced, back as the person had it.
-function putBack(id) {
+function putBack(id, before) {
   return async () => {
     try {
-      const done = await api(`/api/sessions/${id}/put-back`, {});
+      const done = await api(`/api/sessions/${id}/put-back`, { before });
       if (view.session === id) setState(done.state);
       toast(`${plural(done.files.length, "file")} put back`);
       refreshChanged();

@@ -123,10 +123,11 @@ def test_a_conflict_stops_the_rewind_until_forced_and_the_change_can_be_put_back
     assert status == 409 and 'changed after the agent edited it' in data['error']
     assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
     assert project.request(at + '/put-back', {})[0] == 409
-    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code', 'force': True})
+    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code', 'force': True,
+                                                    'review': preview(project, c, 1)['review']})
     assert status == 200 and data['overwritten'] == ['changed.txt']
     assert (c.cwd / 'changed.txt').read_text() == 'start\n'
-    status, data = project.request(at + '/put-back', {})
+    status, data = project.request(at + '/put-back', {'before': data['put_back']})
     assert status == 200 and [f['path'] for f in data['files']] == ['changed.txt']
     assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
     assert 'put back their own changes to these files: changed.txt' in c.agent.notes[-1]
@@ -164,3 +165,34 @@ def test_a_checkpoint_dropped_by_undo_is_not_offered_for_rewind(project):
     assert data['files'] == [] and 'No saved file checkpoint' in data['off']
     assert project.request(at + '/rewind', {'n': 0, 'what': 'code'})[0] == 409
     assert (c.cwd / 'changed.txt').read_text() == 'later edit\n'
+
+
+@pytest.mark.parametrize("selective", [True, False])
+@pytest.mark.parametrize("changed", ["a", "b"])
+def test_confirmation_is_bound_to_the_files_and_versions_shown(project, selective, changed):
+    c = conversation(project)
+    for name in ("a", "b"):
+        (c.cwd / name).write_text("before")
+    commit = message(c, "edit both")
+    for name in ("a", "b"):
+        (c.cwd / name).write_text("agent")
+    finish(c, commit)
+    (c.cwd / "a").write_text("mine")
+    url = f"/api/sessions/{c.dir.name}/"
+    if selective:
+        url += "revert-files"
+        body = {"paths": ["a", "b"]}
+        data = project.request(url, body)[1]
+        assert data["conflicts"] == ["a"]
+    else:
+        url += "rewind"
+        body = {"what": "both", "n": 0}
+        data = preview(project, c)
+    entries, messages = c.snaps.entries(), c.messages()
+    assert project.request(url, {**body, "force": True})[0] == 409
+    (c.cwd / changed).write_text("new work")
+    expected = [(c.cwd / name).read_text() for name in ("a", "b")]
+    code, response = project.request(url, {**body, "force": True, "review": data["review"]})
+    assert code == 409 and "Review" in response["error"]
+    assert [(c.cwd / name).read_text() for name in ("a", "b")] == expected
+    assert c.snaps.entries() == entries and c.messages() == messages and not c.agent.notes
