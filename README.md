@@ -17,7 +17,8 @@
 
 # Freehand
 
-> **Experimental fork: `main` and `experiment/freehand-goals`.** See [changes and sources](#what-this-fork-changes).
+> **Experimental fork: `experiment/freehand-goals`.** See [changes and sources](#what-this-fork-changes).
+> Reserve `main` for unmodified [upstream Freehand][upstream].
 > The paper and benchmark results below describe [upstream Freehand][upstream], not this fork.
 
 <!-- agentopt-series-line:start -->
@@ -58,7 +59,8 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 
 ## What this fork changes
 
-From this checkout, `nix run . -- --help` runs the fork and `nix build .` builds it. The [Nix flake](flake.nix)
+On `experiment/freehand-goals`, `nix run . -- --help` runs the fork and `nix build .` builds it.
+The [Nix flake](flake.nix)
 uses `uv2nix` and `uv.lock` to keep the Anthropic SDK version this branch needs. The [installers below](#install)
 install upstream Freehand, not these changes.
 
@@ -78,6 +80,9 @@ install upstream Freehand, not these changes.
   or review the last change with `/context edits last`. Both are read-only. Freehand validates transcript edits
   and preserves later tool exchanges and messages if the provider rejects an edit. Meters and reminders travel
   with the request, not the editable transcript.
+- **Rate limits.** A temporary HTTP 429 can recover even without a named error code or `Retry-After`.
+  Local waits start around five seconds and never exceed a minute each. Explicit server waits, cancellation,
+  retry limits and permanent account errors still take precedence.
 - **[Recovery and handoff](docs/interruption-recovery.md).** Freehand records command outcomes separately from
   conversation text. Recovery never reruns a command or reattaches to a saved PID. Rewind and API conversion
   reconcile interrupted work under the session lock or refuse the change. Rewinding does not refund spending.
@@ -114,6 +119,7 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Usage-based window fallback | [#633][pr633] · Thomas F Steeples | [`8587a7d16724`][src633] | `c760a35` |
 | Repair rejected continuations | [#906][pr906] · yophon | [`d8662a88286a`][src906] | `c760a35` |
 | Omit rejected reasoning | [#957][pr957] · v1nzzfeat-bit | [`9617eafdd508`][src957] | `c760a35` |
+| Transient HTTP 429 backoff | [#977][pr977] · dancvv | [`95587ea23941`][src977] | this series |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
@@ -132,6 +138,8 @@ Local crash and concurrent-client tests led to the [rewind and provider fixes](t
 See [fork maintenance](docs/fork-maintenance.md) for the integration review, deferred PRs and historical comparison.
 
 [upstream]: https://github.com/microsoft/FreeHand
+[pr977]: https://github.com/microsoft/FreeHand/pull/977
+[src977]: https://github.com/microsoft/FreeHand/commit/95587ea239410619eef1593952f6cab0aebeb152
 [pr639]: https://github.com/microsoft/FreeHand/pull/639
 [src639]: https://github.com/microsoft/FreeHand/commit/942911a65b1d07e41904aef389e15155d584f5eb
 [pr748]: https://github.com/microsoft/FreeHand/pull/748

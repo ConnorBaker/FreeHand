@@ -1,5 +1,9 @@
 # Maintaining the Freehand fork
 
+Keep `main` and `origin/main` for fast-forwards to **Microsoft `upstream/main` only**. Never advance
+`main` to the fork tip. Integrate, test and document fork changes on `experiment/freehand-goals`.
+If a mirror update is not a fast-forward, stop and review the divergence rather than forcing a push.
+
 The [README](../README.md#what-this-fork-changes) lists the features and their sources. For an upstream update,
 compare against the common ancestor to measure what the fork adds. With a current `upstream/main`, run:
 
@@ -17,6 +21,13 @@ The fork was rebased onto [Microsoft `c735295`][dec-main]. The 36 non-merge comm
 and had no separate resolution to preserve. The [README](../README.md#what-this-fork-changes) pins the
 contributor revisions for the original series and the subsequent adaptations. The older comparison below is
 historical, not the current distance from Microsoft.
+
+### Follow-up integrations
+
+- **HTTP 429** ([#977](https://github.com/microsoft/FreeHand/pull/977), dancvv): use the contributor’s
+  numeric-code normalization, nested gateway error checks and longer 429 backoff. Clamp the generated delay
+  *after* jitter; otherwise a nominal 60-second ceiling can become 66. Keep `Retry-After` separate and charge
+  waits against the existing retry budget. Check `test_retry.py` and `test_providers.py`.
 
 ### What to verify at the boundaries
 
