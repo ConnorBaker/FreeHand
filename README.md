@@ -80,6 +80,9 @@ install upstream Freehand, not these changes.
   or review the last change with `/context edits last`. Both are read-only. Freehand validates transcript edits
   and preserves later tool exchanges and messages if the provider rejects an edit. Meters and reminders travel
   with the request, not the editable transcript.
+- **[Declined prompts](docs/usage.md#when-a-provider-declines-a-prompt).** Send a different request in the
+  same session. A rejected submission stays visible locally but is not added to later model requests.
+  Files and accepted exchanges stay in place. Freehand does not automatically retry or switch models.
 - **Rate limits.** A temporary HTTP 429 can recover even without a named error code or `Retry-After`.
   Local waits start around five seconds and never exceed a minute each. Explicit server waits, cancellation,
   retry limits and permanent account errors still take precedence.
@@ -119,7 +122,7 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Usage-based window fallback | [#633][pr633] · Thomas F Steeples | [`8587a7d16724`][src633] | `c760a35` |
 | Repair rejected continuations | [#906][pr906] · yophon | [`d8662a88286a`][src906] | `c760a35` |
 | Omit rejected reasoning | [#957][pr957] · v1nzzfeat-bit | [`9617eafdd508`][src957] | `c760a35` |
-| Transient HTTP 429 backoff | [#977][pr977] · dancvv | [`95587ea23941`][src977] | this series |
+| Transient HTTP 429 backoff | [#977][pr977] · dancvv | [`95587ea23941`][src977] | `af774f7` |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker

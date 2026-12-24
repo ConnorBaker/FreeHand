@@ -131,6 +131,22 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
 
+### When a provider declines a prompt
+
+A provider can decline a request inside an otherwise valid stream. For `invalid_prompt`,
+`content_policy_violation` or the explicit “your prompt was flagged” diagnostic, the turn stops with
+`stopped_refusal`, not a connection error. Freehand displays the provider's explanation. **Send a different
+request in the same input.** You do not need to rewind, start over or change models. If you think the decision
+was mistaken, report it to the provider.
+
+Only new submissions and queued messages that had not yet received a successful model response are left out
+of future context. They remain in local history, which can include attachments and request traces. This is
+not redaction. Freehand does not erase accepted exchanges, undo files or run tools from a failed response.
+The service evaluates the whole request: if an earlier exchange or a tool result was involved, another
+request can still be declined. An unfinished goal is blocked, not automatically resumed. You can work on
+another question normally. A refusal *in* a successful model response still follows the existing rule:
+discard the response, not its accepted input.
+
 ### Inspecting context
 
 `/context view` shows the current transcript by item type and estimated token share. For example, if a long

@@ -956,6 +956,8 @@ def auto_title(d: Path, *, register: Callable[[Agent], bool] | None = None) -> s
     if json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None
     entries = list(export.timeline(d))
+    if any(e.get("status") == "stopped_refusal" for e in entries):
+        return None  # Local history can include a prompt that must not be resubmitted for naming.
     asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
     said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
     if not asked:

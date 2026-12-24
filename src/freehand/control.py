@@ -933,6 +933,8 @@ class Controller:
             self.report_changes(snap.get("commit"))
         else:
             finish_text()
+        if status == "stopped_refusal":
+            self.fresh = not self.agent.items
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
                    "elapsed_s": elapsed_s})

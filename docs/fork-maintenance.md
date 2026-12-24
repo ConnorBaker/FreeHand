@@ -29,6 +29,11 @@ historical, not the current distance from Microsoft.
   *after* jitter; otherwise a nominal 60-second ceiling can become 66. Keep `Retry-After` separate and charge
   waits against the existing retry budget. Check `test_retry.py` and `test_providers.py`.
 
+- **Declined prompts** (fork-only): classify both HTTP and stream errors before retry, edit rollback or
+  compaction recovery. Track submissions by occurrence until the next accepted call. Keep the journal and
+  prevent auto-titles and suggestions from resending refused input. Check `test_retry.py`, `test_compaction.py`
+  and the real loopback controller in `test_server.py`. This is separate from #977 and from output refusals.
+
 ### What to verify at the boundaries
 
 - **One execution, one outcome.** Upstream #570 deduplicates replayed stream items before tool dispatch.

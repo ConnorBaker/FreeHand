@@ -1695,3 +1695,35 @@ def test_opening_before_the_assistant_record_is_written_keeps_the_stream(project
     saved = project.request(path)[1]
     assert not saved["said"]
     assert [e["text"] for e in saved["history"] if e["type"] == "assistant"] == [answer]
+
+
+def test_declined_prompt_stays_visible_but_does_not_block_the_conversation(project):
+    from fake_providers import _Server
+    from fakes import send_sse, stream_events
+    from freehand import suggestions
+
+    def respond(handler, index, body):
+        if index == 0:
+            error = {"code": "invalid_prompt", "message": "Invalid prompt: your prompt was flagged as potentially "
+                     "violating our usage policy. Please try again with a different prompt."}
+            send_sse(handler, [{"type": "response.failed", "response": {"status": "failed", "error": error}}])
+        else:
+            send_sse(handler, stream_events({"id": "ok", "status": "completed", "output": [say("done")], "usage": {}}))
+
+    srv = _Server(respond)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        for message, status in [("local only", "stopped_refusal"), ("different question", "replied")]:
+            assert c.send(message) == "started"
+            c.worker.join(8)
+            assert not c.busy
+            assert [e["status"] for e in c.buffer if e["type"] == "turn_end"][-1] == status
+        shown = control.history(c.dir)
+        assert "local only" in str(shown) and "different request here" in str(shown)
+        assert "local only" not in suggestions.context(shown) and session.auto_title(c.dir) is None
+        assert len(srv.requests) == 2 and "local only" not in str(srv.requests[-1])
+        assert "different question" in str(srv.requests[-1])
+    finally:
+        srv.close()

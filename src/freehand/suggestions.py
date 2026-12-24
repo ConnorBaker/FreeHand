@@ -30,6 +30,8 @@ def clean(text: str) -> str:
 
 def context(entries: list[dict[str, Any]]) -> str:
     # Only public conversation text: never tool output, reasoning, project instructions, images or credentials.
+    last_stop = max((i for i, e in enumerate(entries) if e.get("status") == "stopped_refusal"), default=-1)
+    entries = entries[last_stop + 1:]
     recent = [{"role": e["type"], "text": str(e.get("text") or "")[-3000:]}
               for e in entries if e.get("type") in ("user", "assistant")][-8:]
     while recent and len(json.dumps(recent, ensure_ascii=False)) > MAX_CONTEXT_CHARS:

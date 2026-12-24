@@ -2247,6 +2247,9 @@ class Interactive:
             self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
                                           "you can cut it down (the model's own edits work the same way), /new starts a "
                                           "fresh session, /model can switch to a model with a larger window.", style="err"))
+        elif status == "stopped_refusal":
+            self.fresh = not self.agent.items
+            self.renderer.close_turn(Text(clean(summary), style="warn"))
         elif goal and status.startswith("stopped_"):
             self.renderer.close_turn(Text(clean(summary), style="warn"))
         elif status not in ("replied", "done"):

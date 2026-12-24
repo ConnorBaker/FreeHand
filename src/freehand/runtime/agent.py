@@ -597,6 +597,13 @@ class ModelError(Exception):
         self.code = _auth.error_code(body)
         self.retried_s = 0.0
 
+    def prompt_rejected(self) -> bool:
+        # A Responses error can arrive in a 200 stream, sometimes without a code. Do not mistake
+        # a policy decision for a transport error or an invitation to repair the conversation.
+        codes = {"invalid_prompt", "content_policy_violation"}
+        return (self.code in codes or bool(codes & _error_codes(self.body))
+                or "your prompt was flagged as potentially violating" in error_detail(self.body).lower())
+
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
             return True
@@ -747,7 +754,8 @@ def _error_codes(body: str, _depth: int = 0) -> set[str]:
 
 
 def _non_retryable_error(err: ModelError) -> bool:
-    return err.code in NON_RETRYABLE_CODES or any(code in NON_RETRYABLE_CODES for code in _error_codes(err.body))
+    return (err.code in NON_RETRYABLE_CODES or err.prompt_rejected()
+            or bool(NON_RETRYABLE_CODES & _error_codes(err.body)))
 
 
 def retry_delay(attempt: int, base: float | None = None, *, cap: float | None = None) -> float:
@@ -1559,6 +1567,8 @@ class Agent:
         env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
+        if exc.prompt_rejected():
+            return f"{host} declined this request: {detail}"
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
@@ -1622,6 +1632,8 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
+                if last.prompt_rejected():
+                    raise last from None
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
@@ -1635,7 +1647,10 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                if exc.code in ("invalid_prompt", "content_policy_violation"):
+                    last.code = exc.code
+                if (exc.code in NON_RETRYABLE_CODES or last.prompt_rejected()
+                        or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -1832,6 +1847,8 @@ class Agent:
         except Cancelled:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
+            if isinstance(exc, ModelError) and exc.prompt_rejected():
+                raise  # Do not fall through to another request after a declined summary.
             # Keep the error out of model context; the person's original history remains authoritative.
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
             self.compaction_event("compaction_failed", error=error)
@@ -2366,7 +2383,7 @@ class Agent:
                     self.active_goal.begin()
                 self.meta["status"] = "running"
                 self.save_transcript()
-                status, summary = self.run_turn(interactive=interactive, on_cancel=on_cancel)
+                status, summary = self.run_turn(interactive=interactive, on_cancel=on_cancel, submitted=self.items[-1])
                 if status == "done":  # A headless follow-up still replies within a resumable session.
                     status = "replied"
                 if self.active_goal:
@@ -2406,7 +2423,8 @@ class Agent:
         self.meta["status"] = "running" if self._background else "idle"
         self.commit_batch()
 
-    def run_turn(self, interactive: bool = False, on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
+    def run_turn(self, interactive: bool = False, on_cancel: Callable[[], None] | None = None,
+                 submitted: dict[str, Any] | None = None) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
@@ -2423,10 +2441,15 @@ class Agent:
         start_turn = self.meta["turn"]
         self._admission = _workers.Admission(self.h, self.meta)
         waiting = False
+        unaccepted = [submitted] if submitted is not None else []
         try:
             while True:
                 try:
-                    return self._run_turn(interactive, start_turn, waiting)
+                    return self._run_turn(interactive, start_turn, waiting, unaccepted)
+                except ModelError as exc:
+                    if not exc.prompt_rejected():
+                        raise
+                    return self._declined_prompt(exc, unaccepted)
                 except Cancelled:
                     with self._cancel_lock:
                         if self.active_goal or not (interactive and self._keep_background and self._background):
@@ -2452,7 +2475,23 @@ class Agent:
                 job.thread.join()
             self._finished.clear()
 
-    def _run_turn(self, interactive: bool, start_turn: int, waiting: bool) -> tuple[str, str]:
+    def _declined_prompt(self, exc: ModelError, unaccepted: list[dict[str, Any]]) -> tuple[str, str]:
+        # Keep local history and the trace, not the unaccepted input in every future model request.
+        # Never match by text: an earlier, accepted message may have exactly the same words.
+        remaining = [item for item in self.items if not any(item is new for new in unaccepted)]
+        removed = len(self.items) - len(remaining)
+        if removed:
+            self.items = remaining
+            self.save_state()
+        note = self.failure_text(exc)
+        if removed:
+            note += " Unaccepted input stays in local history only."
+        note += " Earlier work is preserved. You can send a different request here."
+        self.journal("turn_end", status="stopped_refusal", summary=note, local_only=removed)
+        return "stopped_refusal", note
+
+    def _run_turn(self, interactive: bool, start_turn: int, waiting: bool,
+                  unaccepted: list[dict[str, Any]]) -> tuple[str, str]:
         goal = self.active_goal
         empty_replies = 0
         interval = self.cfg.get("goal_progress_interval_s", _progress.GOAL_INTERVAL) if goal else None
@@ -2511,6 +2550,7 @@ class Agent:
             for text, images in pending:
                 message = self.provider.user([{"type": "input_text", "text": text}, *images])
                 self.items.append(message)
+                unaccepted.append(message)
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
             if rollback is not None:  # Background results and messages can arrive during a forced summary.
@@ -2573,6 +2613,12 @@ class Agent:
                     self.request_note = ""
                     self.initial_meter = False
             except ModelError as exc:
+                if exc.prompt_rejected():
+                    if rollback is not None:
+                        self.items, self.edited_pending, self.edit_boundary = rollback
+                        self.context_est = _compaction.context_tokens(self)
+                        self.save_state()
+                    raise
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
@@ -2627,6 +2673,7 @@ class Agent:
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
+            unaccepted.clear()
             self.edited_pending = False      # the API accepted what we sent
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))

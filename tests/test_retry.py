@@ -424,6 +424,66 @@ def test_openrouter_numeric_429_over_http_chat_recovers(tmp_path, monkeypatch):
     assert m["status"] == "done" and m["finish_summary"] == "recovered" and m["throttle_waits"] == 2
 
 
+@pytest.mark.parametrize("response", ["stream", "no_code", "http", "wrapped"])
+def test_declined_input_is_local_only_and_next_message_works_after_reopen(runner, response):
+    from fakes import say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    message = "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+    error = {"message": message}
+    if response != "no_code":
+        error["code"] = "invalid_prompt"
+    body = json.dumps({"error": error})
+    if response == "wrapped":
+        body = json.dumps({"error": {"code": 429, "metadata": {"raw": body}}})
+        failure = mod._providers.HTTPStatusError(429, body, 1)
+    elif response == "http":
+        failure = mod._providers.HTTPStatusError(400, body, 1)
+    else:
+        failure = mod.StreamFailure(error.get("code"), body)
+    script([{"output": [say("accepted")]}, failure])
+    assert a.submit("same words") == ("replied", "accepted")
+    original = transcript(a.h)
+    status, text = a.submit("same words", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
+    assert status == "stopped_refusal" and "different request here" in text and "could not be read" not in text
+    assert transcript(a.h) == original and len(sends) == 2 and not waits
+    assert a.meta["model_calls"] == 1
+    b = mod.Agent(a.h)
+    assert b.start()
+    b.provider.send = lambda agent, token, kind: {"output": [say("done")]}
+    assert b.submit("another question") == ("replied", "done")
+    assert str(b.items).count("same words") == 1 and "input_image" not in str(b.items)
+    journal = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+    assert [e["text"] for e in journal if e["kind"] == "user"] == ["same words", "same words", "another question"]
+
+
+def test_policy_decision_after_a_tool_keeps_the_accepted_exchange_and_blocks_goal(runner):
+    from fakes import call, say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    failure = mod.StreamFailure("invalid_prompt", '{"error":{"code":"invalid_prompt","message":"Invalid prompt"}}')
+    script([{"output": [call("bash", 1, command="printf once >> count")]}, failure, {"output": [say("ok")]}])
+    assert a.submit("/goal test", goal="test")[0] == "stopped_refusal"
+    assert a.read_goal()["status"] == "blocked" and len(sends) == 2 and not waits
+    assert a.submit("a different request") == ("replied", "ok")
+    assert [i["type"] for i in sends[-1] if i.get("call_id")] == ["function_call", "function_call_output"]
+    assert (a.h.parent / "work" / "count").read_text() == "once" and not a.provider.open_calls(transcript(a.h))
+
+
+def test_policy_error_does_not_repair_or_retry_a_provisional_edit(runner):
+    from fakes import say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    script([{"output": [say("ok")]}, mod._providers.HTTPStatusError(400, '{"error":{"code":"invalid_prompt"}}')])
+    a.submit("original")
+    edited = [*transcript(a.h), say("manual edit")]
+    (a.h / "transcript.json").write_text(json.dumps({"items": edited}))
+    assert a.submit("declined")[0] == "stopped_refusal"
+    saved = transcript(a.h)
+    assert a.edited_pending and a.edit_boundary == len(edited) and saved[:-1] == edited
+    assert "loaded your edited transcript.json" in str(saved[-1]) and len(sends) == 2 and not waits
+
+
 def test_rate_limit_local_delay_never_exceeds_cap_after_jitter(runner, monkeypatch):
     mod, *_ = runner
     monkeypatch.setattr(mod.random, "uniform", lambda low, high: high)

@@ -717,3 +717,21 @@ def test_a_skipped_summary_says_which_check_it_failed(tmp_path, resp, said):
     a.compaction_event = lambda kind, **fields: events.append((kind, fields.get("error", "")))
     assert not a.compact_context()
     assert events[-1][0] == "compaction_failed" and events[-1][1].startswith(said)
+
+
+@pytest.mark.parametrize("summary", [True, False])
+def test_policy_rejection_during_or_after_compaction_never_resends(tmp_path, summary):
+    a, mod = agent(tmp_path)
+    seen = []
+    original = copy.deepcopy(a.items)
+
+    def respond():
+        seen.append(a._compacting)
+        if a._compacting and not summary:
+            return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
+        raise mod.ModelError(400, '{"error":{"code":"invalid_prompt"}}')
+
+    a.call_model = respond
+    assert a.submit("unaccepted")[0] == "stopped_refusal"
+    assert seen == ([True] if summary else [True, False])
+    assert transcript(a.h) == original and not a.edited_pending
