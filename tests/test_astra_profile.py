@@ -92,3 +92,41 @@ def test_never_writes_through_a_linked_agents_directory(isolated_home, tmp_path)
     (isolated_home / "agents").symlink_to(tmp_path, target_is_directory=True)
     assert "linked path" in install(status=2)
     assert not (tmp_path / "reviewer.md").exists()
+
+
+@pytest.mark.parametrize("active", [
+    {"provider": "anthropic"}, {"api_base": "https://example.invalid/v1"}, {"gateway": {"api_base": "other"}},
+    {"model_options": {"other": {"context_window": 8000}}},
+    {"model_options": {MODEL: {"max_output_tokens": 8000}}},
+])
+def test_installer_does_not_discard_settings_in_a_divergent_active_connection(isolated_home, active):
+    isolated_home.mkdir()
+    cfg = isolated_home / "config.json"
+    original = json.dumps({"active_connection": "a", "connections": {"a": {"name": "A", "config": active}}})
+    cfg.write_text(original)
+    for args in (("--dry-run",), ()):
+        assert "connection" in install(*args, status=2)
+        assert cfg.read_text() == original and not (isolated_home / "AGENTS.md").exists()
+        assert not list(isolated_home.glob("astra-backup-*"))
+
+
+def test_profile_then_remote_login_keeps_astra_defaults(isolated_home, tmp_path, monkeypatch, capsys):
+    from freehand import cli
+    from freehand.runtime import auth
+
+    install()
+    captured = {}
+
+    def sign_in(store, **kwargs):
+        captured.update(kwargs)
+        return {"subject": "offline", "plan_usage": True}, True
+
+    monkeypatch.setattr(auth, "login", sign_in)
+    monkeypatch.setattr(cli, "plan_line", lambda: "offline")
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.2 50000 10.0.0.3 22")
+    assert cli.main(["login", "--no-browser"]) == 0
+    assert "ssh -L 1455:127.0.0.1:1455" in capsys.readouterr().err and callable(captured["open_browser"])
+    assert cli.main(["agent", "list"]) == 0 and "investigator" in capsys.readouterr().out
+    cfg = session.new_config(tmp_path, interactive=True)
+    assert (cfg["model"], cfg["reasoning_effort"], cfg["context_window"]) == (MODEL, "max", 272000)
+    assert "up to date" in install()

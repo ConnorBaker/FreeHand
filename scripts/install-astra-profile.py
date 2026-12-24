@@ -30,6 +30,12 @@ def merge(settings, preset, prefix=""):
             yield f"{prefix}{key} = {value}"
 
 
+def check_connection(data):
+    if (data.get("provider", providers.RESPONSES) != providers.RESPONSES or data.get("gateway")
+            or str(data.get("api_base") or auth.RESOURCE).rstrip("/") != auth.RESOURCE):
+        raise ValueError("Select the OpenAI Responses connection before installing the Astra profile.")
+
+
 def plan(home):
     config = home / "config.json"
     roles = sorted((PROFILE / "agents").glob("*.md"))
@@ -38,20 +44,25 @@ def plan(home):
     for path in (home / "agents", config, *files):
         if osutil.is_link(path):
             raise ValueError(f"Not replacing a linked path: {path}")
+    original = config.read_bytes() if config.exists() else None
     data = session.read_settings_file(config)
-    if (data.get("provider", providers.RESPONSES) != providers.RESPONSES or data.get("gateway")
-            or str(data.get("api_base") or auth.RESOURCE).rstrip("/") != auth.RESOURCE):
-        raise ValueError("Select the OpenAI Responses connection before installing the Astra profile.")
+    check_connection(data)
     cid = data.get("active_connection")
     if cid:
         profiles = data.get("connections")
         if not (isinstance(cid, str) and isinstance(profiles, dict) and isinstance(profiles.get(cid), dict)
                 and isinstance(profiles[cid].get("config"), dict)):
             raise ValueError("Invalid active connection. Repair it before installing.")
+        active = profiles[cid]["config"]
+        check_connection(active)
+        # Freehand mirrors the top-level connection settings on its next write. Don't silently discard
+        # per-model settings that exist only in a stale or manually edited mirror.
+        options = active.get("model_options")
+        if options is not None and options != data.get("model_options", {}):
+            raise ValueError("Reconcile model_options in the active connection and top-level config before installing.")
     preset = session.read_settings_file(PROFILE / "config.json")
     changes = list(merge(data, preset))
     if cid:
-        active = data["connections"][cid]["config"]
         for key in ("model", "model_options"):
             if active.get(key) != data[key]:
                 active[key] = data[key]
@@ -65,7 +76,7 @@ def plan(home):
         for change in changes:
             print(f"  {change}")
         new = (json.dumps(data, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode()
-        yield config, config.read_bytes() if config.exists() else None, new
+        yield config, original, new
 
 
 def write(path, content):

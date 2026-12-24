@@ -22,7 +22,9 @@ private directory before running these commands. Do not use the upstream install
 
 The installer merges only the profile keys into `$FREEHAND_HOME/config.json` (default `~/.freehand/config.json`).
 Select the standard OpenAI Responses connection first. If a named connection is active its model settings
-are updated too. Project trust, other connections, other models and custom compaction overrides are retained.
+are updated too. If the saved connection and top-level settings disagree about the service or contain
+conflicting `model_options`, reconcile them before installing. The installer stops rather than discarding
+connection-specific options. Project trust, other connections, other models and compaction overrides are retained.
 The installer copies the global instructions to `AGENTS.md` and four roles to `agents/` in that home. These
 files are replaced, not concatenated. Roles are instructions for headless sessions, not permission boundaries.
 No automatic sync. It never copies credentials, discovery caches, project paths, transcripts or history.
