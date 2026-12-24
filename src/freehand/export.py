@@ -16,7 +16,7 @@ from typing import Any, Iterable, Iterator
 
 from freehand import __version__, session
 from freehand.runtime import osutil
-from freehand.runtime.agent import image_mime
+from freehand.runtime.agent import image_mime, legacy_prompt_error
 
 MAX_OUTPUT_LINES = 400
 
@@ -208,8 +208,11 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
         elif kind == "refusal":
             yield {"kind": "refusal", "details": ev.get("details")}
         elif kind == "turn_end":
-            yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
-                   "ts": ev.get("ts")}
+            status, summary = ev.get("status"), ev.get("summary", "")
+            if legacy_prompt_error(status, summary):
+                # Neither the title nor a next-question suggestion should quote a pre-upgrade declined prompt.
+                status = "stopped_refusal"
+            yield {"kind": "turn_end", "status": status, "summary": summary, "ts": ev.get("ts")}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
     if pending:

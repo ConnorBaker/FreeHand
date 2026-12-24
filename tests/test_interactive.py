@@ -532,3 +532,25 @@ def test_instruction_fallbacks_ignores_paths_hidden_names_and_duplicates(tmp_pat
     assert session.project_files(sub) == []
     session.save_setting("instruction_fallbacks", [*bad, "RULES.md", "RULES.md"])
     assert [f.name for f in session.project_files(sub)] == ["RULES.md"]
+
+
+def test_terminal_accepts_a_different_question_after_a_declined_prompt(tmp_path):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    try:
+        session.save_setting("api_base", srv.url)
+        directory = session.create(tmp_path, interactive=True)
+        drv = Driver(directory, tmp_path)
+        try:
+            drv.turn("declined submission")
+            assert len(srv.requests) == 1 and "declined this request" in drv.out
+            assert "could not be read" not in drv.out
+            drv.turn("different question")
+            assert drv.app.dir == directory and "New answer." in drv.out
+            assert len(srv.requests) == 2 and "declined submission" not in str(srv.requests[-1])
+            assert "different question" in str(srv.requests[-1]["input"])
+        finally:
+            drv.quit()
+    finally:
+        srv.close()

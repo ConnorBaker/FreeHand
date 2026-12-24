@@ -185,3 +185,21 @@ class FakeChat(_Server):
             _sse(handler, [(None, c) for c in chunks] + [(None, "[DONE]")])
 
         super().__init__(respond)
+
+
+class DeclineOnce(_Server):
+    """The reported Responses diagnostic, with HTTP 200 and no machine-readable policy code."""
+
+    def __init__(self):
+        from fakes import say, send_sse, stream_events
+
+        def respond(handler, index, body):
+            if index == 0:
+                detail = ("Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+                          "Please try again with a different prompt: "
+                          "https://platform.openai.com/docs/guides/reasoning#advice-on-prompting")
+                send_sse(handler, [{"type": "error", "message": detail}])
+            else:
+                send_sse(handler, stream_events({"id": "ok", "status": "completed", "output": [say("New answer.")],
+                                                 "usage": {}}))
+        super().__init__(respond)

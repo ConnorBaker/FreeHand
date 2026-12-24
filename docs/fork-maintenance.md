@@ -32,7 +32,12 @@ historical, not the current distance from Microsoft.
 - **Declined prompts** (fork-only): classify both HTTP and stream errors before retry, edit rollback or
   compaction recovery. Track submissions by occurrence until the next accepted call. Keep the journal and
   prevent auto-titles and suggestions from resending refused input. Check `test_retry.py`, `test_compaction.py`
-  and the real loopback controller in `test_server.py`. This is separate from #977 and from output refusals.
+  and the loopback controller in `test_server.py`. This is separate from #977 and from output refusals.
+  The `db9cf40` writer saved a flagged request as an ordinary error. On upgrade, require an unchanged
+  transcript and matching journal tail before excluding consecutive declines; do not mutate on inspection.
+  Keep the visible history and compute the same boundary for rewind. Check `test_state_recovery.py` (including
+  headless continuation), `test_interactive.py` and Chromium `test_web_e2e_more.py` against the exact no-code
+  diagnostic.
 
 - **Selective revert** ([#970](https://github.com/microsoft/FreeHand/pull/970), orhansonmeztr): reuse
   the turn's inverse merge and treat unattributed changes as conflicts. The fork replaces blind `force` with

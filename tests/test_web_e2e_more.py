@@ -836,3 +836,27 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
         stop(httpd, srv)
+
+
+def test_after_a_declined_prompt_the_same_composer_accepts_a_different_question(tmp_path, isolated_home, page):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    project = tmp_path / "project"
+    project.mkdir()
+    httpd, hub = serve(project, srv.url, page)
+    try:
+        send(page, "declined submission")
+        page.wait_for(f"{IDLE} && log.innerText.includes('different request here')")
+        first = page.eval("view.session")
+        assert len(srv.requests) == 1 and not page.eval("Boolean(log.querySelector('.again,.retry-status'))")
+        assert "could not be read" not in page.eval("log.innerText")
+        send(page, "different question")
+        page.wait_for(f"{IDLE} && log.innerText.includes('New answer.')")
+        assert page.eval("view.session") == first and len(hub.controllers) == 1
+        assert "declined submission" in page.eval("log.innerText")
+        assert len(srv.requests) == 2 and "declined submission" not in str(srv.requests[-1])
+        assert "different question" in str(srv.requests[-1]["input"])
+        assert not page.exceptions
+    finally:
+        stop(httpd, srv)

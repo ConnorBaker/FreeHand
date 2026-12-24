@@ -89,6 +89,8 @@ install upstream Freehand, not these changes.
 - **[Declined prompts](docs/usage.md#when-a-provider-declines-a-prompt).** Send a different request in the
   same session. A rejected submission stays visible locally but is not added to later model requests.
   Files and accepted exchanges stay in place. Freehand does not automatically retry or switch models.
+  This also covers a first headless task and older sessions where the saved error, journal and transcript
+  agree on which trailing submissions were declined.
 - **[WebSocket reuse](docs/config.md#retries-and-recovery).** Eligible interactive Responses calls can share
   a connection. They still send full requests. If a send may have reached the provider but no acknowledgement
   arrived, Freehand warns about possible charges and stops instead of silently sending it again. A transport
@@ -141,7 +143,7 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Repeated trace entries | [#494][pr494] · feiiiiii5 | [`945a60e3b054`][src494] | `9b81b6e` |
 | Responses cache identity | [#950][pr950] · daierenao | [`f2f10e27cb0e`][src950] | `9b81b6e` |
 | Diagnostic effort | [#269][pr269] · gezerui888 | [`b6785413335a`][src269] | `9b81b6e` |
-| Responses WebSocket reuse | [#951][pr951] · mdsvr | [`7ad2adcc7c50`][src951] | this series |
+| Responses WebSocket reuse | [#951][pr951] · mdsvr | [`7ad2adcc7c50`][src951] | `3b17c76` |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
@@ -152,7 +154,8 @@ source revisions and regression tests. We used [#685][pr685], [#587][pr587], [#6
 as design references for persistence, [#414][pr414] and [#617][pr617] for shutdown, and [#751][pr751] for `/ps`.
 We compared [#553][pr553] but did not use its hooks to decide when a save was complete. The guide also credits
 Perdura, Gemini CLI, OpenCode, Ply, Claude Code, Codex and the OpenAI Agents SDK for specific design comparisons.
-Same-session prompt rejection handling (`bd7e28b`) is fork-only; #977 supplies rate-limit recovery, not that policy.
+Same-session prompt rejection handling (`bd7e28b` and the old-session recovery follow-up) is fork-only;
+#977 supplies rate-limit recovery, not that policy.
 Local crash and concurrent-client tests led to the [rewind and provider fixes](tests/test_history_mutations.py)
 (`b66a49a`, `1802554`).
 

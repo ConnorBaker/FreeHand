@@ -587,6 +587,14 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
 
 
+PROMPT_FLAGGED = "your prompt was flagged as potentially violating"
+
+
+def legacy_prompt_error(status: Any, summary: Any) -> bool:
+    """The explicit Responses diagnostic older versions reported as an unreadable reply."""
+    return status == "error" and isinstance(summary, str) and "invalid prompt: " + PROMPT_FLAGGED in summary.lower()
+
+
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
@@ -602,7 +610,7 @@ class ModelError(Exception):
         # a policy decision for a transport error or an invitation to repair the conversation.
         codes = {"invalid_prompt", "content_policy_violation"}
         return (self.code in codes or bool(codes & _error_codes(self.body))
-                or "your prompt was flagged as potentially violating" in error_detail(self.body).lower())
+                or PROMPT_FLAGGED in error_detail(self.body).lower())
 
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
@@ -2294,7 +2302,7 @@ class Agent:
                 self._reconcile()
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             try:
-                status, summary = self.run_turn(interactive=False)
+                status, summary = self.run_turn(interactive=False, submitted=None if resumed else self.items[-1])
             except (KeyboardInterrupt, Cancelled):
                 if on_cancel is not None:
                     on_cancel()
@@ -2308,13 +2316,64 @@ class Agent:
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
+    def submission_boundary(self) -> int:
+        """The saved context before the next message. Older versions retained rejected input as history.
+
+        Compute the same cut for the UI's rewind index and again under ownership before appending. Only a
+        matching journal tail of consecutive, immediately failed submissions proves what was unaccepted.
+        A tool call, manual edit, ordinary failure or ambiguous journal must never cost a person their work.
+        """
+        end = len(self.items)
+        summary = self.meta.get("finish_summary")
+        if (not end or self.provider.name != _providers.RESPONSES or self.edited_pending
+                or not legacy_prompt_error(self.meta.get("status"), summary)
+                or self.transcript_sha != self.meta["transcript_sha"]):
+            return end
+        rejected = []
+        pending = last = None
+        for event in _recovery.records(self.recovery.journal, 0):
+            last = event or {}
+            kind = last.get("kind")
+            if kind == "user" and not last.get("queued") and not last.get("context_only"):
+                if pending:
+                    rejected.clear()
+                pending = last
+                continue
+            if (pending and kind == "turn_end" and legacy_prompt_error(last.get("status"), last.get("summary"))
+                    and type(pending.get("turn")) is int and last.get("turn") == pending["turn"] + 1):
+                rejected.append(pending)
+            else:
+                rejected.clear()
+            pending = None
+        if not last or last.get("summary") != summary or last.get("turn") != self.meta["turn"]:
+            return end
+        for record in reversed(rejected):
+            if not end:
+                break
+            item = self.items[end - 1]
+            parts = item.get("content")
+            if (item.get("role") != "user" or not isinstance(parts, list) or not parts
+                    or parts[0] != {"type": "input_text", "text": record.get("text")}
+                    or type(record.get("images")) is not int or len(parts) != 1 + record["images"]
+                    or any(part.get("type") != "input_image" for part in parts[1:])):
+                break
+            end -= 1
+        return end
+
+    def _prepare_submission(self) -> None:
+        self.load_transcript_if_edited(when="between turns")
+        boundary = self.submission_boundary()
+        if boundary < len(self.items):
+            del self.items[boundary:]
+            self.meta["status"] = "stopped_refusal"
+
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
         Raises SessionBusy while another Freehand process runs a turn of this session."""
         # Unlocked, this save could land inside another process's turn and replace what that turn had written.
         with self._session_lock():
             self._resume_locked()
-            self.load_transcript_if_edited(when="between turns")
+            self._prepare_submission()
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
             self.save_state()
@@ -2438,7 +2497,7 @@ class Agent:
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
-                self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                self._prepare_submission()
                 self.flush_notes()
                 if goal:
                     self.active_goal = _goals.Run(self, goal)

@@ -267,3 +267,126 @@ def test_fork_keeps_journal_and_billed_metadata_in_one_snapshot(tmp_path, monkey
         assert a.submit("second")[0] == "replied" and meta(h)["model_calls"] == 2
     finally:
         server.close()
+
+
+LEGACY_DECLINE = ("api.openai.com sent a reply that could not be read: Invalid prompt: your prompt was flagged "
+                  "as potentially violating our usage policy. Please try again with a different prompt: "
+                  "https://platform.openai.com/docs/guides/reasoning#advice-on-prompting")
+
+
+def legacy_failure(agent, text, images=(), *, error=LEGACY_DECLINE):
+    # db9cf40: the submission was saved as a normal tail before sending. No successful call was recorded.
+    agent.items.append(agent.provider.user([{"type": "input_text", "text": text}, *images]))
+    agent.journal("user", text=text, images=len(images))
+    agent.meta["turn"] += 1
+    agent.meta.update(status="error", finish_summary=error)
+    agent.journal("turn_end", status="error", summary=error)
+    agent.save_state()
+
+
+@pytest.mark.parametrize("share", [False, True])
+def test_only_consecutive_legacy_prompt_rejections_are_retired_on_submission(tmp_path, share):
+    from freehand import control, suggestions
+
+    srv = FakeResponses([[say("accepted")], [say("new answer")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        runtime = load_runtime(h)
+        old = runtime.Agent(h)
+        old.start()
+        assert old.submit("same words")[0] == "replied"
+        legacy_failure(old, "ordinary failure", error="connection lost")
+        kept = transcript(h)
+        legacy_failure(old, "same words", [runtime.image_part(b"\x89PNG\r\n\x1a\nimage")])
+        legacy_failure(old, "another rejected submission")
+        before = transcript(h)
+        agent = runtime.Agent(h)
+        assert agent.start() and agent.submission_boundary() == len(kept)
+        assert transcript(h) == before and agent.items == before  # read-only on open
+        if share:
+            agent.add_user_context("shared output")
+            agent = runtime.Agent(h)
+            agent.start()
+        assert agent.submit("different question") == ("replied", "new answer")
+        assert len(srv.requests) == 2 and transcript(h)[:len(kept)] == kept
+        sent = str(srv.requests[-1]["input"])
+        assert sent.count("same words") == 1 and "ordinary failure" in sent
+        assert "another rejected submission" not in sent and "input_image" not in sent
+        assert ("shared output" in sent) == share and "different question" in sent
+        shown = control.history(h)
+        assert "another rejected submission" in str(shown) and "same words" not in suggestions.context(shown)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("change", ["accepted", "edited", "unmatched", "bad_count", "torn", "other_error"])
+def test_legacy_recovery_never_guesses_at_a_submission(tmp_path, change):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    runtime = load_runtime(h)
+    a = runtime.Agent(h)
+    a.start()
+    legacy_failure(a, "kept")
+    if change == "edited":
+        (h / "transcript.json").write_text(json.dumps({"items": [say("manual"), *a.items]}))
+    elif change == "other_error":
+        a.meta["finish_summary"] = "api.openai.com sent a reply that could not be read: try again"
+        a.save_meta()
+    else:
+        path = a.recovery.journal
+        events = [json.loads(row) for row in path.read_text().splitlines()]
+        if change == "accepted":
+            events.insert(1, {"kind": "model_call", "turn": 1})
+        if change == "unmatched":
+            events[0]["text"] = "not the saved input"
+        if change == "bad_count":
+            events[0]["images"] = None
+        path.write_text("".join(json.dumps(e) + "\n" for e in events) + ("{" if change == "torn" else ""))
+    reopened = runtime.Agent(h)
+    reopened.start()
+    assert reopened.submission_boundary() == len(reopened.items) > 0
+    reopened.add_user_context("new context")
+    assert "kept" in str(transcript(h))
+
+
+def test_declined_first_headless_task_does_not_reappear_on_a_followup(tmp_path):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    try:
+        h = make_session(tmp_path, srv.url)
+        runtime = load_runtime(h)
+        runtime.Agent(h).run()
+        assert meta(h)["status"] == "stopped_refusal" and not transcript(h)
+        assert len(srv.requests) == 1 and "Create hello.txt" in str(srv.requests[0]["input"])
+        other = runtime.Agent(h)
+        other.start()
+        assert other.submit("other task", interactive=False) == ("replied", "New answer.")
+        assert len(srv.requests) == 2 and "Create hello.txt" not in str(srv.requests[1]["input"])
+    finally:
+        srv.close()
+
+
+def test_rewind_after_upgrade_does_not_restore_the_declined_message(tmp_path):
+    from freehand import control, session
+    from freehand.runtime.agent import Agent
+
+    srv = FakeResponses([[say("new answer")]])
+    try:
+        cwd = tmp_path / "work"
+        cwd.mkdir()
+        h = session.create(cwd, interactive=True, overrides={"api_base": srv.url})
+        old = Agent(h)
+        old.start()
+        legacy_failure(old, session.context_block(cwd) + "declined submission")
+        c = control.Controller(h, cwd)
+        assert c.send("different question") == "started"
+        c.worker.join(8)
+        assert not c.busy and len(srv.requests) == 1
+        sent = str(srv.requests[0]["input"])
+        assert "declined submission" not in sent and "<context>" in sent and "different question" in sent
+        assert c.messages()[-1]["items"] == 0
+        assert c.rewind(1, "conversation")["text"] == "different question"
+        assert transcript(h) == [] and "declined submission" in str(control.history(h))
+        assert meta(h)["model_calls"] == 1
+    finally:
+        srv.close()

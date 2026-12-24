@@ -864,7 +864,7 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]], *, goal: str | None = None) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        asked, at, sent = text, self.agent.submission_boundary(), time.time()
         tools_before = self.agent.meta["tool_calls"]
         entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}
         slot: int | None = None
@@ -906,7 +906,7 @@ class Controller:
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if self.fresh or not at:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
             self.fresh = False

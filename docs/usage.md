@@ -147,6 +147,14 @@ request can still be declined. An unfinished goal is blocked, not automatically 
 another question normally. A refusal *in* a successful model response still follows the existing rule:
 discard the response, not its accepted input.
 
+**Upgrading from an older build:** if the last error said “sent a reply that could not be read: Invalid
+prompt: your prompt was flagged…”, reopen the same conversation with the updated build and send a different
+question. Opening the session alone does not change the saved transcript. When you submit, Freehand can
+exclude consecutive declined submissions at the end of an unchanged Responses transcript if the saved error
+and journal identify them. It does not guess when those records disagree or an edit or accepted call intervenes.
+For a new headless task declined on its first call, `-p` with `--resume SESSION` can likewise continue with a
+different question. Local files, including the original `task.md`, are not redacted.
+
 ### Inspecting context
 
 `/context view` shows the current transcript by item type and estimated token share. For example, if a long

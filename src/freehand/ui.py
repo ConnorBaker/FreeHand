@@ -2186,7 +2186,7 @@ class Interactive:
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        asked, at, sent = text, self.agent.submission_boundary(), time.time()
 
         def record(commit: str | None) -> None:
             with self.snap_lock:
@@ -2201,7 +2201,7 @@ class Interactive:
         for _, data in images or []:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if self.fresh or not at:
             text = session.context_block(self.cwd, project=self.trusted()) + text
             self.fresh = False
         t0 = time.time()
