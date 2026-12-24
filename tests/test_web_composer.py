@@ -269,6 +269,43 @@ def say(controller, text):
     controller.observe("stream", {"event": "response.output_text.delta", "data": {"delta": text}})
 
 
+@pytest.mark.parametrize("conflicts", [1, 2])
+def test_open_retries_a_changing_history_just_once(page, queued_session, monkeypatch, conflicts):
+    c = queued_session
+    page.eval("clearSession()")
+    read = c.opening_history
+    attempts = []
+
+    def changing(recent):
+        attempts.append(recent)
+        if len(attempts) <= conflicts:
+            return None  # The journal kept growing while the server tried to snapshot it.
+        return read(recent)
+
+    monkeypatch.setattr(c, "opening_history", changing)
+    result = page.eval(f"openSession({json.dumps(c.dir.name)}).then(() => 'opened', e => e.code)")
+    assert attempts == [True, True]
+    if conflicts == 1:
+        assert result == "opened" and page.eval("log.textContent.includes('Working on the initial request.')")
+    else:
+        assert result == "history_changed"
+
+
+def test_navigating_away_cancels_the_history_retry(page, queued_session):
+    sid = json.dumps(queued_session.dir.name)
+    page.eval("clearSession(); window.readApi = api; window.readCount = 0; "
+              "api = async (path, body) => { if (!path.endsWith('?history=recent')) return readApi(path, body); "
+              "++readCount; if (readCount === 1) await new Promise(resolve => window.releaseRead = resolve); "
+              "throw {httpStatus:409, code:'history_changed'}; }; "
+              f"window.opening = openSession({sid}); void 0")
+    try:
+        page.wait_for("typeof releaseRead === 'function'")
+        assert page.eval("clearSession(); releaseRead(); opening") is False
+        assert page.eval("readCount") == 1
+    finally:
+        page.eval("api = readApi")
+
+
 def test_reopening_a_conversation_shows_the_reply_from_its_start(page, queued_session):
     controller = queued_session
     sid = json.dumps(controller.dir.name)

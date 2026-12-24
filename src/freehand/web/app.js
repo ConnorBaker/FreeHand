@@ -4055,12 +4055,17 @@ async function openSession(id, carry = false, onOpen) {
   const load = stopListening();
   const current = () => load === sessionLoad;
   let data;
-  try {
-    data = await api(`/api/sessions/${id}?history=recent`);
-  } catch (err) {
-    if (!current()) return false;
-    window.freehandSuggestions?.resume();
-    throw err;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      data = await api(`/api/sessions/${id}?history=recent`);
+      break;
+    } catch (err) {
+      if (!current()) return false;
+      // A burst of journal writes can invalidate the opening snapshot. Retry just this read, not a cursor or POST.
+      if (!attempt && err.httpStatus === 409 && err.code === "history_changed") continue;
+      window.freehandSuggestions?.resume();
+      throw err;
+    }
   }
   if (!current()) return false;
   if (!data.asset_ticket) throw new Error("This page is from a server that does not issue session tickets; reload it.");

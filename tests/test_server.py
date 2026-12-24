@@ -739,9 +739,17 @@ def test_the_sidebar_lists_projects_with_their_sessions_and_one_is_added_and_tak
         ids = []
         for folder in (here, there):
             ids.append(client.request("/api/sessions", {"cwd": folder})[1]["id"])
-            client.request(f"/api/sessions/{ids[-1]}/message", {"text": "hello"})
-            wait_until(lambda: client.request(f"/api/sessions/{ids[-1]}")[1]["history"][-1:]
-                       and not client.request(f"/api/sessions/{ids[-1]}")[1]["state"]["busy"], what="the turn to end")
+            path = f"/api/sessions/{ids[-1]}"
+            assert client.request(path + "/message", {"text": "hello"})[0] == 200
+
+            def finished():
+                status, data = client.request(path)
+                if status == 409 and data.get("code") == "history_changed":
+                    return False  # The journal grew while this snapshot was being read.
+                assert status == 200, data
+                return data["history"] and not data["state"]["busy"]
+
+            wait_until(finished, what="the turn to end")
     finally:
         srv.close()
 
