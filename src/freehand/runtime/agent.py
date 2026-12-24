@@ -877,7 +877,7 @@ class Agent:
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
-        self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
+        self._inbox: list[tuple[str, list[dict[str, Any]], str]] = []  # text, attachments, optional UI ID
         self._inbox_lock = threading.Condition()
         self._keep_background = False
         self._background: dict[str, BackgroundJob] = {}
@@ -1013,44 +1013,78 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
-    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
+    def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *, queue_id: str = "") -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:
-            self._inbox.append((text, list(images or [])))
+            self._inbox.append((text, list(images or []), queue_id))
             self._inbox_lock.notify()
             # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if not any(parts for _, parts in self._inbox) else None
+            steer = self._steer if not any(parts for _, parts, _ in self._inbox) else None
         if steer is not None:
             steer(text)
 
     def steered(self, texts: list[str]) -> None:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
+        delivered = []
         with self._inbox_lock:
             for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
-        for text in texts:
+                for i, (queued, images, queue_id) in enumerate(self._inbox):
+                    if text == queued and not images:
+                        delivered.append(self._inbox.pop(i))
+                        break
+        for text, _, queue_id in delivered:
             self.journal("user", text=text, queued=True, steered=True)
-            self.observe("delivered", text=text, steered=True)
+            self.observe("delivered", text=text, steered=True, queue_id=queue_id)
 
-    def unqueue(self, text: str) -> bool:
-        """Take back the latest matching message, unless the live transport may already have it."""
+    def unqueue(self, text: str, queue_id: str = "") -> bool:
+        return self.withdraw_pending(text, queue_id) is not None
+
+    def withdraw_pending(self, text: str, queue_id: str = "") -> list[dict[str, Any]] | None:
+        """Take back the latest matching message. An empty list means text only, None means not withdrawn."""
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
-                queued, images = self._inbox[i]
-                if queued == text:
-                    if self._steer is not None and not images:
-                        return False
+                queued, images, identity = self._inbox[i]
+                if queued == text and (not queue_id or queue_id == identity):
+                    if self._steer is not None and not images:  # the live transport may already have it
+                        return None
                     del self._inbox[i]
-                    return True
-            return False
+                    return images
+            return None
 
     def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
         """Take queued messages with their image parts, in delivery order."""
+        return [(text, images) for text, images, _ in self.take_queued(limit)]
+
+    def take_queued(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]], str]]:
         with self._inbox_lock:
             taken = self._inbox[:limit]
             del self._inbox[:limit]
             return taken
+
+    def _save_queued(self, unaccepted: list[dict[str, Any]]) -> bool:
+        pending = self.take_queued()
+        if not pending:
+            return False
+        # Until the transcript replacement succeeds, this batch still belongs to the composer.
+        # Leave newly queued messages behind it. A later metadata error must not return a second copy.
+        start, previous = len(self.items), self.transcript_sha
+        try:
+            for text, images, _ in pending:
+                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+            self.save_state()
+        except BaseException:
+            if self.transcript_sha == previous:
+                del self.items[start:]
+                with self._inbox_lock:
+                    self._inbox[:0] = pending
+            raise
+        finally:
+            if self.transcript_sha != previous:
+                unaccepted.extend(self.items[start:])
+                for text, images, queue_id in pending:
+                    self.journal("user", text=text, queued=True, images=len(images))
+                    self.observe("delivered", text=text, images=images, queue_id=queue_id)
+        return True
 
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
@@ -1223,7 +1257,17 @@ class Agent:
             self.meta.pop("transcript_edit_base_len", None)
         if not self.edited_pending:
             self.meta.pop("transcript_edit_images", None)
-        raw = write_json(self.h / "transcript.json", {"items": self.items}, self.recovery.committing)
+
+        def checkpoint(raw: bytes) -> None:
+            self.recovery.committing(raw)
+            if self.edited_pending and self.edit_boundary is not None:
+                # A crash between file replacements must not turn later input into part of the provisional
+                # edit. Bind this small write-ahead record to BOTH sides; a manual edit must still win.
+                write_json(self.state_dir / "edit-save.json", {
+                    "previous": self.meta["transcript_sha"], "new": sha(raw), "boundary": self.edit_boundary,
+                    "images": self.meta.get("transcript_edit_images")})
+
+        raw = write_json(self.h / "transcript.json", {"items": self.items}, checkpoint)
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
         self.saved_len = len(self.items)
@@ -1322,6 +1366,9 @@ class Agent:
         elif self.recovery.goal_usage and (goal := self.read_goal()):
             self.save_goal(goal)
         write_json(self.state_dir / "meta.json", self.meta)
+        if self.edited_pending:
+            with contextlib.suppress(OSError):
+                (self.state_dir / "edit-save.json").unlink(missing_ok=True)
         self.recovery.goal_usage = {}
 
     def _usage_checkpoint(self) -> dict[str, Any]:
@@ -1396,6 +1443,16 @@ class Agent:
                 self.edited_pending = True
                 self.edit_boundary = len(self.items)
                 self.meta.pop("transcript_edit_images", None)
+                # A damaged auxiliary record does not invalidate the user's readable transcript.
+                record = None
+                with contextlib.suppress(ValueError, RecursionError):
+                    record = read_json(self.state_dir / "edit-save.json", {})
+                if (isinstance(record, dict) and record.get("new") == digest
+                        and record.get("previous") == self.meta["transcript_sha"]
+                        and type(record.get("boundary")) is int and 0 <= record["boundary"] <= len(self.items)):
+                    self.edit_boundary = record["boundary"]
+                    if record.get("images"):
+                        self.meta["transcript_edit_images"] = record["images"]
             self.transcript_sha = digest
         except (ValueError, RecursionError):
             good = self.state_dir / "transcript.last_good.json"
@@ -2249,7 +2306,7 @@ class Agent:
             self.load_transcript_if_edited(when="between turns")
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
-            self.save_transcript()
+            self.save_state()
 
     def save_goal(self, state: dict[str, Any]) -> None:
         # Separate from the editable transcript and session metadata copied by /fork.
@@ -2542,17 +2599,11 @@ class Agent:
                 if not goal:
                     self.items.append(item)
             # Give queued user input priority. After update_goal, leave it for the next ordinary submission.
-            pending = [] if goal and goal.outcome else self.take_pending()
+            pending = False if goal and goal.outcome else self._save_queued(unaccepted)
             if goal and pending:
                 goal.reset_audit()
             elif goal and goal.pending:
                 goal.continue_work()
-            for text, images in pending:
-                message = self.provider.user([{"type": "input_text", "text": text}, *images])
-                self.items.append(message)
-                unaccepted.append(message)
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
             if rollback is not None:  # Background results and messages can arrive during a forced summary.
                 rollback[0].extend(self.items[pending_start:])
             m["turn"] += 1

@@ -1483,6 +1483,7 @@ def test_queued_images_can_be_withdrawn_or_returned_on_stop(project, mode):
         end = next(e for e in seen if e["type"] == "turn_end")
         assert end["not_sent"] == end["give_back"] == ["look"]
         assert end["returned_images"][0]["data"] == data
+        assert not any(e["type"] == "returned" for e in seen)
         assert not (project.hub.controller(sid).dir / "images").exists()
     finally:
         srv.close()
@@ -1551,6 +1552,61 @@ def test_a_failed_turn_returns_followups_it_never_started(project, monkeypatch):
     assert returned["texts"] == ["later"]
     assert base64.b64decode(returned["images"][0]["data"]) == b"image"
     assert not c.queued and not c.deferred
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_failed_turn_does_not_append_an_old_steer_to_the_next_prompt(project, monkeypatch, with_image):
+    from freehand.runtime.agent import ModelError
+
+    srv = FakeResponses([[say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        png = b"\x89PNG\r\n\x1a\nqueued"
+
+        def fail_first_call():
+            c.send("pending correction", [("shot.png", png)] if with_image else [])
+            raise ModelError(400, "invalid request")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(c.agent, "call_model", fail_first_call)
+            assert c.send("start") == "started"
+            c.worker.join(10)
+        assert not c.busy and not c.state()["queued_messages"]
+        assert [e["status"] for e in c.buffer if e["type"] == "turn_end"] == ["error"]
+        returned = [e for e in c.buffer if e["type"] == "returned"]
+        assert c.send("new prompt") == "started"
+        c.worker.join(10)
+        assert not c.busy and len(srv.requests) == 1
+        sent = json.dumps(srv.requests[0]["input"])
+        assert "new prompt" in sent and "pending correction" not in sent and "input_image" not in sent
+        assert [e["texts"] for e in returned] == [["pending correction"]]
+        images = [(im["name"], base64.b64decode(im["data"])) for im in returned[0]["images"]]
+        assert images == ([("shot.png", png)] if with_image else [])
+    finally:
+        srv.close()
+
+
+def test_failed_turn_returns_only_waiting_messages_in_composer_order(project, monkeypatch):
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    monkeypatch.setattr(c, "turn", lambda text, images: False)
+    c.busy = True
+    c.send("delivered")
+    c.agent.steered(["delivered"])
+    c.send("withdrawn")
+    c.unqueue("withdrawn")
+    c.agent.queue_message("shared command output")
+    c.send("same", [("first.png", b"\x89PNG\r\n\x1a\nfirst")])
+    c.send("later", mode="queue")
+    c.send("same", [("second.png", b"\x89PNG\r\n\x1a\nsecond")])
+    c.work("start", [])
+    returned = [e for e in c.buffer if e["type"] == "returned"]
+    assert [e["texts"] for e in returned] == [["same", "later", "same"]]
+    images = [(im["name"], base64.b64decode(im["data"])) for im in returned[0]["images"]]
+    assert images == [("first.png", b"\x89PNG\r\n\x1a\nfirst"), ("second.png", b"\x89PNG\r\n\x1a\nsecond")]
+    assert c.agent.take_pending() == [("shared command output", [])]
 
 
 def test_queue_state_ids_attachment_recovery_and_exact_withdrawal(project):
@@ -1725,5 +1781,47 @@ def test_declined_prompt_stays_visible_but_does_not_block_the_conversation(proje
         assert "local only" not in suggestions.context(shown) and session.auto_title(c.dir) is None
         assert len(srv.requests) == 2 and "local only" not in str(srv.requests[-1])
         assert "different question" in str(srv.requests[-1])
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("failure", [None, "invalid_request_error", "invalid_prompt"])
+def test_queued_message_survives_reopening_unless_the_prompt_was_declined(project, failure):
+    from fake_providers import _Server
+    from fakes import send_json, send_sse, stream_events
+
+    def respond(handler, index, body):
+        if index == 0:
+            c.send("queued correction", [("shot.png", b"\x89PNG\r\n\x1a\nqueued")])
+            output = [call("bash", 1, command="printf once >> calls")]
+        elif index == 1 and failure:
+            error = {"code": failure, "message": "request declined"}
+            if failure == "invalid_prompt":
+                return send_sse(handler, [{"type": "response.failed", "response": {"error": error}}])
+            return send_json(handler, 400, {"error": error})
+        else:
+            output = [say("done")]
+        send_sse(handler, stream_events({"id": str(index), "status": "completed", "output": output, "usage": {}}))
+
+    srv = _Server(respond)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        c.send("start")
+        c.worker.join(8)
+        assert not c.busy and len(srv.requests) == 2
+        assert not any(e["type"] == "returned" for e in c.buffer)
+        assert sum(e.get("text") == "queued correction" for e in control.history(c.dir)) == 1
+        before = str(srv.requests[-1]["input"])
+        assert "queued correction" in before and "input_image" in before
+        c = control.Controller(c.dir, c.cwd, user_input=True)
+        c.send("a different question")
+        c.worker.join(8)
+        assert not c.busy and len(srv.requests) == 3
+        expected = 0 if failure == "invalid_prompt" else 1
+        after = str(srv.requests[-1]["input"])
+        assert after.count("queued correction") == after.count("input_image") == expected
+        assert after.count("function_call_output") == 1 and (c.cwd / "calls").read_text() == "once"
     finally:
         srv.close()

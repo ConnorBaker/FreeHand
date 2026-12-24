@@ -80,6 +80,9 @@ install upstream Freehand, not these changes.
   or review the last change with `/context edits last`. Both are read-only. Freehand validates transcript edits
   and preserves later tool exchanges and messages if the provider rejects an edit. Meters and reminders travel
   with the request, not the editable transcript.
+- **[Queued messages](docs/interruption-recovery.md#queued-user-input).** After a failed or stopped turn,
+  the browser restores unsent follow-ups with their image names and order. Once a correction enters the
+  conversation, it is saved before delivery is announced, including during a pending transcript edit.
 - **[Declined prompts](docs/usage.md#when-a-provider-declines-a-prompt).** Send a different request in the
   same session. A rejected submission stays visible locally but is not added to later model requests.
   Files and accepted exchanges stay in place. Freehand does not automatically retry or switch models.
@@ -125,7 +128,9 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Repair rejected continuations | [#906][pr906] · yophon | [`d8662a88286a`][src906] | `c760a35` |
 | Omit rejected reasoning | [#957][pr957] · v1nzzfeat-bit | [`9617eafdd508`][src957] | `c760a35` |
 | Transient HTTP 429 backoff | [#977][pr977] · dancvv | [`95587ea23941`][src977] | `af774f7` |
-| Selective file revert | [#970][pr970] · orhansonmeztr | [`6cc05ba6592a`][src970] | this series |
+| Selective file revert | [#970][pr970] · orhansonmeztr | [`6cc05ba6592a`][src970] | `86f7a4d` |
+| Unsent browser drafts | [#901][pr901] · v1nzzfeat-bit | [`0b62380e0793`][src901] | this series |
+| Post-edit input checkpoints | [#966][pr966] · kaluli123123 | [`3f6518b5353d`][src966] | this series |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
@@ -149,6 +154,10 @@ See [fork maintenance](docs/fork-maintenance.md) for the integration review, def
 [src977]: https://github.com/microsoft/FreeHand/commit/95587ea239410619eef1593952f6cab0aebeb152
 [pr970]: https://github.com/microsoft/FreeHand/pull/970
 [src970]: https://github.com/microsoft/FreeHand/commit/6cc05ba6592a765b58f29c5693f00a4ea9ddb6e8
+[pr901]: https://github.com/microsoft/FreeHand/pull/901
+[src901]: https://github.com/microsoft/FreeHand/commit/0b62380e07935b253ab7c6b54db434b0b7a8308a
+[pr966]: https://github.com/microsoft/FreeHand/pull/966
+[src966]: https://github.com/microsoft/FreeHand/commit/3f6518b5353daf66217d96ab12205ebb1303b4b9
 [pr639]: https://github.com/microsoft/FreeHand/pull/639
 [src639]: https://github.com/microsoft/FreeHand/commit/942911a65b1d07e41904aef389e15155d584f5eb
 [pr748]: https://github.com/microsoft/FreeHand/pull/748

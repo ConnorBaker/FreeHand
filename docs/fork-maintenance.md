@@ -41,6 +41,11 @@ historical, not the current distance from Microsoft.
   This lock coordinates Freehand clients, not arbitrary editors during writes. Check `test_snapshots.py`,
   `test_rewind_preview.py`, `test_gitflow.py` and Chromium `test_web_dialogs.py`.
 
+- **User input** ([#901](https://github.com/microsoft/FreeHand/pull/901), v1nzzfeat-bit; [#966][rollback],
+  kaluli123123): adapt withdrawal and save ordering, not the upstream replacement of rewind or the duplicate
+  message list in metadata. See [queued input](interruption-recovery.md#queued-user-input) for crash windows,
+  duplicate messages, differences from the source revisions and tests.
+
 ### What to verify at the boundaries
 
 - **One execution, one outcome.** Upstream #570 deduplicates replayed stream items before tool dispatch.
@@ -78,9 +83,9 @@ historical, not the current distance from Microsoft.
   durable task identity, explicit renewal policy, and tests for resume, expiry, compaction and interruption.
 - [#611][media] and [#628][audio] change what files can be sent and how media is represented in the prompt and
   transcript. The text preset does not opt into file uploads, new Responses fields or audio handling.
-- [#746][reminders], [#966][rollback] and [#973][cost] overlap existing protections. Keep reminders request-local
-  across providers, keep the validated post-edit tail, and recover journaled spending even before a metadata
-  save. Recheck the progress, history mutation and state recovery tests if replacing these paths.
+- [#746][reminders] and [#973][cost] overlap existing protections. Keep reminders request-local across
+  providers and recover journaled spending even before a metadata save. Recheck the progress, history
+  mutation and state recovery tests if replacing these paths.
 
 [dec-main]: https://github.com/microsoft/FreeHand/commit/c7352958f512fe7b792576c13c24e6e7e1fc2909
 [device]: https://github.com/microsoft/FreeHand/pull/554

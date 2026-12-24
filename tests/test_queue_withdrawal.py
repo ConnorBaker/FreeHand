@@ -26,3 +26,21 @@ def test_withdraw_a_deferred_message_by_id_keeps_its_identical_neighbor(client):
         assert c.deferred == [] and c.waiting == [] and c.queued == []
     finally:
         c.busy = False
+
+
+def test_returned_images_keep_their_names_and_composer_order_even_with_duplicate_text(client, monkeypatch):
+    import base64
+
+    session.set_trust(client.hub.cwd, True)
+    c = client.hub.create(client.hub.cwd)
+    monkeypatch.setattr(c, "turn", lambda text, images: False)
+    c.busy = True
+    for i, mode in enumerate(["queue", "steer", "queue", "steer"]):
+        c.send("same", [(f"{i}.png", b"\x89PNG\r\n\x1a\n" + bytes([i]))], mode=mode)
+    c.agent.queue_message("same")  # Shared output must not be withdrawn, even with the identical text.
+    c.work("start", [])
+    returned, = [e for e in c.buffer if e["type"] == "returned"]
+    assert returned["texts"] == ["same"] * 4
+    assert [(i["name"], base64.b64decode(i["data"])[-1]) for i in returned["images"]] == [
+        (f"{i}.png", i) for i in range(4)]
+    assert c.agent.take_pending() == [("same", [])]

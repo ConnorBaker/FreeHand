@@ -82,6 +82,28 @@ and immediate stop plus foreground/background drains in `test_handoff.py`.
 - `tests/test_recovery.py` uses real process exits with local scripted responses. These are process-crash
   checkpoints, **not** a multi-file transaction, protection from disk loss, or a guarantee against power failure.
 
+## Queued user input
+
+Sources: [#901](https://github.com/microsoft/FreeHand/pull/901) at
+[`0b62380`](https://github.com/microsoft/FreeHand/commit/0b62380e07935b253ab7c6b54db434b0b7a8308a) and
+[#966](https://github.com/microsoft/FreeHand/pull/966) at
+[`3f6518b`](https://github.com/microsoft/FreeHand/commit/3f6518b5353daf66217d96ab12205ebb1303b4b9).
+
+- The browser takes back only unconsumed steers by queue ID, not matching shared shell output. Walk pending
+  entries backwards as in #901 and return attachments with their original names in composer order. Use one
+  stop receipt **or** one draft-return event. The in-memory inbox is not a durable offline queue.
+- Keep #966's save order for edits and context-only appends. The fork records a validated tail boundary,
+  not another copy of attachments. An unresolved edit still blocks destructive history changes. A short-lived
+  `.state/edit-save.json` records the prior and prospective transcript hashes and boundary, so interruption
+  before metadata replacement can be distinguished from a different offline edit.
+- Also checkpoint drained inputs **without** a pending edit. Before transcript replacement a failed save
+  returns the batch to the inbox; after replacement do not also return it as unsent. Transcript, journal
+  and UI events are not one transaction; a crash may precede a visible receipt. A normal failed request
+  keeps the input across reopen. A [declined prompt](usage.md#when-a-provider-declines-a-prompt) instead
+  keeps the unaccepted input in local history rather than including it in later requests.
+- Retest `test_runtime.py`, `test_queue_withdrawal.py`, `test_server.py`, `test_handoff.py` and Chromium
+  `test_web_composer.py`. Live steer acceptance and background completion receipts are separate paths.
+
 ## Completion delivery
 
 A launch is already a valid tool exchange ([#607](https://github.com/microsoft/FreeHand/pull/607), [`575c9bf`][pr607]).

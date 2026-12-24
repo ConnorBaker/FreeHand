@@ -588,7 +588,8 @@ class Controller:
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:
-                entry = self.forget_waiting(text, "steer")
+                entry = (self.forget_waiting(text, "steer", queue_id=data.get("queue_id"))
+                         if data.get("queue_id") != "" else None)
                 pictures = [export.store_image(self.dir, base64.b64decode(p["image_url"].split(",", 1)[1])).name
                             for p in data.get("images", [])]
             self.emit({"type": "user", "text": text, "queued": True,
@@ -668,7 +669,7 @@ class Controller:
                 if mode == "queue":
                     self.deferred.append((text, list(images or [])))
                 else:
-                    self.agent.queue_message(text, [p for p in parts if p])
+                    self.agent.queue_message(text, [p for p in parts if p], queue_id=self.waiting[-1]["id"])
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
             if self.locked_elsewhere():
@@ -695,11 +696,13 @@ class Controller:
         self.worker.start()
         return "started"
 
-    def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
+    def forget_waiting(self, text: str, mode: str, latest: bool = False,
+                       queue_id: str | None = None) -> dict[str, Any] | None:
         """Delivery and withdrawal must not consume an identical message queued in the other mode."""
         indices = range(len(self.waiting) - 1, -1, -1) if latest else range(len(self.waiting))
         entry = next((self.waiting.pop(i) for i in indices
-                      if self.waiting[i]["text"] == text and self.waiting[i]["mode"] == mode), None)
+                      if self.waiting[i]["text"] == text and self.waiting[i]["mode"] == mode
+                      and (not queue_id or self.waiting[i]["id"] == queue_id)), None)
         if entry is not None and text in self.queued:
             self.queued.remove(text)
         return entry
@@ -729,7 +732,9 @@ class Controller:
                 matches = [e for e in self.waiting if e["mode"] == "steer" and e["text"] == text]
                 if matches[-1] is not entry:
                     raise ControlError("Take back the newest matching message first.")
-            if text not in self.queued or not self.agent.unqueue(text):
+            if not entry:
+                entry = next((e for e in reversed(self.waiting) if e["mode"] == "steer" and e["text"] == text), None)
+            if not entry or not self.agent.unqueue(text, entry["id"]):
                 raise ControlError("The model has read it already.")
             removed = self.forget_waiting(text, "steer", latest=True)
             self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
@@ -771,8 +776,8 @@ class Controller:
                 with self.lock:
                     if self.stopping:
                         break
-                    leftovers = self.agent.take_pending(limit=1)
-                    message, parts = leftovers[0] if leftovers else (None, [])
+                    leftovers = self.agent.take_queued(limit=1)
+                    message, parts, queue_id = leftovers[0] if leftovers else (None, [], "")
                     mode = "steer"
                     images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
                     if message is None and self.deferred:
@@ -781,7 +786,8 @@ class Controller:
                         parts = [image_part(data) for _, data in images]
                         parts = [p for p in parts if p]
                     if message:
-                        entry = self.forget_waiting(message, mode)
+                        entry = (self.forget_waiting(message, mode, queue_id=queue_id)
+                                 if mode == "queue" or queue_id else None)
                         self.emit({"type": "user", "text": message, "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
                                    "pics": [p["image_url"] for p in parts], "n": self.asked_count()})
@@ -806,18 +812,11 @@ class Controller:
         # Even a successful turn can be stopped at turn_end before its late steers become
         # another turn. Take both queues under the send lock, exactly once, including images.
         stopped, self._interrupted_event = self._interrupted_event, None
-        pending = self.agent.take_pending()
-        returned = [{"name": "image", "data": p["image_url"].split(",", 1)[1], "url": p["image_url"]}
-                    for _, parts in pending for p in parts]
-        returned.extend({"name": name, "data": base64.b64encode(data).decode("ascii"),
-                         "url": (image_part(data) or {}).get("image_url")}
-                        for _, images in self.deferred for name, data in images)
+        texts, returned = self.return_waiting()
         if stopped is not None:
-            # Shared ! output is not_sent too, but only typed messages go back into the input.
-            stopped.update(not_sent=[text for text, _ in pending + self.deferred],
-                           give_back=list(self.queued), returned_images=returned)
-        elif self.queued:
-            self.emit({"type": "returned", "texts": list(self.queued), "images": returned})
+            stopped.update(not_sent=texts, give_back=texts, returned_images=returned)
+        elif texts:
+            self.emit({"type": "returned", "texts": texts, "images": returned})
         self.queued.clear()
         self.waiting.clear()
         self.deferred.clear()
@@ -827,6 +826,27 @@ class Controller:
         if stopped is not None:
             self.emit({**stopped, "state": state})
         self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+
+    def return_waiting(self) -> tuple[list[str], list[dict[str, Any]]]:
+        # Only withdraw browser steers. The inbox can also contain shared `!` output for the next call.
+        # Match the specific steer ID, not a text duplicate. Deferred messages have their own FIFO.
+        unsent = deque()
+        for entry in reversed(self.waiting):
+            if entry["mode"] == "queue":
+                if not self.deferred:  # Stop already returned the follow-ups.
+                    continue
+                text, files = self.deferred.pop()
+                images = [{"name": name, "data": base64.b64encode(data).decode("ascii"),
+                           "url": (image_part(data) or {}).get("image_url")} for name, data in files]
+            else:
+                text = entry["text"]
+                parts = self.agent.withdraw_pending(text, entry["id"])
+                if parts is None:
+                    continue
+                images = [{"name": im["name"], "data": part["image_url"].split(",", 1)[1], "url": part["image_url"]}
+                          for im, part in zip(entry["images"], parts)]
+            unsent.appendleft((text, images))
+        return [text for text, _ in unsent], [im for _, images in unsent for im in images]
 
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""

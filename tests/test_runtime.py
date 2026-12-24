@@ -867,3 +867,76 @@ def test_rejected_appended_images_keep_the_native_tool_exchange(tmp_path, resume
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("stage", ["before", "after", "normal"])
+def test_queued_input_survives_interrupted_save_and_provisional_edit(tmp_path, monkeypatch, stage):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    agent.start()
+    agent.call_model = lambda: {"output": [say("ok")]}
+    agent.submit("first")
+    (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), say("provisional")]}))
+    image = mod.image_part(b"\x89PNG\r\n\x1a\nqueued")
+    agent.queue_message("queued", [image])
+    delivered = []
+    agent.observer = lambda kind, data: delivered.append(data["text"]) if kind == "delivered" else None
+    replace = mod._osutil.replace
+
+    def fail(src, dst):
+        if any("queued" in str(item) for item in agent.items):
+            if dst.name == ("transcript.json" if stage == "before" else "meta.json"):
+                raise OSError("save failed")
+        replace(src, dst)
+
+    def reject():
+        raise mod.ModelError(401, "unavailable")
+
+    agent.call_model = reject
+    if stage == "normal":
+        assert agent.submit("next", [image])[0] == "error"
+    else:
+        with monkeypatch.context() as patch, pytest.raises(OSError, match="save failed"):
+            patch.setattr(mod._osutil, "replace", fail)
+            agent.submit("next", [image])
+    if stage == "before":
+        assert not delivered and agent.take_pending() == [("queued", [image])]
+        assert "queued" not in str(transcript(h)) and "queued" not in str(agent.items)
+        return
+    assert delivered == ["queued"] and not agent.take_pending()
+    agent = mod.Agent(h)
+    agent.start()
+    assert agent.edited_pending and agent.edit_boundary == 3
+    agent.add_user_context("shared")
+    agent = mod.Agent(h)
+    agent.start()
+    assert agent.edited_pending and agent.edit_boundary == 3
+    sent = []
+
+    def respond():
+        sent.append(list(agent.items))
+        if len(sent) == 1:
+            raise mod.ModelError(400, "invalid history")
+        return {"output": [say("ok")]}
+
+    agent.call_model = respond
+    assert agent.submit("again") == ("replied", "ok")
+    assert len(sent) == 2 and "provisional" in str(sent[0]) and "provisional" not in str(sent[1])
+    for items in [*sent, transcript(h)]:
+        users = [i["content"] for i in items if i.get("role") == "user"]
+        assert [parts[0]["text"] for parts in users] == ["first", "next", "queued", "shared", "again"]
+        assert users[1][1:] == users[2][1:] == [image]
+
+
+def test_a_damaged_edit_checkpoint_cannot_replace_a_valid_offline_edit(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    mod = load_runtime(h)
+    a = mod.Agent(h)
+    a.start()
+    a.add_user_context("before")
+    (a.state_dir / "edit-save.json").write_text("{")
+    edited = [*a.items, say("valid offline edit")]
+    (h / "transcript.json").write_text(json.dumps({"items": edited}))
+    b = mod.Agent(h)
+    assert b.start() and b.items == edited and b.edited_pending and b.edit_boundary == len(edited)
