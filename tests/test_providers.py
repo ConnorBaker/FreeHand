@@ -905,3 +905,72 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
         ("reasoning", None),
         ("message", "rs_org"),
     ]
+
+
+@pytest.mark.parametrize("saved,flags,expected", [
+    ("none", ["check"], "none"),
+    ("medium", ["check"], "high"),
+    ("high", ["--effort", "none", "check"], "none"),
+    ("high", ["--effort", "high", "check", "--effort", "none"], "none"),
+])
+def test_check_uses_configured_or_explicit_effort(saved, flags, expected, monkeypatch, capsys):
+    from freehand import cli
+    monkeypatch.setattr(cli.modelmetadata, "bundled_efforts",
+                        lambda: {"127.0.0.1": {"mistral-medium-3.5": "none high"}})
+    session.save_setting("provider", "openai-chat")
+    session.save_setting("reasoning_effort", saved)
+    monkeypatch.setenv("FREEHAND_TEST_KEY", "test-key")
+    srv = FakeChat([{"tool_calls": [("bash", {"command": "echo freehand-check"})]}, {"content": "ok"}])
+    try:
+        session.save_setting("api_base", srv.url)
+        rc = cli.main(["--provider", "openai-chat", "--api-base", srv.url, "--api-key-env", "FREEHAND_TEST_KEY",
+                       "--model", "mistral-medium-3.5", *flags])
+    finally:
+        srv.close()
+    assert rc == 0
+    assert f"(reasoning effort {expected})" in capsys.readouterr().out
+    assert [request["reasoning_effort"] for request in srv.requests] == [expected, expected]
+
+
+def test_check_rejects_an_unsupported_effort(monkeypatch, capsys):
+    from freehand import cli
+    monkeypatch.setenv("FREEHAND_TEST_KEY", "test-key")
+    monkeypatch.setattr(cli.modelmetadata, "bundled_efforts",
+                        lambda: {"127.0.0.1": {"mistral-medium-3.5": "none high"}})
+    srv = FakeChat([])
+    try:
+        assert cli.main(["check", "--provider", "openai-chat", "--api-base", srv.url, "--api-key-env",
+                         "FREEHAND_TEST_KEY", "--model", "mistral-medium-3.5", "--effort", "low"]) == 2
+    finally:
+        srv.close()
+    assert "takes the reasoning effort none, high" in capsys.readouterr().err
+    assert srv.requests == []
+
+
+@pytest.mark.parametrize("flags", [["check"], ["check", "--model", "gpt-6.3-astra"],
+                                   ["check", "--model", "gpt-6.3-astra", "--effort", "max"],
+                                   ["--model", "gpt-6.3-astra", "--effort", "max", "check"]])
+@pytest.mark.parametrize("meter", [True, False])
+def test_chatgpt_check_uses_the_selected_models_effort(monkeypatch, flags, meter, capsys):
+    from fakes import FakeResponses, call, say
+    from freehand import cli
+    from freehand.runtime import progress
+    if not meter:
+        monkeypatch.setattr(progress, "for_request", lambda agent, provider, items: items)
+    astra = "gpt-6.3-astra"
+    srv = FakeResponses([[call("bash", 1, command="echo freehand-check")], [say("ok")], [say("ok")], [say("done")]])
+    try:
+        monkeypatch.setitem(cli.runtime.DEFAULT_CONFIG, "api_base", srv.url)
+        monkeypatch.setattr(cli.auth.Store, "active", lambda self: {"subject": "tester", "refresh_token": "fake"})
+        monkeypatch.setattr(cli.auth.Store, "access_token", lambda self, *args: "fake")
+        monkeypatch.setattr(cli.auth, "list_models", lambda *args: [{"slug": m} for m in (cli.CHECK_MODEL, astra)])
+        session.save_setting("model", astra)
+        session.save_setting("model_options", {cli.CHECK_MODEL: {"reasoning_effort": "medium"},
+                                               astra: {"reasoning_effort": "max"}})
+        rc = cli.main(["--api-base", srv.url, *flags])
+    finally:
+        srv.close()
+    assert rc == (0 if meter else 1)
+    assert ("✗ developer-role" in capsys.readouterr().out) == (not meter)
+    expected = (astra, "max") if astra in flags else (cli.CHECK_MODEL, "medium")
+    assert [(r["model"], r["reasoning"]["effort"]) for r in srv.requests] == [expected] * 4

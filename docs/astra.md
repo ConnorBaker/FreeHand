@@ -69,3 +69,14 @@ For new calls the built-in estimate uses the published standard API rates (USD p
 for the full request above 272,000 input tokens. The window preference doesn't set that pricing boundary.
 Plan usage is an API equivalent, not a subscription invoice. Other tiers, discounts and retention periods can
 differ. No past calls are repriced and unknown past spending stays unknown.
+
+## Checking the connection
+
+`freehand check --model gpt-6.3-astra --effort max` explicitly tests Astra. This **sends live requests**
+using the configured connection and can incur charges. On the ChatGPT sign-in route plain `freehand check`
+still prefers the diagnostic model `gpt-6.1-sol` when offered. Omitting `--effort` uses the selected model's
+resolved effort. Both `--effort max check` and `check --effort max` are parsed; the model must support it.
+
+The previous check could send `low` for the tool test, `high` for the reasoning round trip and report that
+no developer meter was present in the saved transcript. That was a diagnostic issue, not evidence that a
+regular Astra session ignored `max`. The fork keeps meters on requests, not in editable conversation history.

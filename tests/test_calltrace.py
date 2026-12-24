@@ -202,3 +202,18 @@ def test_takeover_after_another_writer_tore_a_record(tmp_path):
     reader = calltrace.Reader(tmp_path)
     assert n == 3 and all(reader.check(i) for i in (1, 2, 3))
     assert reader.body(1) == body
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "removed", "added"),
+    [("abaca", "a", "baca", ""), ("a", "abaca", "", "baca"), ("aba", "aab", "", "")],
+    ids=["remove-duplicates", "add-duplicates", "reorder"],
+)
+def test_edit_records_net_item_occurrences_in_order(tmp_path, before, after, removed, added):
+    trace = calltrace.Trace(tmp_path)
+    trace.edit(1, "between turns", [{"role": "user", "content": x} for x in before],
+               [{"role": "user", "content": x} for x in after])
+    reader = calltrace.Reader(tmp_path)
+    (edit,) = reader.edits
+    for field, expected in (("removed", removed), ("added", added), ("before", before), ("after", after)):
+        assert [reader.blobs[h]["content"] for h in edit[field]] == list(expected)

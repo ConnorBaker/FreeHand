@@ -46,6 +46,17 @@ historical, not the current distance from Microsoft.
   message list in metadata. See [queued input](interruption-recovery.md#queued-user-input) for crash windows,
   duplicate messages, differences from the source revisions and tests.
 
+- **Trace deltas** ([#494](https://github.com/microsoft/FreeHand/pull/494), feiiiiii5): count unmatched
+  occurrences in order and retain this fork's `before` **and** `after` lists. `abaca` → `a` removes `baca`,
+  not `bc`. Test both directions and reorder-only edits in `test_calltrace.py` and `test_contextlog.py`.
+- **Cache identity** ([#950](https://github.com/microsoft/FreeHand/pull/950), daierenao): normalize compact
+  and hyphenated UUIDs only at the Responses wire boundary. Leave custom keys and stored IDs alone, and send
+  neither affinity field when disabled. See `test_transport.py`.
+- **Check effort** ([#269](https://github.com/microsoft/FreeHand/pull/269), gezerui888): adapt the shared
+  argument destination, validation and model settings. Also pass the resolved effort to the direct round trip
+  and inspect successful traced input, not saved history, for developer meters. `test_providers.py` checks
+  both flag positions and deliberately removes the meter to verify the failure case.
+
 ### What to verify at the boundaries
 
 - **One execution, one outcome.** Upstream #570 deduplicates replayed stream items before tool dispatch.

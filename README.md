@@ -79,7 +79,10 @@ install upstream Freehand, not these changes.
 - **[Context inspection](docs/usage.md#inspecting-context).** See what fills the context with `/context view`
   or review the last change with `/context edits last`. Both are read-only. Freehand validates transcript edits
   and preserves later tool exchanges and messages if the provider rejects an edit. Meters and reminders travel
-  with the request, not the editable transcript.
+  with the request, not the editable transcript. Edit traces count repeated items individually.
+- **[Connection checks](docs/astra.md#checking-the-connection).** `freehand check` uses the selected effort
+  for both the agent run and reasoning round trip. It checks status meters on successful requests. Responses
+  sends one UUID for both prompt caching and session affinity, unless caching is off.
 - **[Queued messages](docs/interruption-recovery.md#queued-user-input).** After a failed or stopped turn,
   the browser restores unsent follow-ups with their image names and order. Once a correction enters the
   conversation, it is saved before delivery is announced, including during a pending transcript edit.
@@ -129,8 +132,11 @@ The links pin the PR heads we used. Local commits refer to the first integration
 | Omit rejected reasoning | [#957][pr957] · v1nzzfeat-bit | [`9617eafdd508`][src957] | `c760a35` |
 | Transient HTTP 429 backoff | [#977][pr977] · dancvv | [`95587ea23941`][src977] | `af774f7` |
 | Selective file revert | [#970][pr970] · orhansonmeztr | [`6cc05ba6592a`][src970] | `86f7a4d` |
-| Unsent browser drafts | [#901][pr901] · v1nzzfeat-bit | [`0b62380e0793`][src901] | this series |
-| Post-edit input checkpoints | [#966][pr966] · kaluli123123 | [`3f6518b5353d`][src966] | this series |
+| Unsent browser drafts | [#901][pr901] · v1nzzfeat-bit | [`0b62380e0793`][src901] | `9a1bd0f` |
+| Post-edit input checkpoints | [#966][pr966] · kaluli123123 | [`3f6518b5353d`][src966] | `9a1bd0f` |
+| Repeated trace entries | [#494][pr494] · feiiiiii5 | [`945a60e3b054`][src494] | this series |
+| Responses cache identity | [#950][pr950] · daierenao | [`f2f10e27cb0e`][src950] | this series |
+| Diagnostic effort | [#269][pr269] · gezerui888 | [`b6785413335a`][src269] | this series |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
 (`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
@@ -158,6 +164,12 @@ See [fork maintenance](docs/fork-maintenance.md) for the integration review, def
 [src901]: https://github.com/microsoft/FreeHand/commit/0b62380e07935b253ab7c6b54db434b0b7a8308a
 [pr966]: https://github.com/microsoft/FreeHand/pull/966
 [src966]: https://github.com/microsoft/FreeHand/commit/3f6518b5353daf66217d96ab12205ebb1303b4b9
+[pr494]: https://github.com/microsoft/FreeHand/pull/494
+[src494]: https://github.com/microsoft/FreeHand/commit/945a60e3b0546036c1cf1f4b60250cf7b47b977d
+[pr950]: https://github.com/microsoft/FreeHand/pull/950
+[src950]: https://github.com/microsoft/FreeHand/commit/f2f10e27cb0e1c7313422bf559e81f88d1e1efb1
+[pr269]: https://github.com/microsoft/FreeHand/pull/269
+[src269]: https://github.com/microsoft/FreeHand/commit/b6785413335af0d5d3cf1c7acb8eec3c5361a5ae
 [pr639]: https://github.com/microsoft/FreeHand/pull/639
 [src639]: https://github.com/microsoft/FreeHand/commit/942911a65b1d07e41904aef389e15155d584f5eb
 [pr748]: https://github.com/microsoft/FreeHand/pull/748
