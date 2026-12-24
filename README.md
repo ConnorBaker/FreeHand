@@ -17,7 +17,7 @@
 
 # Freehand
 
-> **Experimental fork: `experiment/freehand-goals`.** See [changes and sources](#what-this-fork-changes).
+> **Experimental fork: `main` and `experiment/freehand-goals`.** See [changes and sources](#what-this-fork-changes).
 > The paper and benchmark results below describe [upstream Freehand][upstream], not this fork.
 
 <!-- agentopt-series-line:start -->
@@ -92,22 +92,32 @@ not load or sync the copy automatically. To refresh it, review the global file f
 <summary>Where the implementations came from</summary>
 
 These are adaptations of contributor patches to [microsoft/FreeHand][upstream], not just design references.
-The links pin the PR heads we used. The local commit identifies the first integration, before follow-up changes.
+The links pin the PR heads we used. Local commits refer to the first integration in the rebased history.
 
 | Change | Upstream PR and author | Source revision | Local commit |
 | --- | --- | --- | --- |
-| Native transcript validation | [#639][pr639] · vbp1 | [`942911a65b1d`][src639] | `cdb64e5` |
-| Responses context estimate | [#748][pr748] · McHersheys | [`fe6b19507a4e`][src748] | `cdb64e5` |
-| Rollback after a rejected edit | [#604][pr604] · RealThanhNguyxn | [`0dbe247af1d0`][src604] | `e54e4e0` |
-| Named headless agents | [#773][pr773] · barnuri | [`69afcaf20382`][src773] | `2dd0352` |
-| Per-invocation counters only | [#894][pr894] · barnuri | [`9c2eb5e2fadc`][src894] | `2ca64cc` |
-| Terminal and browser goals | [#687][pr687] · alzahrani-khalid | [`d4e7ae9b7121`][src687] | `b9702c3` |
-| Managed background Bash | [#607][pr607] · vbp1 | [`575c9bf73ca1`][src607] | `84a0b33` |
-| Context inspection and diffs | [#309][pr309] · jeffarese | [`ec563a64df44`][src309] | `3b59da2` |
+| Native transcript validation | [#639][pr639] · vbp1 | [`942911a65b1d`][src639] | `c1191cb` |
+| Responses context estimate | [#748][pr748] · McHersheys | [`fe6b19507a4e`][src748] | `c1191cb` |
+| Rollback after a rejected edit | [#604][pr604] · RealThanhNguyxn | [`0dbe247af1d0`][src604] | `307215d` |
+| Named headless agents | [#773][pr773] · barnuri | [`69afcaf20382`][src773] | `bc29d1b` |
+| Per-invocation counters only | [#894][pr894] · barnuri | [`9c2eb5e2fadc`][src894] | `5275e5f` |
+| Terminal and browser goals | [#687][pr687] · alzahrani-khalid | [`d4e7ae9b7121`][src687] | `31fd1f7` |
+| Managed background Bash | [#607][pr607] · vbp1 | [`575c9bf73ca1`][src607] | `3dc565c` |
+| Context inspection and diffs | [#309][pr309] · jeffarese | [`ec563a64df44`][src309] | `bc398c0` |
+| Validate per-model options | [#214][pr214] · Lumea-art | [`e49ed3812f80`][src214] | `128c60b` |
+| Keep explicit windows on refresh | [#573][pr573] · Vadim Ponomarev | [`81afb7b8da1e`][src573] | `08e00fc` |
+| Keep effort on same-model resume | [#975][pr975] · dancvv | [`227d57ecff42`][src975] | `08e00fc` |
+| Alternating trace writers | [#569][pr569] · vam | [`8505f99ed246`][src569] | `9d8ea24` |
+| Truncated trace records | [#347][pr347] · RickyYii | [`b6d429e59f9f`][src347] | `9d8ea24` |
+| Explain skipped summaries | [#948][pr948] · mdsvr | [`ca450db3c106`][src948] | `c760a35` |
+| Detect context overflows | [#817][pr817] · Eric (Mingdong) Tan | [`8719982c50f1`][src817] | `c760a35` |
+| Usage-based window fallback | [#633][pr633] · Thomas F Steeples | [`8587a7d16724`][src633] | `c760a35` |
+| Repair rejected continuations | [#906][pr906] · yophon | [`d8662a88286a`][src906] | `c760a35` |
+| Omit rejected reasoning | [#957][pr957] · v1nzzfeat-bit | [`9617eafdd508`][src957] | `c760a35` |
 
 The initial `goals.py` and `contextlog.py` matched their respective PRs exactly. Local work includes Nix packaging
-(`8eb8d66`), opt-in goal derivation (`4735565`), request-local meters and retries (`d6b7af8`, `85fb57e`), worker
-accounting (`adee946`) and reconstructing edits from older traces (`d64a75a`).
+(`7db8d4b`), opt-in goal derivation (`48ca670`), request-local meters and retries (`c030bf2`, `62f76db`), worker
+accounting (`f4959f5`) and reconstructing edits from older traces (`a14abdf`).
 
 The [recovery guide](docs/interruption-recovery.md#when-updating-freehand) maps the local implementation to
 source revisions and regression tests. We used [#685][pr685], [#587][pr587], [#623][pr623] and [#456][pr456]
@@ -115,11 +125,11 @@ as design references for persistence, [#414][pr414] and [#617][pr617] for shutdo
 We compared [#553][pr553] but did not use its hooks to decide when a save was complete. The guide also credits
 Perdura, Gemini CLI, OpenCode, Ply, Claude Code, Codex and the OpenAI Agents SDK for specific design comparisons.
 Local crash and concurrent-client tests led to the [rewind and provider fixes](tests/test_history_mutations.py)
-(`bab8e41`, `621c175`).
+(`b66a49a`, `1802554`).
 
 </details>
 
-See [fork maintenance](docs/fork-maintenance.md) for the historical size breakdown and how to compare with upstream.
+See [fork maintenance](docs/fork-maintenance.md) for the integration review, deferred PRs and historical comparison.
 
 [upstream]: https://github.com/microsoft/FreeHand
 [pr639]: https://github.com/microsoft/FreeHand/pull/639
@@ -138,6 +148,26 @@ See [fork maintenance](docs/fork-maintenance.md) for the historical size breakdo
 [src607]: https://github.com/microsoft/FreeHand/commit/575c9bf73ca1757f6634e12ded6974e50211b1ea
 [pr309]: https://github.com/microsoft/FreeHand/pull/309
 [src309]: https://github.com/microsoft/FreeHand/commit/ec563a64df44144af9b178041ea1190f254bb4f9
+[pr214]: https://github.com/microsoft/FreeHand/pull/214
+[src214]: https://github.com/microsoft/FreeHand/commit/e49ed3812f80d3940a24ee97298a797d13b097a8
+[pr573]: https://github.com/microsoft/FreeHand/pull/573
+[src573]: https://github.com/microsoft/FreeHand/commit/81afb7b8da1e572e2b991a6a45975b7bfef9bb61
+[pr975]: https://github.com/microsoft/FreeHand/pull/975
+[src975]: https://github.com/microsoft/FreeHand/commit/227d57ecff4259f6d0013f32b1a75120b90125a0
+[pr569]: https://github.com/microsoft/FreeHand/pull/569
+[src569]: https://github.com/microsoft/FreeHand/commit/8505f99ed246409bad0f1eb99cdb297fe020bd89
+[pr347]: https://github.com/microsoft/FreeHand/pull/347
+[src347]: https://github.com/microsoft/FreeHand/commit/b6d429e59f9f585ba641146f69181c6a57407836
+[pr948]: https://github.com/microsoft/FreeHand/pull/948
+[src948]: https://github.com/microsoft/FreeHand/commit/ca450db3c106ef5eb529905900cef0392cc6f4e6
+[pr817]: https://github.com/microsoft/FreeHand/pull/817
+[src817]: https://github.com/microsoft/FreeHand/commit/8719982c50f1bd527d1fc766c54a83cd6abe55ea
+[pr633]: https://github.com/microsoft/FreeHand/pull/633
+[src633]: https://github.com/microsoft/FreeHand/commit/8587a7d1672452647a1a08979c858a47e4337ae5
+[pr906]: https://github.com/microsoft/FreeHand/pull/906
+[src906]: https://github.com/microsoft/FreeHand/commit/d8662a88286a16e3133005fc1931d446321c78ab
+[pr957]: https://github.com/microsoft/FreeHand/pull/957
+[src957]: https://github.com/microsoft/FreeHand/commit/9617eafdd50877412275415a4b45c0f60a862daf
 
 [pr685]: https://github.com/microsoft/FreeHand/pull/685
 [pr587]: https://github.com/microsoft/FreeHand/pull/587

@@ -10,6 +10,66 @@ git rev-list --left-right --count upstream/main...HEAD  # upstream-only, then fo
 
 Check [interruption recovery](interruption-recovery.md#when-updating-freehand) before replacing local changes.
 
+## December 2026 integration review
+
+The fork was rebased onto [Microsoft `c735295`][dec-main]. The 36 non-merge commits through the former
+`51b0487` were replayed in order, ending at `f3739d1`. The one merge brought in an older upstream revision
+and had no separate resolution to preserve. The [README](../README.md#what-this-fork-changes) pins the
+contributor revisions for the original series and the subsequent adaptations. The older comparison below is
+historical, not the current distance from Microsoft.
+
+### What to verify at the boundaries
+
+- **One execution, one outcome.** Upstream #570 deduplicates replayed stream items before tool dispatch.
+  The fork's batch journal handles a *different* failure: a stopped process after dispatch. Neither replaces
+  the other. Check HTTP and WebSocket replay, then stop before and after a tool result (`test_recovery.py`).
+- **Native history.** Keep #400 message phases and #237's ordering of newly appended images after the current
+  tool exchange. On rejection, discard the new image, not the command, result or later user input. Keep the
+  rollback boundary across a restart. Only prune reasoning the provider removed from the accepted input;
+  a later manual edit or a new response with the same ID must survive (`test_runtime.py`, `test_recovery.py`).
+- **Ownership.** #930's platform locks must cover readers that check ownership, worker admission, rewind,
+  provider conversion and the trace writer. A second owner must pick up the latest trace prefix, even after
+  a torn write, without dropping the edit history (`test_worker_stop.py`, `test_calltrace.py`,
+  `test_history_mutations.py`). Windows remains a preview; stopping a process tree there is best effort.
+- **Questions and goals.** #971 adds a tool only to interfaces that accept answers. A blocking question must
+  release on stop or handoff. An asynchronous answer arriving at idle must not disappear into an already
+  drained queue. Reporting a finished goal exposes no tools. Test with `test_user_input.py`, `test_handoff.py`,
+  `test_goals.py` and the browser tests for questions, goals and rewind.
+- **Model settings.** #938 applies options when switching models. Repeating the saved model preserves session
+  effort; a temporary switch must not persist its window on refresh. Discovery must respect explicit limits.
+  Check `test_resume_model_window.py`, `test_context_window.py` and the [profile](astra.md) setup tests.
+- **Accounting.** Use the accepted request for context estimates. A fallback can need real input usage even
+  when threshold summaries are off. Check both the cost cap and the goal token budget between parts of a split
+  summary. On rejection, repair a stale retained attachment or reasoning item without modifying the rollback
+  copy or paying for the summary again (`test_compaction.py`). API estimates do not reprice old sessions.
+
+### Reviewed separately, not enabled
+
+- [#554][device] uses a Codex client registration and backend, not simply a different UI for Freehand login.
+  The [issuer metadata][issuer] reviewed for this update did not advertise a device authorization endpoint.
+  Keep the existing Freehand sign-in and [SSH port forwarding](astra.md#remote-machines) instead of changing
+  the service used for authentication, model discovery and plan usage.
+- [#933][persistent] is not a higher fixed effort or a goal. Its API-key route needs a hosted clock, a 24-hour
+  deadline and [stateless replay][deadline] through tool continuations. Looking up a deadline only in editable
+  history cannot establish the original cutoff after an offline edit. A future opt-in implementation needs
+  durable task identity, explicit renewal policy, and tests for resume, expiry, compaction and interruption.
+- [#611][media] and [#628][audio] change what files can be sent and how media is represented in the prompt and
+  transcript. The text preset does not opt into file uploads, new Responses fields or audio handling.
+- [#746][reminders], [#966][rollback] and [#973][cost] overlap existing protections. Keep reminders request-local
+  across providers, keep the validated post-edit tail, and recover journaled spending even before a metadata
+  save. Recheck the progress, history mutation and state recovery tests if replacing these paths.
+
+[dec-main]: https://github.com/microsoft/FreeHand/commit/c7352958f512fe7b792576c13c24e6e7e1fc2909
+[device]: https://github.com/microsoft/FreeHand/pull/554
+[issuer]: https://auth.openai.com/.well-known/openid-configuration
+[persistent]: https://github.com/microsoft/FreeHand/pull/933
+[deadline]: https://developers.openai.com/api/docs/guides/persistent-reasoning
+[media]: https://github.com/microsoft/FreeHand/pull/611
+[audio]: https://github.com/microsoft/FreeHand/pull/628
+[reminders]: https://github.com/microsoft/FreeHand/pull/746
+[rollback]: https://github.com/microsoft/FreeHand/pull/966
+[cost]: https://github.com/microsoft/FreeHand/pull/973
+
 ## Historical comparison: fork `621c175` and Microsoft `e8dfbed`
 
 From the [common ancestor `d9feaa6`][base] to `621c175`, the fork changed **53 files (+7,250 / −476)**.

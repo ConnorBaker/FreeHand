@@ -1,6 +1,6 @@
-# Interruption recovery on the experimental goals branch
+# Interruption recovery in the Freehand fork
 
-This is a downstream integration guide. Start at `85fb57e` (the pre-recovery fork). The references below are
+This is a downstream integration guide. Start at `62f76db` (the pre-recovery fork). The references below are
 **design references, not dependencies or wholesale cherry-picks**. Compare the linked head with the eventual merge,
 then rerun the indicated regressions before dropping a local change. Upstream numbers refer to microsoft/FreeHand.
 
@@ -8,16 +8,16 @@ then rerun the indicated regressions before dropping a local change. Upstream nu
 
 The links below pin the PR heads examined, not necessarily the commits that land. For each row compare the
 upstream implementation with the local change and run the named tests against the proposed replacement. The
-commit IDs identify the original series on this branch; use the subjects if it has since been rebased.
+commit IDs identify the rebased series; use the subjects after another rebase.
 
 | Local change | Recheck against | What must still work |
 | --- | --- | --- |
-| `22a6f11` ownership and usage | #685, #587, #623 | `test_state_recovery.py`: stale reader, costs and log allocation |
-| `1d4e34f` batch checkpoint | #685, #456 | `test_recovery.py`: process death before and after journal append |
-| `bd3145d` delivery | #607, #687 | `test_recovery.py`: failed POST, cancellation, edits, no replay |
-| `f1f7922` shutdown | #414, #617 | `test_worker_stop.py`: direct signals, nested sessions and worker accounting |
-| `e9f2351` inspection | #751, #687 | `test_goals.py`, `test_web_e2e.py`: local inspection and scoped notices |
-| `ddbe4bf` drain | controller or queue changes | `test_handoff.py`: same-batch cutoff, grace and emergency stop |
+| `a010faa` ownership and usage | #685, #587, #623 | `test_state_recovery.py`: stale reader, costs and log allocation |
+| `998f56a` batch checkpoint | #685, #456 | `test_recovery.py`: process death before and after journal append |
+| `dbc6838` delivery | #607, #687 | `test_recovery.py`: failed POST, cancellation, edits, no replay |
+| `021ca32` shutdown | #414, #617 | `test_worker_stop.py`: direct signals, nested sessions and worker accounting |
+| `63aebcb` inspection | #751, #687 | `test_goals.py`, `test_web_e2e.py`: local inspection and scoped notices |
+| `4a0c890` drain | controller or queue changes | `test_handoff.py`: same-batch cutoff, grace and emergency stop |
 
 For a planned upgrade call `handoff` on the **old** controller if supported, otherwise pause explicitly. Wait for
 ownership to be released. Keep the session directory, including `.state/` and `log/`, together. In the new build
@@ -104,7 +104,7 @@ pages use existing budgeted requests. See `tests/test_recovery.py`, `tests/test_
   a durable inbox insert, operator verification, or proof that a model understood the result. Unlike their explicit
   teardown paths, we retain evidence after cancellation; there is no daemon or database.
 - [#687](https://github.com/microsoft/FreeHand/pull/687) [`d4e7ae9`][pr687] is the goal lineage, not job restoration.
-  Local upgrade probes with `d6b7af8` (before `adee946`) exposed goals with no `worker_scope`. On explicit
+  Upgrade probes with pre-rebase `d6b7af8` (before `adee946`) found goals without `worker_scope`. On explicit
   resume, give those goals a private `recovery_scope` for **future** lead usage and receipt delivery, without
   relabeling session-wide worker totals. Older unscoped records cannot be assigned retroactively. Retest the
   pre-scope crash and receipt cases in `test_recovery.py` alongside `test_worker_usage.py`.
