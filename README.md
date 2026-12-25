@@ -83,6 +83,9 @@ install upstream Freehand, not these changes.
 - **[Connection checks](docs/astra.md#checking-the-connection).** `freehand check` uses the selected effort
   for both the agent run and reasoning round trip. It checks status meters on successful requests. Responses
   sends one UUID for both prompt caching and session affinity, unless caching is off.
+- **[Mistral 5 Flash and Nano](docs/usage.md#mistral-5-flash-and-nano).** Select `low`, `high` or `max` on
+  Mistral's API. Freehand sends that effort, handles streamed thinking and tool calls, and estimates the cost
+  of [cached and uncached input](docs/usage.md#mistral-5-api-prices) across the 1M-token window.
 - **[Queued messages](docs/interruption-recovery.md#queued-user-input).** After a failed or stopped turn,
   the browser restores unsent follow-ups with their image names and order. Once a correction enters the
   conversation, it is saved before delivery is announced, including during a pending transcript edit.
@@ -410,6 +413,7 @@ See [Benchmark runs](docs/benchmarks.md) for setup and configuration.
 | Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |
 | Azure OpenAI, Claude in Microsoft Foundry | `freehand login azure` or `freehand login azure-claude`, with an API key, the resource and the deployment |
 | Google Vertex AI | `pip install 'freehand-ai[vertex]'` and `gcloud auth application-default login`, then `freehand login vertex` (Gemini) or `freehand login vertex-claude`, with the project |
+| [Mistral](docs/usage.md#mistral-5-flash-and-nano) | `freehand login mistral`, then choose the Mistral model |
 | Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
 

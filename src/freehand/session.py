@@ -545,7 +545,8 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
         models = data.get("models") or [
             {"slug": m.get("id"), "display_name": m.get("name") or m.get("display_name"),
              "context_window": (m.get("context_window") or m.get("context_length") or m.get("max_model_len")
-                                or m.get("input_token_limit") or (m.get("top_provider") or {}).get("context_length"))}
+                                or m.get("max_context_length") or m.get("input_token_limit")
+                                or (m.get("top_provider") or {}).get("context_length"))}
             for m in data.get("data") or [] if isinstance(m, dict)
         ]
     with _settings_lock():

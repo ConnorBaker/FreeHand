@@ -860,6 +860,11 @@ _INTERLEAVED_RE = re.compile(
     r"^(?:deepseek-(?:reasoner|r\d|v3\.2|v[4-9]|flash)|kimi-k[2-9]|glm-(?:4\.[5-9]|[5-9])|"
     r"minimax-m[2-9]|qwen[3-9]|qwq)", re.I)
 _MISTRAL_MODELS = ("mistral", "codestral", "devstral", "ministral", "pixtral")
+# Keep the public aliases exact. New models and third-party deployments can have different effort levels.
+MISTRAL_5_FLASH = ("mistral-5-flash", "mistral-5-0-flash")
+MISTRAL_5_NANO = ("mistral-5-nano", "mistral-5-0-nano")
+MISTRAL_5 = MISTRAL_5_FLASH + MISTRAL_5_NANO
+MISTRAL_5_EFFORTS = ("low", "high", "max")
 
 
 def _chat_target(api_base: Any, model: Any) -> tuple[str, str, str]:
@@ -894,6 +899,8 @@ def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     off = eff in ("none", "off")
     if "openrouter.ai" in host:
         return {"reasoning": {"effort": "none" if off else eff}}
+    if slug in MISTRAL_5:
+        return {"reasoning_effort": eff}
     if host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"):
         # Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
         return {"reasoning_effort": "none" if off else eff}
@@ -1002,6 +1009,46 @@ def _chat_mark_anthropic_cache(messages: list[dict[str, Any]]) -> list[dict[str,
     return out
 
 
+def _chat_chunks(deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reassemble Mistral's nested content for the next request, including signatures on closing deltas."""
+    parts: list[dict[str, Any]] = []
+    for delta in deltas:
+        if not isinstance(delta, dict):
+            continue
+        kind = delta.get("type")
+        last = parts[-1] if parts else {}
+        if kind == "text":
+            if last.get("type") != kind:
+                last = {**delta, "text": []}
+                parts.append(last)
+            last["text"].append(delta.get("text") or "")
+        elif kind == "thinking":
+            if last.get("type") != kind or last.get("closed") or last.get("signature"):
+                last = {"type": kind, "thinking": []}
+                parts.append(last)
+            last["thinking"].extend(delta.get("thinking") or [])
+            last.update({k: v for k, v in delta.items() if k != "thinking" and v is not None})
+        else:
+            parts.append(delta)
+    for part in parts:
+        if part.get("type") == "thinking":
+            part["thinking"] = _chat_chunks(part["thinking"])
+        elif part.get("type") == "text":
+            part["text"] = "".join(part["text"])
+    return parts
+
+
+def _strip_chat_thinking(message: dict[str, Any]) -> int:
+    """Mistral stores thinking in assistant content, not a separate reasoning_content field."""
+    parts = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(parts, list):
+        return 0
+    kept = [p for p in parts if not isinstance(p, dict) or p.get("type") != "thinking"]
+    if len(kept) != len(parts):
+        message["content"] = kept or ""
+    return len(parts) - len(kept)
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1047,8 +1094,7 @@ class Chat:
     def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         msg = dict(resp.get("output") or {"role": "assistant", "content": ""})
         if not keep_reasoning:
-            for k in ("reasoning_content", "reasoning", "reasoning_details"):
-                msg.pop(k, None)
+            self.strip_reasoning([msg])
         calls = [{"call_id": c.get("id"), "name": (c.get("function") or {}).get("name"),
                   "arguments": (c.get("function") or {}).get("arguments") or "{}"} for c in msg.get("tool_calls") or []]
         return [msg], calls, _text(msg.get("content"))
@@ -1075,6 +1121,7 @@ class Chat:
     def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
         removed = 0
         for it in items:
+            removed += _strip_chat_thinking(it)
             for key in ("reasoning_content", "reasoning", "reasoning_details"):
                 if key in it:
                     del it[key]
@@ -1139,6 +1186,8 @@ class Chat:
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
                     k: v for k, v in it.items() if k not in ("reasoning_content", "reasoning", "reasoning_details")}
+                if not send_reasoning and not (mistral and cfg.get("send_reasoning", "auto") == "auto"):
+                    _strip_chat_thinking(m)
                 has_reasoning = bool(m.get("reasoning_content") or m.get("reasoning") or m.get("reasoning_details"))
                 if not m.get("content") and not m.get("tool_calls") and not (send_reasoning and has_reasoning):
                     continue                # nothing to send (a cut-off reply); most APIs reject it
@@ -1168,7 +1217,15 @@ class Chat:
             key = "max_completion_tokens" if slug.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")) else "max_tokens"
             body[key] = int(cfg["max_output_tokens"])
         body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
+        direct = host == "api.mistral.ai" and slug in MISTRAL_5
+        if direct and cfg.get("prompt_cache_key", True):
+            # Mistral supports the body hint, not the Responses session_id header. Hits are reported in usage.
+            if key := _session_uuid(getattr(agent, "meta", {}).get("session_id")):
+                body["prompt_cache_key"] = key
         body.update(cfg.get("request_extra") or {})            # explicit user fields always win
+        if direct and body.get("reasoning_effort") not in (None, *MISTRAL_5_EFFORTS):
+            # A resumed or standalone session may have an old setting never sent by previous versions.
+            raise HTTPStatusError(400, f"{slug} takes reasoning_effort {', '.join(MISTRAL_5_EFFORTS)}.")
         return body
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
@@ -1227,12 +1284,15 @@ class Chat:
             "output_tokens_details": {"reasoning_tokens": int(
                 (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
         }
+        if u.get("service_tier") in ("standard", "priority"):
+            out["service_tier"] = u["service_tier"]
         if isinstance(u.get("cost"), (int, float)):
             out["cost_usd"] = float(u["cost"])
         return out
 
     def read_stream(self, lines: Any, agent: Any) -> dict[str, Any]:
         content, reasoning, model, finish = "", "", None, None
+        blocks: list[dict[str, Any]] = []
         reasoning_details: list[dict[str, Any]] = []
         calls: dict[int, dict[str, Any]] = {}
         usage: dict[str, Any] = {}
@@ -1258,17 +1318,29 @@ class Chat:
                 refused = refused or bool(delta.get("refusal"))
                 if delta.get("reasoning_details"):
                     _merge_stream_list(reasoning_details, delta["reasoning_details"])
-                if delta.get("reasoning_content") or delta.get("reasoning"):
-                    piece = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(piece, str):
-                        if not started_reasoning:
-                            started_reasoning = True
-                            agent._on_stream("response.reasoning_summary_part.added", {})
-                        reasoning += piece
-                        agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
-                if delta.get("content"):
-                    content += delta["content"]
-                    agent._on_stream("response.output_text.delta", {"delta": delta["content"]})
+                # Mistral transitions from nested thinking to a mixed list, then to plain answer deltas.
+                # Keep its native assistant content on replay; thinking is not an answer or a progress update.
+                text = delta.get("content")
+                piece = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(piece, str):
+                    reasoning += piece
+                if isinstance(text, list):
+                    if content:
+                        blocks.append({"type": "text", "text": content})
+                        content = ""
+                    blocks.extend(text)
+                    piece = "".join(_text(p.get("thinking")) for p in text
+                                    if isinstance(p, dict) and p.get("type") == "thinking") or piece
+                    text = _text(text)
+                elif isinstance(text, str):
+                    content += text
+                if isinstance(piece, str) and piece:
+                    if not started_reasoning:
+                        started_reasoning = True
+                        agent._on_stream("response.reasoning_summary_part.added", {})
+                    agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
+                if isinstance(text, str) and text:
+                    agent._on_stream("response.output_text.delta", {"delta": text})
                 for tc in delta.get("tool_calls") or []:
                     slot = calls.setdefault(int(tc.get("index", len(calls))),
                                             {"id": None, "type": "function", "function": {"name": "", "arguments": ""}})
@@ -1291,6 +1363,10 @@ class Chat:
         agent._on_stream("response.output_item.done", {})
         agent._on_stream("response.completed", {})
         msg: dict[str, Any] = {"role": "assistant", "content": content or ("" if calls else None)}
+        if blocks:
+            if content:
+                blocks.append({"type": "text", "text": content})
+            msg["content"] = _chat_chunks(blocks)
         if calls:
             msg["tool_calls"] = [calls[i] for i in sorted(calls)]
             for n, c in enumerate(msg["tool_calls"]):

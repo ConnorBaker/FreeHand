@@ -39,6 +39,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -164,6 +165,9 @@ PRICING: dict[str, dict[str, Any]] = {
                    "long_above": 512_000},
     "minimax-m3.1-flash": _per_million(0.15, 0.015, 0.15, 0.60),
     "mistral-large-4": _per_million(0.70, 0.07, 0.70, 2.10),
+    # docs.mistral.ai/inference/pricing (2026-12-25): no published long-context tier; use model-specific cache rates.
+    **{name: _per_million(0.21, 0.025, 0.21, 0.60) for name in _providers.MISTRAL_5_FLASH},
+    **{name: _per_million(0.105, 0.0125, 0.105, 0.30) for name in _providers.MISTRAL_5_NANO},
     "gpt-oss-120b": _per_million(0.15, 0.075, 0.15, 0.60),
     "grok-4.7": {**_per_million(2.00, 0.50, 2.00, 6.00), "long": _per_million(4.00, 1.00, 4.00, 12.00),
                  "long_above": 200_000},
@@ -248,9 +252,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
                 "access token from the Google Cloud sign-in (Vertex AI)",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
-        "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
-                            "every turn of the session to the same prompt cache",
-        "reasoning_effort": "low | medium | high: reasoning effort of every model call",
+        "prompt_cache_key": "send the session ID as a cache hint on Responses and direct Mistral 5 Flash/Nano; "
+                            "Responses also sends it in the session_id header",
+        "reasoning_effort": "reasoning effort for each call, among the levels supported by the model and service",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "goal_progress_interval_s": "seconds of silence between goal reminders (0 suppresses them)",
@@ -1805,10 +1809,20 @@ class Agent:
         rate = self._rates(inp)
         m = self.meta
         reported_cost = u.get("cost_usd")
+        mistral_5 = base_model(priced) in _providers.MISTRAL_5
+        mistral_rates = mistral_5 and not self.cfg.get("pricing_per_token")
+        if mistral_5 and not inp and not out:
+            rate = {}  # A missing usage record is not evidence of a free call.
+        if mistral_rates and isinstance(reported_cost, (int, float)):
+            rate = {}  # A gateway may charge a different price for the same model ID.
         if rate:
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
                     + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
+            # Mistral's enterprise priority tier is billed only when served, never just because it was requested.
+            if (mistral_rates and u.get("service_tier") == "priority"
+                    and urllib.parse.urlparse(str(self.cfg.get("api_base"))).hostname == "api.mistral.ai"):
+                cost *= 1.75
             has_cost = True
         elif isinstance(reported_cost, (int, float)):
             cost = float(reported_cost)

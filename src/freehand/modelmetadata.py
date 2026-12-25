@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 import urllib.parse
 
+from freehand.runtime import providers
+
 LIMITS = ("context_window", "max_output_tokens")
 # Freehand's reasoning effort levels, in order; "none" turns thinking off where a model allows that.
 LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
@@ -152,9 +154,14 @@ def efforts(tables: list[dict[str, dict[str, str]]], api_base: Any, model: str) 
 def bundled_efforts() -> dict[str, dict[str, str]]:
     try:
         data = json.loads(Path(__file__).with_name("model-metadata.json").read_text(encoding="utf-8"))
-        return clean_efforts(data.get("efforts") if isinstance(data, dict) else None)
+        table = clean_efforts(data.get("efforts") if isinstance(data, dict) else None)
     except (OSError, ValueError):
         return {}
+    # These aliases postdate the generated snapshot. Never override a newer service catalog.
+    mistral = table.setdefault("mistral", {})
+    for name in providers.MISTRAL_5:
+        mistral.setdefault(name, " ".join(providers.MISTRAL_5_EFFORTS))
+    return table
 
 
 @lru_cache(maxsize=1)
@@ -163,9 +170,14 @@ def bundled() -> dict[str, dict[str, Any]]:
     try:
         data = json.loads(Path(__file__).with_name("model-metadata.json").read_text(encoding="utf-8"))
         models = data.get("models") if isinstance(data, dict) else None
-        return {name: clean(info) for name, info in models.items()} if isinstance(models, dict) else {}
+        table = {name: clean(info) for name, info in models.items()} if isinstance(models, dict) else {}
     except (OSError, ValueError):
         return {}
+    # Mistral's 1M window includes output. The output limit is a suggestion, not a per-call reservation.
+    for name in providers.MISTRAL_5:
+        table.setdefault(name, {"context_window": 1_048_576, "max_output_tokens": 256_000,
+                                "input_modalities": ["image", "text"], "reasoning": True})
+    return table
 
 
 def lookup(model: str) -> dict[str, Any]:

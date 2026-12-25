@@ -53,6 +53,30 @@ first-party harness scoring higher.
 `~/.freehand/auth.json`, which only your account can read; a key in the environment is passed on to commands.
 Every setting is in [config.md](config.md).
 
+### Mistral 5 Flash and Nano
+
+To keep an existing ChatGPT sign-in and default model, omit `--default`. Save a Mistral API key when
+prompted (or set `MISTRAL_API_KEY`), then start a **new** session on the Mistral connection:
+
+```bash
+freehand login mistral
+freehand --provider openai-chat --api-base https://api.mistral.ai/v1 \
+  --api-key-env MISTRAL_API_KEY --model mistral-5-flash --effort max
+```
+
+Use `mistral-5-nano` for Nano. The versioned IDs `mistral-5-0-flash` and `mistral-5-0-nano` work too.
+Both support `/effort low` for speed, `high` (the default) or `max` for more reasoning. Remove any earlier
+`request_extra.reasoning_effort` workaround if you want the picker and `--effort` to control it. In a
+session saved with an unsupported level, use `/effort high` before sending. To run a **billable** connection
+check instead of starting a session, use `freehand check mistral --model mistral-5-flash --effort max`.
+
+The [Flash](https://docs.mistral.ai/models/mistral-5-flash) and
+[Nano](https://docs.mistral.ai/models/mistral-5-nano) model cards list 1M context and up to 256K output.
+Freehand's offline defaults are 1,048,576 total tokens and a suggested output limit of 256,000. **Input and
+output share that window.** Allow room for the reply, tool definitions and results. A service-reported limit,
+a synced catalog or your own settings may give you a different local window. That changes the context meter
+and when compaction can run, not the [price per token](#mistral-5-api-prices).
+
 ## In a session
 
 The conversation scrolls up: your messages, the model's replies as rendered Markdown, a run of commands as one line
@@ -533,6 +557,31 @@ The cost shown to you and to the model comes from a built-in table of list price
 change prices; when the table is out of date, set `pricing_per_token` in a session's `config.json`. A model the table
 does not know shows no cost rather than a wrong one. With a ChatGPT sign-in the figure is what the tokens would cost
 at API prices, not what you are charged.
+
+### Mistral 5 API prices
+
+[Mistral's standard API pricing](https://docs.mistral.ai/inference/pricing) on 2026-12-25 lists the following
+USD rates per million tokens. **No separate long-context tier is listed** for either model. In particular,
+[Astra's 272,000-input-token price threshold](astra.md) does not apply here.
+
+| Model | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: |
+| Mistral 5 Flash | $0.21 | $0.025 | $0.60 |
+| Mistral 5 Nano | $0.105 | $0.0125 | $0.30 |
+
+You pay for tokens processed per request, not for the configured window. A Flash call with 500,000 input
+and 10,000 output tokens costs about **$0.111** uncached. If 400,000 of those input tokens are cache hits,
+it costs **$0.037**: $0.021 fresh + $0.010 cached + $0.006 output. Nano costs half as much. Thinking tokens
+included in completion usage count once. A higher effort can produce more tokens, not a higher unit price.
+
+Each tool follow-up or new turn can send the history again. On the direct Mistral API, Freehand includes a
+stable `prompt_cache_key` for these models unless disabled in the session's `config.json`. This can help
+[reuse a shared prefix](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching); only
+reported cache hits get the discount. They still occupy context. If an enterprise request is actually
+[served as Priority](https://docs.mistral.ai/inference/priority-tier), the estimate uses 1.75× the standard
+cost after cache discounts. Freehand doesn't request Priority by default. Gateways may price differently;
+for these models a reported charge takes precedence over list rates. Explicit `pricing_per_token` rates
+still override estimates. Check the provider's usage report for actual charges.
 
 ## Steering a running response
 

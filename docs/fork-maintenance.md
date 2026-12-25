@@ -71,6 +71,14 @@ historical, not the current distance from Microsoft.
   Dispose on handoff, deletion, shutdown, session or API change. Check `test_websocket_reuse.py`,
   `test_retry.py`, `test_stream_stall.py`, `test_steering.py`, `test_handoff.py` and `test_server.py`.
 
+- **Mistral 5 Flash and Nano** (fork-only): supplement the offline snapshot for the four direct model IDs;
+  don't refresh unrelated catalog entries. Check the [API rates and examples](usage.md#mistral-5-api-prices)
+  against Mistral's [pricing](https://docs.mistral.ai/inference/pricing) and the supported efforts against
+  the [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview#reasoning-effort) and
+  [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview#reasoning-effort) model cards.
+  Recheck Mistral's [mixed stream and replay format](https://docs.mistral.ai/inference/conversations/reasoning)
+  through a tool round trip and restart (`test_mistral.py`), and the picker in `test_web_model_metadata.py`.
+
 ### What to verify at the boundaries
 
 - **One execution, one outcome.** Upstream #570 deduplicates replayed stream items before tool dispatch.
