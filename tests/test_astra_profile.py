@@ -7,11 +7,14 @@ import sys
 
 import pytest
 
-from freehand import session
-from freehand.runtime import compaction
+from freehand import connections, session, ui
+from freehand.runtime import compaction, providers
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gpt-6.3-astra"
+FLASH, NANO = "mistral-5-flash", "mistral-5-nano"
+ASTRA_BUDGET = {"threshold_tokens": 220000, "reserve_tokens": 32768, "keep_recent_tokens": 50000}
+MISTRAL_BUDGET = {"threshold_tokens": 900000, "reserve_tokens": 65536, "keep_recent_tokens": 150000}
 
 
 def install(*args, status=0):
@@ -30,10 +33,13 @@ def test_preset_requires_no_cache_or_sign_in(isolated_home, tmp_path):
         cfg = session.new_config(tmp_path, interactive=interactive)
         assert (cfg["model"], cfg["context_window"], cfg["reasoning_effort"]) == (MODEL, 272000, "max")
         settings = compaction.settings(cfg)
-        assert settings == dict(enabled=True, threshold_tokens=220000, reserve_tokens=32768, keep_recent_tokens=50000)
+        assert settings == {"enabled": True, **ASTRA_BUDGET}
         assert compaction.threshold(cfg, settings) == 220000
         sol = session.model_changes(cfg, "gpt-6.1-sol")
         assert sol["context_window"] == 500000 and sol["reasoning_effort"] == "high"
+        other = {**cfg, **sol, "model": "gpt-6.1-sol"}
+        assert compaction.settings(other) == {**compaction.DEFAULTS, "enabled": True}
+        assert compaction.threshold(other, compaction.settings(other)) == 500000 - 16384
     assert not (home / "models.json").exists() and not (home / "auth.json").exists()
     assert (home / "AGENTS.md").read_bytes() == (ROOT / "docs/AGENTS.global.md").read_bytes()
     roles = session.agents(tmp_path, project=False)
@@ -69,7 +75,7 @@ def test_merge_leaves_other_models_connections_sessions_and_project_trust_intact
     assert current["model_options"][MODEL]["max_output_tokens"] == 19000
     assert current["model_options"]["other"] == originals["model_options"]["other"]
     assert current["projects"] == originals["projects"] and current["unrelated"] == 43
-    assert current["compaction"]["model_overrides"] == originals["compaction"]["model_overrides"]
+    assert current["compaction"]["model_overrides"]["other/model"] == {"threshold_tokens": 4200}
     if os.name != "nt":
         assert (home / "config.json").stat().st_mode & 0o077 == 0
     assert "up to date" in install()
@@ -130,3 +136,128 @@ def test_profile_then_remote_login_keeps_astra_defaults(isolated_home, tmp_path,
     cfg = session.new_config(tmp_path, interactive=True)
     assert (cfg["model"], cfg["reasoning_effort"], cfg["context_window"]) == (MODEL, "max", 272000)
     assert "up to date" in install()
+
+
+def test_upgrade_removes_only_the_old_profile_budget_and_backs_up_once(isolated_home):
+    original = {"model": MODEL, "model_options": {MODEL: {"context_window": 272000, "reasoning_effort": "max"}},
+                "compaction": {"enabled": True, **ASTRA_BUDGET,
+                               "model_overrides": {"openai-chat/custom": {"threshold_tokens": 8000}}}}
+    session.write_settings(original)
+    before = session.settings_path().read_bytes()
+    preview = install("--dry-run")
+    assert "220000" in preview and "900000" in preview and "mistral-5-flash" in preview
+    assert session.settings_path().read_bytes() == before
+    install()
+    data = session.read_settings()
+    assert data["model"] == MODEL and data["model_options"] == original["model_options"]
+    assert set(data["compaction"]) == {"enabled", "model_overrides"}
+    overrides = data["compaction"]["model_overrides"]
+    assert overrides["openai-responses/" + MODEL] == ASTRA_BUDGET
+    assert overrides["openai-chat/custom"] == {"threshold_tokens": 8000}
+    assert overrides["openai-chat/" + FLASH] == MISTRAL_BUDGET
+    assert "up to date" in install()
+    backup, = isolated_home.glob("astra-backup-*")
+    assert (backup / "config.json").read_bytes() == before
+
+
+def test_matching_numbers_alone_do_not_identify_the_legacy_profile(isolated_home):
+    session.write_settings({"compaction": {"enabled": True, **ASTRA_BUDGET}})
+    install()
+    assert "up to date" in install()
+    fallback = session.read_settings()["compaction"]
+    assert all(fallback[k] == v for k, v in ASTRA_BUDGET.items())
+
+
+def test_saved_mistral_switch_and_return_to_astra_are_scoped_and_offline(isolated_home, tmp_path, monkeypatch):
+    install()
+    data = session.read_settings()
+    active = data["active_connection"]
+    assert data["connections"][active]["config"] == connections.config_of(data)
+    assert set(data["model_options"]) == {MODEL}
+    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: pytest.fail("saved picker contacted provider"))
+    picker = connections.picker_config("mistral", tmp_path)
+    assert ui.models_reply(picker)["models"] == [FLASH, NANO]
+    assert session.read_settings() == data
+    session.set_default_provider(providers.CHAT, session.service_settings("mistral"))
+    assert session.read_settings()["active_connection"] == "mistral"
+    cfg = session.new_config(tmp_path, interactive=True)
+    assert cfg["model"] == FLASH and cfg["api_key_env"] == "MISTRAL_API_KEY" and cfg["auth"] == "api_key"
+    assert cfg["api_base"] == "https://api.mistral.ai/v1" and MODEL not in cfg["model_options"]
+    for model in providers.MISTRAL_5:
+        session.apply_run_overrides(cfg, {"model": model})
+        assert (cfg["context_window"], cfg["reasoning_effort"]) == (1048576, "max")
+        assert compaction.settings(cfg) == {"enabled": True, **MISTRAL_BUDGET}
+        assert compaction.threshold(cfg, compaction.settings(cfg)) == 900000
+    # An explicitly smaller endpoint window still wins over the profile threshold.
+    assert compaction.threshold({**cfg, "context_window": 400000}, compaction.settings(cfg)) == 400000 - 65536
+    session.set_default_provider(providers.RESPONSES, {"auth": "auto"})
+    restored = session.new_config(tmp_path, interactive=True)
+    assert restored["connection_id"] == active and restored["model"] == MODEL
+    assert restored["context_window"] == 272000 and compaction.settings(restored)["threshold_tokens"] == 220000
+    assert restored["api_key_env"] == "OPENAI_API_KEY"
+    assert not (isolated_home / "auth.json").exists() and not (isolated_home / "models.json").exists()
+    assert "up to date" in install()
+
+
+def test_one_off_mistral_cli_uses_saved_defaults_without_making_it_active(isolated_home, tmp_path):
+    install()
+    before = session.settings_path().read_bytes()
+    for model in providers.MISTRAL_5:
+        opts = {"provider": providers.CHAT, **session.service_settings("mistral", model=model)}
+        cfg = session.new_config(tmp_path, interactive=False, overrides=opts)
+        assert cfg["connection_id"] == "mistral"
+        assert cfg["reasoning_effort"] == "max" and cfg["context_window"] == 1048576
+        assert compaction.threshold(cfg, compaction.settings(cfg)) == 900000
+        low = session.new_config(tmp_path, interactive=True, overrides={**opts, "reasoning_effort": "low"})
+        assert low["reasoning_effort"] == "low"
+    assert session.settings_path().read_bytes() == before
+    assert session.new_config(tmp_path, interactive=False)["model"] == MODEL
+
+
+def test_upgrade_respects_custom_budgets_and_merges_an_existing_mistral_connection(isolated_home):
+    config = {"provider": providers.CHAT, **session.service_settings("mistral"),
+              "model_options": {FLASH: {"max_output_tokens": 16000}, "custom": {"reasoning_effort": "low"}}}
+    profile = {"name": "My existing service", "config": config, "models": ["custom", NANO]}
+    custom = {**ASTRA_BUDGET, "threshold_tokens": 160000}
+    session.write_settings({"connections": {"office": profile}, "compaction": {"enabled": True, **custom}})
+    install()
+    data = session.read_settings()
+    assert set(data["connections"]) == {"current", "office"}
+    assert all(data["compaction"][k] == v for k, v in custom.items())
+    updated = data["connections"]["office"]
+    assert updated["name"] == profile["name"] and updated["models"] == ["custom", NANO, FLASH]
+    assert updated["config"]["model"] == config["model"]
+    models = updated["config"]["model_options"]
+    assert models[FLASH] == {"max_output_tokens": 16000, "context_window": 1048576, "reasoning_effort": "max"}
+    assert models["custom"] == config["model_options"]["custom"]
+    assert "up to date" in install()
+
+
+@pytest.mark.parametrize("conflict", ["occupied", "ambiguous", "full"])
+def test_never_repoints_or_guesses_an_existing_connection(isolated_home, conflict):
+    config = {"provider": providers.CHAT, **session.service_settings("mistral")}
+    if conflict == "occupied":
+        saved = {"mistral": {"name": "Other", "config": {**config, "api_base": "https://other.example/v1"}}}
+    elif conflict == "ambiguous":
+        saved = {key: {"name": key, "config": config} for key in ("one", "two")}
+    else:
+        saved = {str(i): {"name": str(i), "config": {}} for i in range(99)}
+    session.write_settings({"connections": saved})
+    before = session.settings_path().read_bytes()
+    assert "connection" in install(status=2).lower()
+    assert session.settings_path().read_bytes() == before and not list(isolated_home.glob("astra-backup-*"))
+    assert not (isolated_home / "AGENTS.md").exists()
+
+
+def test_cli_does_not_guess_a_key_or_inherit_an_ambiguous_override(isolated_home, tmp_path):
+    install()
+    route = {"provider": providers.CHAT, **session.service_settings("mistral", model=FLASH)}
+    for change in ({"api_base": "https://other.example/v1"}, {"api_key_env": "OTHER_KEY"}, {"api_key_env": None}):
+        cfg = session.new_config(tmp_path, interactive=True, overrides={**route, **change})
+        assert cfg["connection_id"] == "current" and cfg["reasoning_effort"] == "high"
+        assert cfg["api_key_env"] == change.get("api_key_env", "MISTRAL_API_KEY")
+    data = session.read_settings()
+    data["connections"]["duplicate"] = data["connections"]["mistral"]
+    session.write_settings(data)
+    cfg = session.new_config(tmp_path, interactive=True, overrides=route)
+    assert cfg["connection_id"] == "current" and cfg["reasoning_effort"] == "high"

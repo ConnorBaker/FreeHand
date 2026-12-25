@@ -99,6 +99,9 @@ historical, not the current distance from Microsoft.
 - **Model settings.** #938 applies options when switching models. Repeating the saved model preserves session
   effort; a temporary switch must not persist its window on refresh. Discovery must respect explicit limits.
   Check `test_resume_model_window.py`, `test_context_window.py` and the [profile](astra.md) setup tests.
+  `test_astra_profile.py` covers migration of the old global budget, one-off Chat routes, aliases, backups
+  and isolation of the active connection. Keep the saved-list switch test in `test_web_model_picker_groups.py`
+  offline and verify that installing twice does not change the profile or create a second backup.
 - **Accounting.** Use the accepted request for context estimates. A fallback can need real input usage even
   when threshold summaries are off. Check both the cost cap and the goal token budget between parts of a split
   summary. On rejection, repair a stale retained attachment or reasoning item without modifying the rollback

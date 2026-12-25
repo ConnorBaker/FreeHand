@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in, local installation of the personal Astra profile. No login, discovery or session changes."""
+"""Opt-in, local installation of the Astra and Mistral profile. No login, discovery or session changes."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "profiles/astra"
 sys.path.insert(0, str(ROOT / "src"))
-from freehand import session
+from freehand import connections, session
 from freehand.runtime import auth, osutil, providers
 
 
@@ -34,6 +34,48 @@ def check_connection(data):
     if (data.get("provider", providers.RESPONSES) != providers.RESPONSES or data.get("gateway")
             or str(data.get("api_base") or auth.RESOURCE).rstrip("/") != auth.RESOURCE):
         raise ValueError("Select the OpenAI Responses connection before installing the Astra profile.")
+
+
+def migrate_budget(data):
+    # Earlier versions of this profile put Astra's three budgets at the root. An overlay alone would
+    # leave them there forever. Don't erase a person's own cross-model fallback or other overrides.
+    previous = {"threshold_tokens": 220000, "reserve_tokens": 32768, "keep_recent_tokens": 50000}
+    compaction = data.get("compaction") or {}
+    astra = (data.get("model_options") or {}).get("gpt-6.3-astra", {})
+    if (data.get("model") == "gpt-6.3-astra" and astra.get("context_window") == 272000
+            and astra.get("reasoning_effort") == "max" and compaction.get("enabled")
+            and "openai-responses/gpt-6.3-astra" not in compaction.get("model_overrides", {})
+            and all(compaction.get(k) == v for k, v in previous.items())):
+        for key in previous:
+            del compaction[key]
+        yield "Move the old global 220000-token budget to Astra only"
+
+
+def add_mistral(profiles, preset):
+    # A connection ID or display name alone is not permission to change the endpoint or key variable.
+    matches = connections.matching_ids(profiles, preset["config"])
+    if len(matches) > 1:
+        raise ValueError("Multiple matching Mistral connections. Choose a single profile before installing.")
+    if not matches:
+        if "mistral" in profiles:
+            raise ValueError("The mistral connection ID is already in use for a different service or credential.")
+        if len(profiles) >= 100:
+            raise ValueError("At most 100 connections may be saved. No room for Mistral.")
+        config = connections.validate(preset["config"])
+        profiles["mistral"] = preset
+        yield f"Add Mistral connection ({config['api_key_env']}; default model {config['model']})"
+        return
+    # Keep an existing name, default model, authentication method and discovery preference.
+    profile = profiles[matches[0]]
+    options = {"model_options": preset["config"]["model_options"]}
+    yield from merge(profile["config"], options, "Mistral.")
+    connections.validate(profile["config"])
+    if profile.get("models"):
+        models = connections.clean_models(profile["models"])
+        missing = [model for model in preset["models"] if model not in models]
+        if missing:
+            profile["models"] = connections.clean_models(models + missing)
+            yield f"Add {', '.join(missing)} to saved Mistral models"
 
 
 def plan(home):
@@ -61,12 +103,20 @@ def plan(home):
         if options is not None and options != data.get("model_options", {}):
             raise ValueError("Reconcile model_options in the active connection and top-level config before installing.")
     preset = session.read_settings_file(PROFILE / "config.json")
-    changes = list(merge(data, preset))
-    if cid:
+    mistral = preset.pop("connections")["mistral"]
+    changes = list(migrate_budget(data))
+    changes.extend(merge(data, preset))
+    # Validate saved profiles and give a flat OpenAI configuration a named home for switching back.
+    named = connections.materialize(data)
+    if not cid:
+        data = named
+        changes.append("Keep the existing OpenAI settings as the active connection")
+    else:
         for key in ("model", "model_options"):
             if active.get(key) != data[key]:
                 active[key] = data[key]
                 changes.append(f"active connection: {key}")
+    changes.extend(add_mistral(data["connections"], mistral))
     for path, source in files.items():
         old = path.read_bytes() if path.exists() else None
         new = source.read_bytes()

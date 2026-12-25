@@ -1,4 +1,8 @@
-# Optional Astra setup for this fork
+# Optional Astra and Mistral setup for this fork
+
+This profile keeps OpenAI Responses with `gpt-6.3-astra` as the default and adds a separate Mistral Chat
+Completions connection for Flash and Nano. It does not change how you sign in to OpenAI. The installer name
+`install-astra-profile` is unchanged.
 
 Installing FreeHand alone does **not** install this profile. From a checkout of
 [ConnorBaker/FreeHand](https://github.com/ConnorBaker/FreeHand), review the
@@ -21,10 +25,17 @@ private directory before running these commands. Do not use the upstream install
 ## What changes
 
 The installer merges only the profile keys into `$FREEHAND_HOME/config.json` (default `~/.freehand/config.json`).
-Select the standard OpenAI Responses connection first. If a named connection is active its model settings
-are updated too. If the saved connection and top-level settings disagree about the service or contain
-conflicting `model_options`, reconcile them before installing. The installer stops rather than discarding
-connection-specific options. Project trust, other connections, other models and compaction overrides are retained.
+Select the standard OpenAI Responses connection first. Its named profile is updated too, or created from
+existing flat settings so you can switch back. Reconcile conflicting service or `model_options` settings in
+the active connection and top-level config before installing. Unrelated models, connections, project trust
+and compaction overrides are retained.
+
+A new **Mistral** connection uses `https://api.mistral.ai/v1`, `MISTRAL_API_KEY` and Flash by default.
+Its saved picker list contains Flash and Nano, so no model discovery is needed. A single existing match
+on provider, endpoint, authentication, key variable and gateway keeps its name, default model and other
+options. The installer extends an existing saved list but leaves automatic discovery alone. It stops on
+ambiguous matches or a conflicting connection ID rather than changing where credentials are sent.
+
 The installer copies the global instructions to `AGENTS.md` and four roles to `agents/` in that home. These
 files are replaced, not concatenated. Roles are instructions for headless sessions, not permission boundaries.
 No automatic sync. It never copies credentials, discovery caches, project paths, transcripts or history.
@@ -34,6 +45,43 @@ Run without concurrent settings edits. Before replacing anything, it saves the o
 files from the printed backup to undo replacements; remove newly created files listed in the preview separately.
 Rerunning with the same settings does not create another backup. Existing sessions keep their own settings.
 
+## Run Mistral without changing the default
+
+With an existing OpenAI sign-in, use `freehand login mistral` **without** `--default` once if you need to
+save a Mistral key. Alternatively, set `MISTRAL_API_KEY` in your environment. Never put the key in the profile.
+For a one-off session, use:
+
+```sh
+freehand --provider openai-chat --api-base https://api.mistral.ai/v1 \
+  --api-key-env MISTRAL_API_KEY --model mistral-5-flash
+```
+
+Substitute `mistral-5-nano` for Nano. With this profile the command uses `max`; add `--effort low` or
+`--effort high` to override it. The explicit route and key variable must uniquely match a saved connection
+with options for the model. This selection is in memory only. In the browser, browsing the Mistral group
+does not change your default, but **picking a model from another connection** on the new-conversation page
+does. Pick Astra under OpenAI again to switch back. Existing sessions stay on their original connections.
+
+## Per-model budgets
+
+| Model | Effort | Local window | Summarize above | Reserve | Keep recent |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `gpt-6.3-astra` | `max` | 272,000 | 220,000 | 32,768 | 50,000 |
+| `mistral-5-flash` | `max` | 1,048,576 | 900,000 | 65,536 | 150,000 |
+| `mistral-5-nano` | `max` | 1,048,576 | 900,000 | 65,536 | 150,000 |
+
+The versioned IDs `mistral-5-0-flash` and `mistral-5-0-nano` have the same settings. The windows and efforts
+are connection-specific `model_options`. [Compaction](config.md#optional-context-compaction) is enabled for
+the profile, but its token budgets are keyed by exact `provider/model` under `compaction.model_overrides`.
+These keys name a protocol, not a hostname. A gateway using the same protocol and exact model ID also gets
+that budget. The trigger is the smaller of the threshold and the session's window minus the reserve.
+Summaries are lossy, cost a model call and retain recent tokens at safe message boundaries.
+
+The old Astra-only preset applied 220k to every model, including ones with much larger windows. The
+installer removes the previous preset's matching global budgets when upgrading. It preserves customized
+fallbacks. Without a custom fallback, other models use their own known window minus Freehand's default
+16,384-token reserve, not Astra's 220k. The installer also sets the dark theme.
+
 ## Why 272k?
 
 `model_options.gpt-6.3-astra` selects `max` fixed reasoning effort and a **local** window of 272,000 tokens,
@@ -42,11 +90,9 @@ cap the size of every request. The [public model page](https://developers.openai
 lists 1,050,000 tokens total and separate long-context prices above 272,000 input tokens. A plan or deployment
 may offer less. Check your connection before raising a budget. No global context-window override is installed.
 
-Use `/context view` to inspect the current context. Reassess around 160–180k or before a large input; retain
-necessary evidence. The preset opts into [lossy automatic summaries](config.md#optional-context-compaction)
-for **all** models. With this window, the trigger is above `min(220000, 272000 - 32768) = 220000` estimated
-tokens. It retains about 50,000 recent tokens at safe boundaries. Summarization uses the model and can cost
-extra. Use `compaction.model_overrides` to vary budgets by provider/model. The preset also selects the dark theme.
+Use `/context view` to inspect the current context. Reassess Astra around 160–180k or before a large input;
+retain necessary evidence. Mistral 5 has [no published long-context price jump](usage.md#mistral-5-api-prices).
+Its 900k trigger leaves room for the next reply and tools; it is a local preference, not a billing boundary.
 
 ## Remote machines
 

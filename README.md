@@ -64,9 +64,10 @@ The [Nix flake](flake.nix)
 uses `uv2nix` and `uv.lock` to keep the Anthropic SDK version this branch needs. The [installers below](#install)
 install upstream Freehand, not these changes.
 
-- **[Optional Astra setup](docs/astra.md).** Preview `nix run .#install-astra-profile -- --dry-run` to see
-  the local 272k window, max effort, rolling summaries, global instructions and four named agent files.
-  Omit `--dry-run` to install them. Existing sessions and sign-ins are not copied or reset.
+- **[Optional Astra and Mistral setup](docs/astra.md).** Preview `nix run .#install-astra-profile -- --dry-run`.
+  Keep Astra as the default and add Flash and Nano at `max`. Rolling summaries start above 220k tokens for
+  Astra and 900k for Mistral 5. Omit `--dry-run` to install the settings, global instructions and four agent
+  roles. The installer leaves existing sessions and sign-ins alone.
 - **[Session goals](docs/usage.md#session-goals).** Start a goal with `/goal OBJECTIVE` in the terminal or browser.
   Set optional step and token limits, or use `/goal --derive OBJECTIVE` to let the model add completion criteria.
   A paused goal stays paused until `/goal resume`. The model reports its own evidence for completion.

@@ -42,6 +42,18 @@ def identity(config: dict) -> tuple:
             config.get("gateway"))
 
 
+def matching_ids(profiles: dict, config: dict) -> list[str]:
+    """Match endpoint, credential variable, authentication and gateway, not the display name or model."""
+    target = identity(config)
+    matches = []
+    for cid, profile in profiles.items():
+        saved = profile.get("config") if isinstance(profile, dict) else None
+        if isinstance(saved, dict) and (saved.get("provider") or providers.RESPONSES) == target[0]:
+            if identity(saved) == target:
+                matches.append(cid)
+    return matches
+
+
 def materialize(settings: dict) -> dict:
     """Migration happens only on an explicit write; merely opening Settings changes no files."""
     data = deepcopy(settings)

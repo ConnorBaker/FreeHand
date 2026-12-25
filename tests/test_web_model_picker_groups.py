@@ -875,3 +875,30 @@ def test_browsing_is_local_and_clicking_keeps_the_same_panel(client, chrome_page
     click_at(page, x, y)
     assert page.eval("!document.querySelector('.pop.models') && document.activeElement === $('input')")
     clean(page)
+
+
+def test_astra_profile_offers_mistral_without_replacing_the_open_session(client, chrome_page, monkeypatch):
+    from test_astra_profile import FLASH, MODEL, NANO, install
+    from freehand import session
+
+    install()
+    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [MODEL])
+    page = chrome_page
+    sid = wb.create(client)
+    start(page, client, sid)
+    new_page(page)
+    assert mp.picker(page) == [MODEL]
+    page.wait_for(f"Boolean({SWITCH})")
+    browse(page, "mistral")
+    page.wait_for(f"{ROWS}.length === 2")
+    assert page.eval(ROWS) == [FLASH, NANO]
+    assert session.read_settings()["active_connection"] == "current"
+    page.eval(f"{option('mistral', NANO)}.click()")
+    page.wait_for(f"pickerConnection() === 'mistral' && modelNow() === {NANO!r}")
+    assert page.eval("effortNow()") == "max"
+    choose_group(page, "current", MODEL)
+    assert page.eval("effortNow()") == "max"
+    assert session.read_settings()["active_connection"] == "current"
+    original = client.hub.controller(sid).agent
+    assert original.cfg["model"] == MODEL and original.meta["model_calls"] == 0
+    clean(page)

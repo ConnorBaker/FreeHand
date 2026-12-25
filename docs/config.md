@@ -100,6 +100,11 @@ object rather than deep-merging it. An empty context window uses the model catal
 the runtime default. ChatGPT sign-in ignores the output-token request limit. Extra request parameters are Chat
 Completions only, not a generic parameter surface for every protocol.
 
+For one-off Chat Completions sessions, explicitly passing `--provider openai-chat`, `--api-base`,
+`--api-key-env` and `--model` uses a uniquely matching saved connection when it has options for that model.
+The endpoint, authentication mode, key variable and gateway must match. No key is inferred from a model
+name, `--effort` still wins, and the saved default does not change.
+
 Catalog values are suggestions, not a guarantee of your endpoint's allowance. When the same model ID has
 conflicting catalog entries, the snapshot uses the smallest reported limit; adjust it to match your service.
 `freehand models --sync` explicitly refreshes local context windows, output limits, capabilities and pricing.
@@ -304,6 +309,10 @@ object to `~/.freehand/config.json` for new sessions:
 | `reserve_tokens` | `16384` | headroom below the model's context window, not the summary's output length |
 | `keep_recent_tokens` | `20000` | recent tokens retained, rounded to safe message boundaries |
 | `model_overrides` | `{}` | token-budget overrides keyed by exact `provider/model` |
+
+A fixed threshold here applies to every model unless overridden. To avoid sharing a fixed budget, leave it
+unset and put thresholds, reserves and recent-token budgets in `model_overrides` instead. The optional
+[Astra and Mistral profile](astra.md#per-model-budgets) shows both protocols and versioned aliases.
 
 When a context window is known, the effective threshold is the smaller of `threshold_tokens` and
 `context_window - reserve_tokens`. Without a known window, set an explicit threshold. The check runs before

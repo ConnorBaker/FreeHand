@@ -640,6 +640,17 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     settings = load_settings()
+    profiles = settings.get("connections")
+    if (overrides and overrides.get("provider") == providers.CHAT and overrides.get("api_base")
+            and overrides.get("api_key_env") and overrides.get("model") and isinstance(profiles, dict)):
+        # An explicitly addressed one-off CLI session can use the matching connection's model options.
+        # Never infer a key from a model name, choose between accounts or persist a change of provider.
+        from freehand import connections
+        ids = connections.matching_ids(profiles, overrides)
+        if len(ids) == 1 and ids[0] != settings.get("active_connection"):
+            options = profiles[ids[0]]["config"].get("model_options")
+            if isinstance(options, dict) and isinstance(options.get(overrides["model"]), dict):
+                connections.activate(settings, ids[0])
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
