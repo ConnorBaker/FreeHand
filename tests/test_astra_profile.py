@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gpt-6.3-astra"
 FLASH, NANO = "mistral-5-flash", "mistral-5-nano"
 ASTRA_BUDGET = {"threshold_tokens": 220000, "reserve_tokens": 32768, "keep_recent_tokens": 50000}
-MISTRAL_BUDGET = {"threshold_tokens": 900000, "reserve_tokens": 65536, "keep_recent_tokens": 150000}
+MISTRAL_BUDGET = {"threshold_tokens": 400000, "reserve_tokens": 65536, "keep_recent_tokens": 150000}
 
 
 def install(*args, status=0):
@@ -145,7 +145,7 @@ def test_upgrade_removes_only_the_old_profile_budget_and_backs_up_once(isolated_
     session.write_settings(original)
     before = session.settings_path().read_bytes()
     preview = install("--dry-run")
-    assert "220000" in preview and "900000" in preview and "mistral-5-flash" in preview
+    assert "220000" in preview and "400000" in preview and "mistral-5-flash" in preview
     assert session.settings_path().read_bytes() == before
     install()
     data = session.read_settings()
@@ -155,6 +155,26 @@ def test_upgrade_removes_only_the_old_profile_budget_and_backs_up_once(isolated_
     assert overrides["openai-responses/" + MODEL] == ASTRA_BUDGET
     assert overrides["openai-chat/custom"] == {"threshold_tokens": 8000}
     assert overrides["openai-chat/" + FLASH] == MISTRAL_BUDGET
+    assert "up to date" in install()
+    backup, = isolated_home.glob("astra-backup-*")
+    assert (backup / "config.json").read_bytes() == before
+
+
+def test_upgrade_to_vibe_threshold_changes_only_mistral_triggers(isolated_home):
+    install()
+    previous = session.read_settings()
+    budgets = previous["compaction"]["model_overrides"]
+    for model in providers.MISTRAL_5:
+        budgets["openai-chat/" + model]["threshold_tokens"] = 900000
+    session.write_settings(previous)
+    before = session.settings_path().read_bytes()
+    preview = install("--dry-run")
+    assert preview.count(".threshold_tokens = 400000") == len(providers.MISTRAL_5)
+    assert session.settings_path().read_bytes() == before
+    install()
+    for model in providers.MISTRAL_5:
+        budgets["openai-chat/" + model]["threshold_tokens"] = 400000
+    assert session.read_settings() == previous
     assert "up to date" in install()
     backup, = isolated_home.glob("astra-backup-*")
     assert (backup / "config.json").read_bytes() == before
@@ -187,7 +207,7 @@ def test_saved_mistral_switch_and_return_to_astra_are_scoped_and_offline(isolate
         session.apply_run_overrides(cfg, {"model": model})
         assert (cfg["context_window"], cfg["reasoning_effort"]) == (1048576, "max")
         assert compaction.settings(cfg) == {"enabled": True, **MISTRAL_BUDGET}
-        assert compaction.threshold(cfg, compaction.settings(cfg)) == 900000
+        assert compaction.threshold(cfg, compaction.settings(cfg)) == 400000
     # An explicitly smaller endpoint window still wins over the profile threshold.
     assert compaction.threshold({**cfg, "context_window": 400000}, compaction.settings(cfg)) == 400000 - 65536
     session.set_default_provider(providers.RESPONSES, {"auth": "auto"})
@@ -207,7 +227,7 @@ def test_one_off_mistral_cli_uses_saved_defaults_without_making_it_active(isolat
         cfg = session.new_config(tmp_path, interactive=False, overrides=opts)
         assert cfg["connection_id"] == "mistral"
         assert cfg["reasoning_effort"] == "max" and cfg["context_window"] == 1048576
-        assert compaction.threshold(cfg, compaction.settings(cfg)) == 900000
+        assert compaction.threshold(cfg, compaction.settings(cfg)) == 400000
         low = session.new_config(tmp_path, interactive=True, overrides={**opts, "reasoning_effort": "low"})
         assert low["reasoning_effort"] == "low"
     assert session.settings_path().read_bytes() == before

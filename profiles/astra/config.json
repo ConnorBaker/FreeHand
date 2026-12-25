@@ -34,22 +34,22 @@
         "keep_recent_tokens": 50000
       },
       "openai-chat/mistral-5-flash": {
-        "threshold_tokens": 900000,
+        "threshold_tokens": 400000,
         "reserve_tokens": 65536,
         "keep_recent_tokens": 150000
       },
       "openai-chat/mistral-5-0-flash": {
-        "threshold_tokens": 900000,
+        "threshold_tokens": 400000,
         "reserve_tokens": 65536,
         "keep_recent_tokens": 150000
       },
       "openai-chat/mistral-5-nano": {
-        "threshold_tokens": 900000,
+        "threshold_tokens": 400000,
         "reserve_tokens": 65536,
         "keep_recent_tokens": 150000
       },
       "openai-chat/mistral-5-0-nano": {
-        "threshold_tokens": 900000,
+        "threshold_tokens": 400000,
         "reserve_tokens": 65536,
         "keep_recent_tokens": 150000
       }

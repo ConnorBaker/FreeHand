@@ -67,8 +67,8 @@ does. Pick Astra under OpenAI again to switch back. Existing sessions stay on th
 | Model | Effort | Local window | Summarize above | Reserve | Keep recent |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `gpt-6.3-astra` | `max` | 272,000 | 220,000 | 32,768 | 50,000 |
-| `mistral-5-flash` | `max` | 1,048,576 | 900,000 | 65,536 | 150,000 |
-| `mistral-5-nano` | `max` | 1,048,576 | 900,000 | 65,536 | 150,000 |
+| `mistral-5-flash` | `max` | 1,048,576 | 400,000 | 65,536 | 150,000 |
+| `mistral-5-nano` | `max` | 1,048,576 | 400,000 | 65,536 | 150,000 |
 
 The versioned IDs `mistral-5-0-flash` and `mistral-5-0-nano` have the same settings. The windows and efforts
 are connection-specific `model_options`. [Compaction](config.md#optional-context-compaction) is enabled for
@@ -91,8 +91,18 @@ lists 1,050,000 tokens total and separate long-context prices above 272,000 inpu
 may offer less. Check your connection before raising a budget. No global context-window override is installed.
 
 Use `/context view` to inspect the current context. Reassess Astra around 160–180k or before a large input;
-retain necessary evidence. Mistral 5 has [no published long-context price jump](usage.md#mistral-5-api-prices).
-Its 900k trigger leaves room for the next reply and tools; it is a local preference, not a billing boundary.
+retain necessary evidence.
+
+## Why 400k for Mistral 5?
+
+On 2026-12-25, Mistral's Vibe Code catalog returned `parameters.auto_compact_threshold = 400000` for both
+Flash and Nano. The profile uses that model-specific value, not Vibe's generic fallback. See the
+[Vibe configuration reference](https://docs.mistral.ai/vibe/code/cli/configuration-reference) and the
+[Vibe source revision][vibe-catalog]. This is a summarization policy, not an API context limit or a
+[pricing threshold](usage.md#mistral-5-api-prices). The reserve and recent-history budgets are Freehand
+profile choices. The installer uses the checked-in values without contacting Mistral.
+
+[vibe-catalog]: https://github.com/mistralai/mistral-vibe/commit/41cad90b80efbb33d2f6f6d23acca4cdef74d737
 
 ## Remote machines
 

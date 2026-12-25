@@ -66,7 +66,7 @@ freehand --provider openai-chat --api-base https://api.mistral.ai/v1 \
 
 Use `mistral-5-nano` for Nano. The versioned IDs `mistral-5-0-flash` and `mistral-5-0-nano` work too.
 Both support `/effort low` for speed, `high` (the service default) or `max` for more reasoning. The optional
-[Astra and Mistral profile](astra.md#per-model-budgets) selects `max` and a 900k compaction threshold for
+[Astra and Mistral profile](astra.md#per-model-budgets) selects `max` and a 400k compaction threshold for
 both. The one-off command above leaves the saved OpenAI default unchanged. Remove any earlier
 `request_extra.reasoning_effort` workaround if you want the picker and `--effort` to control it. In a
 session saved with an unsupported level, use `/effort high` before sending. To run a **billable** connection

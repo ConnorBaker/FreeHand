@@ -78,6 +78,9 @@ historical, not the current distance from Microsoft.
   [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview#reasoning-effort) model cards.
   Recheck Mistral's [mixed stream and replay format](https://docs.mistral.ai/inference/conversations/reasoning)
   through a tool round trip and restart (`test_mistral.py`), and the picker in `test_web_model_metadata.py`.
+  For the [profile thresholds](astra.md#why-400k-for-mistral-5), check `parameters.auto_compact_threshold`
+  in Mistral's `GET /v1/model-catalog?surface=vibe-code` for both IDs and their aliases. Keep that check
+  separate from installation and the offline tests; the generic fallback is not a model-specific value.
 
 ### What to verify at the boundaries
 

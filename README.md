@@ -66,7 +66,7 @@ install upstream Freehand, not these changes.
 
 - **[Optional Astra and Mistral setup](docs/astra.md).** Preview `nix run .#install-astra-profile -- --dry-run`.
   Keep Astra as the default and add Flash and Nano at `max`. Rolling summaries start above 220k tokens for
-  Astra and 900k for Mistral 5. Omit `--dry-run` to install the settings, global instructions and four agent
+  Astra and 400k for Mistral 5. Omit `--dry-run` to install the settings, global instructions and four agent
   roles. The installer leaves existing sessions and sign-ins alone.
 - **[Session goals](docs/usage.md#session-goals).** Start a goal with `/goal OBJECTIVE` in the terminal or browser.
   Set optional step and token limits, or use `/goal --derive OBJECTIVE` to let the model add completion criteria.
