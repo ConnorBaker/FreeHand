@@ -1768,6 +1768,12 @@ function showEvent(ev) {
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
+      // The server can accept and finish a turn before its HTTP acknowledgement reaches this tab.
+      if (!view.replaying && ev.submission && view.sending === ev.submission) {
+        view.sending = false;
+        view.relist = true;
+        loadOverview().catch(() => {});
+      }
       if (!view.replaying) log.querySelector(".welcome")?.remove();
       closeBlocks();
       endGroup();
@@ -1920,6 +1926,12 @@ function showEvent(ev) {
       closeBlocks();
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
+      break;
+    case "job_hold":
+      rollbackCall();
+      closeBlocks();
+      view.workDescription = ev.note;
+      working("background");
       break;
     case "compaction_start":
       closeBlocks();
@@ -2928,6 +2940,7 @@ function setState(state) {
   drawStopping();
   // how long the turn has run, from when it started (the server knows; a page opened mid-turn does not)
   if (busy && state.since) view.turnStart = state.since * 1000;
+  if (busy && state.job_hold) view.workDescription = state.job_hold;
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
   $("crumb").textContent = state ? (state.project === null ? "No project" : baseName(state.project || state.cwd)) : "";
@@ -4764,7 +4777,8 @@ async function send(mode = "steer") {
       return;
     }
   }
-  view.sending = true;
+  const submission = globalThis.crypto?.randomUUID?.() || true;
+  view.sending = submission;
   view.sentAt = Date.now();
   const literal = !input.value.startsWith("/") && /^\/(goal|ps|stop)\b/.test(text);
   const images = view.images, files = view.files;
@@ -4799,8 +4813,9 @@ async function send(mode = "steer") {
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
     if (literal) body.literal = true;
+    if (submission !== true) body.submission = submission;
     const { result, note, objective } = await api(at("message"), body);
-    if (view.session !== sentSession) return;
+    if (view.sending !== submission || view.session !== sentSession) return;
     if (result === "edit_goal") {
       view.sentPics = null;
       putInInput(`/goal edit ${objective}`);
@@ -4829,12 +4844,13 @@ async function send(mode = "steer") {
       view.relist = true;                             // and again once it is on disk: see model_call
     }
   } catch (err) {
+    if (view.sending !== submission) return;
     view.sentPics = null;
     giveBack();
     notice(err.message);
     if (/freehand login/.test(err.message)) connect("chatgpt");
   } finally {
-    view.sending = false;
+    if (view.sending === submission) view.sending = false;
   }
 }
 

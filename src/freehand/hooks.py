@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Callable
 
 from freehand import session
@@ -282,9 +283,47 @@ class StatusLineCommand:
                 self._cond.wait(timeout=min(remaining, 0.5))
 
 
+def _canonical_folder(workdir: str) -> bool:
+    try:
+        path = Path(workdir)
+        return path.is_absolute() and str(path.resolve(strict=True)) == workdir and path.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _hold_jobs() -> dict[tuple[str, str], int]:
+    """Exact opt-ins to wait for running jobs, never commands to execute."""
+    raw = session.load_settings().get("hold_jobs")
+    if not isinstance(raw, list):
+        return {}
+    rules: dict[tuple[str, str], int] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        workdir, command, grace = item.get("workdir"), item.get("command"), item.get("grace_s")
+        if not isinstance(workdir, str) or not isinstance(command, str):
+            continue
+        key = (workdir, command)
+        # A duplicate, even a malformed one, disables that pair in either order.
+        if (key in rules or item.keys() != {"workdir", "command", "grace_s"}
+                or type(grace) is not int or not 1 <= grace <= 3600
+                or not command.strip() or "\0" in command or not _canonical_folder(workdir)):
+            grace = 0
+        rules[key] = grace
+    return rules
+
+
 def attach(agent: Any, session_dir: Path, cwd: Path) -> None:
     """Wire user hooks onto *agent* without making runtime/ depend on hooks.py."""
     sid = session_dir.name
+    hold_jobs = MappingProxyType(_hold_jobs())
+
+    def hold_grace(workdir: str, command: str) -> int:
+        if not isinstance(workdir, str) or not isinstance(command, str):
+            return 0
+        grace = hold_jobs.get((workdir, command), 0)
+        # A directory may have become a symlink since attachment.
+        return grace if grace and _canonical_folder(workdir) else 0
 
     def pre_bash(command: str) -> str | None:
         return run_event("pre_bash", {"session": sid, "cwd": str(cwd), "command": command}, cwd=cwd, blocking=True)
@@ -293,6 +332,7 @@ def attach(agent: Any, session_dir: Path, cwd: Path) -> None:
         run_event("post_bash", {"session": sid, "cwd": str(cwd), "command": command, "exit_code": exit_code,
                                 "duration_s": round(duration_s, 3)}, cwd=cwd, blocking=False)
 
+    agent.hold_grace = hold_grace
     agent.pre_bash_hook = pre_bash
     agent.post_bash_hook = post_bash
     run_event("on_session_start", {"session": sid, "cwd": str(cwd)}, cwd=cwd, blocking=False)

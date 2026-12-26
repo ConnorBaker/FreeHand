@@ -57,6 +57,8 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         return {"kind": "retrying", **label}
     if kind == "compaction_start":
         return {"kind": "compacting", **label}
+    if kind == "job_hold":
+        return {"kind": "job_hold", "label": event["note"]}
     if kind in ("turn_end", "idle", "interrupt"):
         return None
     return was
@@ -236,6 +238,10 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
         elif k == "refusal":
             out.append({"type": "turn_end", "status": "stopped_refusal", "summary": ""})
         elif k == "turn_end":
+            # A classifier entry alone suffices in older journals. Its full receipt supersedes it.
+            if (e["status"] == "stopped_refusal" and out
+                    and out[-1] == {"type": "turn_end", "status": "stopped_refusal", "summary": ""}):
+                out.pop()
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
@@ -343,7 +349,7 @@ class Controller:
                 self.transport_notice = None
             if kind == "text":                        # with its number, for a page that opens between two of them
                 self._said += event["delta"]
-            elif kind == "turn_end":
+            elif kind in ("turn_end", "job_hold"):
                 self._said = ""
             self.seq += 1
             event = {**event, "seq": self.seq}
@@ -382,6 +388,17 @@ class Controller:
                 return None
             with self.lock:
                 said, start, seq = self._said, self._reply_start, self.seq
+                held = self.doing and self.doing["kind"] == "job_hold"
+            # The refusal is durable before the jobs finish. Replaying it now would fold the live
+            # row and duplicate the terminal receipt that the controller still owes this window.
+            if held:
+                rows = page["history"]
+                for i in range(len(rows) - 1, -1, -1):
+                    if rows[i]["type"] == "user" and not rows[i].get("queued"):
+                        break
+                    if rows[i]["type"] == "turn_end" and rows[i]["status"] == "stopped_refusal":
+                        del rows[i]
+                        break
             if said and self._reply_written(start, size):
                 said = ""
             if size == self._journal_size():
@@ -405,9 +422,10 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
+            hold = self.doing["label"] if self.doing and self.doing["kind"] == "job_hold" else None
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
-                "retry": self.retry, "transport_notice": self.transport_notice,
+                "retry": self.retry, "transport_notice": self.transport_notice, "job_hold": hold,
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "image_max_bytes": attachments.budget(cfg),
@@ -578,8 +596,8 @@ class Controller:
                 status, output = questions.receipt(output)
                 ok = bool(status)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
-        elif kind == "goal":
-            self.emit({"type": "goal", **data})
+        elif kind in ("goal", "job_hold"):
+            self.emit({"type": kind, **data})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
@@ -647,7 +665,7 @@ class Controller:
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer", *,
-             goal: str | None = None) -> str:
+             goal: str | None = None, submission: str | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -693,7 +711,9 @@ class Controller:
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count()})
+        # Correlate the live echo only. Never put a browser submission ID in the model input or journal.
+        echo = {"submission": submission} if isinstance(submission, str) and len(submission) == 36 else {}
+        self.emit({"type": "user", "text": text, "images": len(images or []), "n": self.asked_count(), **echo})
         self.worker = threading.Thread(target=self.work, args=(text, images or []),
                                        kwargs={"goal": goal} if goal else {}, name="freehand-turn", daemon=True)
         self.worker.start()

@@ -108,12 +108,15 @@ def begin(directory: Path, meta: dict[str, Any], interactive: bool) -> None:
     if interactive:
         return
     parent = Path(os.environ.get("FREEHAND_SESSION", ""))
-    if parent.parent != directory.parent or _read(directory / "session.json").get("parent_session") != parent.name:
+    if parent.parent != directory.parent:
         return
+    # A resumed worker must obey the current caller's admission cutoff, even when a different
+    # session created it. Only the original parent owns the lifetime and goal accounting.
     operation = os.environ.get(OPERATION_ENV, "")
     if re.fullmatch("[0-9a-f]{32}", operation):
         meta["parent_operation"] = operation
-    if not re.fullmatch("[0-9a-f]{32}", scope):
+    if (_read(directory / "session.json").get("parent_session") != parent.name
+            or not re.fullmatch("[0-9a-f]{32}", scope)):
         return
     by_goal = meta.setdefault("worker_tokens_by_goal", {})
     if isinstance(by_goal, dict):

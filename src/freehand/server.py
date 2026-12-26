@@ -1343,8 +1343,10 @@ class Handler(BaseHTTPRequestHandler):
                     response = c.agent.goal_command(goal, c.busy, c.interrupt)
                     if response is not None:
                         return {"result": "notice", "note": response}
-                    return {"result": c.send(text, images[:IMAGES_MAX], mode=mode, goal=goal)}
-                return {"result": c.send(hub.expand(c, text), images[:IMAGES_MAX], mode=mode)}
+                else:
+                    text = hub.expand(c, text)
+                return {"result": c.send(text, images[:IMAGES_MAX], mode=mode, goal=goal,
+                                         submission=data.get("submission"))}
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

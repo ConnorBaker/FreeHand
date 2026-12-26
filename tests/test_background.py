@@ -392,3 +392,66 @@ def test_goal_limit_cleans_up_managed_work_before_wait(tmp_path):
         assert result["exit_code"] < 0
     finally:
         srv.close()
+
+
+def hold_provider(decline):
+    def refuse(body):
+        decline.wait(15)
+        return [{**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}]
+
+    return FakeResponses([[call("bash", 1, command="touch running; sleep 20", background=True, timeout_s=25)], refuse])
+
+
+def test_terminal_hold_keeps_local_controls_active_and_never_wakes_model(tmp_path):
+    decline = threading.Event()
+    srv = hold_provider(decline)
+    session.save_setting("api_base", srv.url)
+    d = session.create(tmp_path, interactive=True)
+    driver = Driver(d, tmp_path)
+    try:
+        driver.send("start\r")
+        wait_until(lambda: (tmp_path / "running").exists() and len(srv.requests) == 2, what="live job")
+        driver.send("/ps keep t001_c1 12\r")
+        wait_until(lambda: "may finish" in driver.out, what="local opt-in")
+        decline.set()
+        wait_until(lambda: "Waiting only for" in driver.out, what="hold notice")
+        assert driver.app.busy
+        driver.send("/stop t001_c1\r")
+        driver.wait_idle(6)
+        assert not driver.app.busy and len(srv.requests) == 2
+        assert driver.app.agent.meta["status"] == "stopped_refusal"
+        assert "stop requested" in driver.app.agent.job_command("/ps", "")
+        assert "/ps keep" not in json.dumps(transcript(d))
+    finally:
+        decline.set()
+        driver.app.agent.cancel()
+        driver.quit()
+        srv.close()
+
+
+def test_browser_hold_is_visible_stoppable_and_local(tmp_path, page):
+    decline = threading.Event()
+    srv = hold_provider(decline)
+    httpd, hub = web.serve(tmp_path, srv.url, page)
+    try:
+        web.send(page, "start")
+        wait_until(lambda: (tmp_path / "running").exists() and len(srv.requests) == 2, what="live job")
+        web.send(page, "/ps keep t001_c1 12")
+        page.wait_for("$('notice').textContent.includes('may finish') && !view.sending")
+        decline.set()
+        page.wait_for("log.textContent.includes('Waiting only for') && view.state.busy")
+        page.eval("window.__beforeReload = 1; location.reload()")
+        page.wait_for("!window.__beforeReload && typeof view !== 'undefined' && view.state?.busy && "
+                      "Boolean(view.stream) && log.innerText.includes('Waiting only for t001_c1')", timeout=6)
+        assert not page.eval("Boolean(log.querySelector('.receipt.err'))")
+        web.send(page, "/stop t001_c1")
+        page.wait_for("!view.state.busy && !view.sending && "
+                      "log.querySelector('.receipt.err')?.innerText.includes('provider declined')")
+        assert page.eval("log.querySelectorAll('.receipt.err').length") == 1
+        assert hub.controller(page.eval("view.session")).agent.meta["status"] == "stopped_refusal"
+        web.send(page, "/ps")
+        page.wait_for("$('notice').textContent.includes('stop requested') && !view.sending")
+        assert not page.exceptions and len(srv.requests) == 2
+    finally:
+        decline.set()
+        web.stop(httpd, srv)

@@ -68,7 +68,7 @@ COMMAND_GROUPS = [
         "/refresh": "save current model defaults and compaction settings to this session (may enable Fast)",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
-        "/ps": "list running, unreported and recent commands",
+        "/ps": "list jobs; /ps keep ID SECONDS to allow time to finish on a request hold, /ps unkeep ID to revoke",
         "/stop": "stop a background command by ID (/stop t001_c1)",
         "/quit": "leave (Ctrl-D also works)",
     }),
@@ -898,8 +898,10 @@ class Renderer:
             self.call_state = (self.logc.mark() if self.logc is not None else 0, self.printed, self.last_kind,
                                self.in_reply, self.stream_chars)
             self.spinner.start("thinking")
-        elif kind == "background_wait":
+        elif kind in ("background_wait", "job_hold"):
             self.phase = "background"
+            if kind == "job_hold":
+                self.notice(data["note"], "warn")
         elif kind == "retry":
             self.retry(data)
         elif kind == "transport_fallback":
@@ -3778,7 +3780,7 @@ class JsonEvents:
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed", "job_hold"):
             self.emit({"type": kind, **data})
 
     def close_line(self) -> None:
@@ -3924,6 +3926,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             watcher.join(timeout=2)
     renderer.settle()
     renderer.close_line()
+    # A signal can end a hold wait after the refusal has already been recorded. Keep both facts.
+    if signals and status == "stopped_refusal":
+        rc = 128 + signals[0]
     result(status, summary)
     if json_out is not None:
         return rc, ""

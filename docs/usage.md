@@ -156,7 +156,8 @@ sharing.
 | `/vim` | vim keys in the input, or the usual ones again (`editor_mode` in config) |
 | `/mouse` | leave selection and scrolling to the terminal, or take them back (`mouse` in config) |
 | `/export` | save the session as a self-contained web page |
-| `/ps` | list running commands in this client, unreported session work and recent exits |
+| `/ps` | list running commands, hold grace periods, unreported work and recent exits |
+| `/ps keep ID SECONDS`, `/ps unkeep ID` | [set a hold grace period](#finishing-a-job-on-a-request-hold) |
 | `/stop` | request termination of one background command by job ID, e.g. `/stop t001_c1` (see `/ps`) |
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
@@ -298,6 +299,43 @@ A stopped process may have produced useful results; a successful exit does not v
 won't consume it or restart the goal. Session-only interruptions go to the next ordinary request. A crash while
 saving the response can repeat a notice. Historical sessions without operation IDs are not scanned for missing
 notifications: the conversation may have been edited intentionally. See [recovery design and sources](interruption-recovery.md).
+
+### Finishing a job on a request hold
+
+By default, when a provider declines a request, Freehand stops the turn's managed background jobs. To let an
+**independent, already running** job finish, select it **before** the hold in the terminal or browser:
+
+```text
+/ps
+/ps keep t001_c1 300
+```
+
+This allows that job up to five minutes **from the hold**, not from the time you select it. `/ps unkeep t001_c1`
+revokes the selection before a hold. Neither command starts anything. During the wait you can inspect `/ps`
+and use `/stop t001_c1` to stop the job, but you can't add jobs or extend deadlines.
+
+For a recurring command, including in a top-level `freehand -p` run, add a `hold_jobs` entry to your user
+`~/.freehand/config.json` (or `$FREEHAND_HOME/config.json`) and reopen the session:
+
+```json
+{
+  "hold_jobs": [
+    {"workdir": "/home/me/Packages/example", "command": "nix build .#checks --no-link", "grace_s": 300}
+  ]
+}
+```
+
+Use the absolute, canonical working directory and the **entire** command, including whitespace. There is no
+pattern matching or expansion. Duplicate pairs, invalid entries and project or session settings grant no time.
+The duration must be an integer from 1 to 3600 seconds. Commands can still run scripts and start subprocesses;
+choose work that may finish independently, not work that depends on the refused request. This is not a sandbox.
+
+All deadlines run concurrently. The original command timeout still applies. Unselected jobs stop, and a
+conversation-wide stop, exhausted limit or cancellation grants no extra time. The client stays busy until cleanup
+finishes, which can exceed the deadline. Closing the client is not a way to detach jobs. The lead makes no new
+requests, does not retry the declined work, and returns unsent follow-ups. A completed job cannot restart the
+turn. Inspect the exit and log with `/ps` and verify actual effects. A goal stays blocked. See also
+[worker supervision](worker-supervision.md#decide-what-can-continue).
 
 ## What the model is given
 
@@ -490,6 +528,8 @@ Supervision never resubmits a worker.
 If the model starts a background Bash command, `freehand -p` waits for it even after the model replies. Freehand
 sends the result back to the model when the command finishes. It makes no model calls while waiting. If the run
 reaches `max_turns` or `max_cost_usd`, Freehand stops any remaining background commands before exiting.
+On a [request hold](#finishing-a-job-on-a-request-hold), selected jobs may finish without sending results back
+to the model. The invocation still returns a hold, even if every job succeeds.
 
 - `-p -` reads the task from standard input. Standard input is read only when asked for like this.
 - `-c -p TASK` sends TASK as the next message of the most recent session in this directory, and
@@ -511,6 +551,7 @@ With `--json`, stdout carries one JSON object per line instead:
 | `text`, `reasoning` | `delta` | as the reply or a reasoning summary streams |
 | `tool_start` | `name`, `args` | before a tool runs |
 | `tool_end` | `name`, `result` | after it |
+| `job_hold` | `jobs` (job ID to grace seconds), `note` | waiting for selected running jobs after a decline |
 | `context_edit` | counts before and after, `when` | the model (or you) edited the transcript |
 | `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |

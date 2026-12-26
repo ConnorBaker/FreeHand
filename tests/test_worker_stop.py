@@ -297,3 +297,52 @@ def test_worker_cancels_after_launcher_loss_or_terminal_hangup(tmp_path, isolate
     finally:
         (tmp_path / "gate").touch()
         server.close()
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_held_lead_closes_dispatch_for_its_current_worker(tmp_path, isolated_home, resumed):
+    # The current launcher can differ from the original owner recorded for lifetime accounting.
+    gate = "touch ready; until test -e release; do sleep .03; done; touch drained"
+    later = call("bash", 2, command="touch forbidden")
+    child = FakeResponses([[call("bash", 1, command=gate, timeout_s=10), later], [say("unexpected")]])
+    invocation = cli(child.url)
+    if resumed:
+        saved = session.create(tmp_path, interactive=False, overrides={"api_base": child.url, "auth": "none"})
+        invocation = [sys.executable, "-m", "freehand", "--json", "--resume", saved.name, "-p", "test"]
+    cmd = shlex.join(["env", f"PYTHONPATH={SRC}", f"FREEHAND_HOME={isolated_home}", *invocation])
+    release = threading.Event()
+
+    def refuse(_):
+        release.wait(12)
+        return [{**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}]
+
+    lead = FakeResponses([[call("bash", 1, command=cmd, background=True, timeout_s=18)], refuse])
+    parent = session.create(tmp_path, interactive=True, overrides={"api_base": lead.url, "auth": "none"})
+    a = Agent(parent)
+    a.start()
+    waiting = threading.Event()
+    a.observer = lambda kind, _: waiting.set() if kind == "job_hold" else None
+    results = []
+    t = threading.Thread(target=lambda: results.append(a.submit("lead")))
+    t.start()
+    try:
+        wait_until(lambda: (tmp_path / "ready").exists(), timeout=9, what="worker already in a foreground command")
+        assert "8s" in a.job_command("/ps", "keep t001_c1 8")
+        release.set()
+        assert waiting.wait(5)
+        (tmp_path / "release").touch()
+        t.join(10)
+        assert not t.is_alive() and results[0][0] == "stopped_refusal"
+        assert (tmp_path / "drained").exists() and not (tmp_path / "forbidden").exists()
+        assert len(lead.requests) == 2 and len(child.requests) == 1
+        record, = (isolated_home / "supervision").glob("*.json")
+        outcome = json.loads(record.read_bytes())
+        assert outcome["status"] == "interrupted" and outcome["run_usage"]["model_calls"] == 1
+        assert workers.usage(parent, a.meta)["sessions"] == int(not resumed)
+    finally:
+        release.set()
+        (tmp_path / "release").touch()
+        a.cancel()
+        t.join(5)
+        lead.close()
+        child.close()

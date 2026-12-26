@@ -838,6 +838,35 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         stop(httpd, srv)
 
 
+def test_declined_message_can_be_followed_up_before_the_http_acknowledgement(tmp_path, page):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    httpd, hub = serve(tmp_path, srv.url, page)
+    try:
+        # Delay only the acknowledgement, not the stream carrying the actual outcome.
+        page.eval("window.savedApi=api; window.acks=[]; api=async (path, body) => {"
+                  "const result=await savedApi(path, body); if (path.endsWith('/message')) "
+                  "await new Promise(resolve => acks.push(resolve)); return result; }")
+        send(page, "declined submission")
+        page.wait_for(f"{IDLE} && acks.length === 1 && log.innerText.includes('different request here')")
+        assert len(srv.requests) == 1
+        send(page, "different question")
+        _press(page, "Enter", 13)
+        page.wait_for(f"{IDLE} && acks.length === 2 && log.innerText.includes('New answer.')", timeout=5)
+        page.eval("acks[1](); acks[0]()")
+        page.wait_for(f"{IDLE} && !view.sending")
+        assert len(srv.requests) == 2 and "declined submission" not in str(srv.requests[-1])
+        assert "different question" in str(srv.requests[-1]) and not page.exceptions
+        controller = hub.controller(page.eval("view.session"))
+        ids = [e.get("submission") for e in controller.buffer if e["type"] == "user"]
+        assert len(set(ids)) == 2 and all(ids)
+        journal = (controller.dir / "log/journal.jsonl").read_text(encoding="utf-8")
+        assert all(i not in journal and i not in str(srv.requests) for i in ids)
+    finally:
+        stop(httpd, srv)
+
+
 def test_after_a_declined_prompt_the_same_composer_accepts_a_different_question(tmp_path, isolated_home, page):
     from fake_providers import DeclineOnce
 

@@ -216,3 +216,27 @@ def test_idle_handoff_cancels_an_already_started_title_request(setup, monkeypatc
         assert not json.loads((c.dir / "session.json").read_text()).get("title")
     finally:
         release.set()
+
+
+def test_request_hold_returns_queued_and_steered_messages_without_waking(setup, tmp_path):
+    c, server = setup
+    c.agent.hold_grace = lambda cwd, command: 10
+    server.script = [[call("bash", 1, command=GATE, background=True, timeout_s=14)],
+                     [{**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}]]
+    events = []
+    c.listeners.append(events.append)
+    c.send("start")
+    wait_until(lambda: any(e["type"] == "job_hold" for e in events), timeout=6, what="held job")
+    assert c.state()["job_hold"] and not c.opening_history(True)["said"]
+    assert not any(e["type"] == "turn_end" for e in c.opening_history(False)["history"])
+    assert c.send("queued draft", mode="queue") == "queued"
+    assert c.send("steered draft") == "queued"
+    (tmp_path / "release").touch()
+    c.worker.join(6)
+    assert not c.busy and not c.agent.take_pending() and not c.deferred and not c.waiting
+    returned, = [e["texts"] for e in events if e["type"] == "returned"]
+    assert returned == ["queued draft", "steered draft"]
+    assert len(server.requests) == 2 and (tmp_path / "completed").exists()
+    assert c.agent.meta["status"] == "stopped_refusal" and not c.titling
+    receipt, = [e for e in c.opening_history(True)["history"] if e["type"] == "turn_end"]
+    assert receipt["status"] == "stopped_refusal" and receipt["summary"] and not c.state()["job_hold"]
