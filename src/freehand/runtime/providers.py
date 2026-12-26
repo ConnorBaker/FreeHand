@@ -40,10 +40,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles, osutil as _osutil, progress
+    from . import auth as _auth, flash, imagefiles, osutil as _osutil, progress
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    import flash  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import progress  # noqa: E402
@@ -1175,14 +1176,26 @@ class Chat:
         return [{**m, "content": [part(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
                 for m in items]
 
+    @staticmethod
+    def replay(cfg: dict[str, Any], items: list[dict[str, Any]]) -> flash.Replay:
+        extra = cfg.get("request_extra") or {}
+        model = extra.get("model", deployment(cfg.get("model"), cfg.get("accounts")))
+        if "messages" not in extra and _chat_target(None, model)[2] in MISTRAL_5_FLASH:
+            return flash.project(items)
+        return flash.Replay(items)
+
     def body(self, agent: Any) -> dict[str, Any]:
+        return self._request(agent)[0]
+
+    def _request(self, agent: Any) -> tuple[dict[str, Any], flash.Replay]:
         cfg = agent.cfg
         host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(request_items(agent, self)):
+        replay = self.replay(cfg, imagefiles.outgoing(agent, self.name))
+        for it in self.normalize_parts(progress.for_request(agent, self, replay.items)):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1227,7 +1240,7 @@ class Chat:
         if direct and body.get("reasoning_effort") not in (None, *MISTRAL_5_EFFORTS):
             # A resumed or standalone session may have an old setting never sent by previous versions.
             raise HTTPStatusError(400, f"{slug} takes reasoning_effort {', '.join(MISTRAL_5_EFFORTS)}.")
-        return body
+        return body, replay
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         if not agent.cfg.get("api_base"):
@@ -1239,15 +1252,21 @@ class Chat:
         if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
-        body = self.body(agent)
-        agent.sending(body, "messages")
+
+        def prepare() -> dict[str, Any]:
+            body, replay = self._request(agent)
+            agent.sending(body, "messages")
+            if replay.collapsed or replay.retained:
+                _trace_note(agent, "flash_replay", collapsed=replay.collapsed, retained=replay.retained)
+            return body
+
+        body = prepare()
         try:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
         except HTTPStatusError as exc:
             if exc.status == 400 and "stream_options" in exc.body and body.get("stream_options"):
                 agent._no_stream_options = True
-                body = self.body(agent)
-                agent.sending(body, "messages")
+                body = prepare()
                 out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
             else:
                 raise

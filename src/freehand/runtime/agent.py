@@ -1928,6 +1928,8 @@ class Agent:
                     raise ValueError(stop)
                 if self.active_goal and (limit_reached := self.active_goal.token_limit()):
                     raise ValueError(limit_reached[1])
+                # Summarize the same view Flash receives, but keep the archive and recent tail in native form.
+                messages = _compaction.request_history(self, messages)
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
@@ -1974,7 +1976,9 @@ class Agent:
             self.provider.strip_reasoning(kept)
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
-        if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
+        # A cut between repeated batches can remove many native items without shortening the actual input.
+        size_before = _compaction.estimate(_compaction.request_history(self, original))
+        if not summary or _compaction.estimate(_compaction.request_history(self, replacement)) >= size_before:
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
         # A concurrent transcript edit must win over the summary of the old version.

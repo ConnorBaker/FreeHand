@@ -132,20 +132,29 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def request_history(agent: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if agent.provider.name == "openai-chat":
+        return agent.provider.replay(agent.cfg, items).items
+    return items
+
+
 def usage_checkpoint(agent: Any) -> dict[str, Any]:
-    return {"count": len(agent.items), "prefix": fingerprint(agent.items),
+    items = request_history(agent, agent.items)
+    return {"count": len(items), "prefix": fingerprint(items),
             "request": fingerprint([agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])}
 
 
 def context_tokens(agent: Any) -> int:
+    # Reported usage covers what went out, not redundant Flash exchanges kept only on disk.
+    items = request_history(agent, agent.items)
     baseline = agent.meta.get("compaction_usage") or {}
     count = baseline.get("count", 0)
-    if (baseline.get("tokens", 0) > 0 and count <= len(agent.items)
-            and baseline.get("prefix") == fingerprint(agent.items[:count])
+    if (baseline.get("tokens", 0) > 0 and count <= len(items)
+            and baseline.get("prefix") == fingerprint(items[:count])
             and baseline.get("request") == fingerprint(
                 [agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])):
-        return baseline["tokens"] + estimate(agent.items[count:])
-    return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
+        return baseline["tokens"] + estimate(items[count:])
+    return estimate(agent.prompt) + estimate(agent.tools) + estimate(items)
 
 
 def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
