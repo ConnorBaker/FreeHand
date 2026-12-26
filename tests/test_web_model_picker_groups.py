@@ -895,7 +895,7 @@ def test_astra_profile_offers_mistral_without_replacing_the_open_session(client,
     assert session.read_settings()["active_connection"] == "current"
     page.eval(f"{option('mistral', NANO)}.click()")
     page.wait_for(f"pickerConnection() === 'mistral' && modelNow() === {NANO!r}")
-    assert page.eval("effortNow()") == "high"
+    assert page.eval("effortNow()") == "max"
     choose_group(page, "current", MODEL)
     assert page.eval("effortNow()") == "max"
     assert session.read_settings()["active_connection"] == "current"

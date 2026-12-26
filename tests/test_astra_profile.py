@@ -167,24 +167,24 @@ def test_upgrade_removes_only_the_old_profile_budget_and_backs_up_once(isolated_
     assert (backup / "config.json").read_bytes() == before
 
 
-def test_upgrade_to_vibe_settings_changes_only_mistral_defaults(isolated_home):
+def test_upgrade_restores_max_mistral_default_and_vibe_threshold(isolated_home):
     install()
     previous = session.read_settings()
     budgets = previous["compaction"]["model_overrides"]
     options = previous["connections"]["mistral"]["config"]["model_options"]
     for model in providers.MISTRAL_5:
         budgets["openai-chat/" + model]["threshold_tokens"] = 900000
-        options[model]["reasoning_effort"] = "max"
+        options[model]["reasoning_effort"] = "high"
     session.write_settings(previous)
     before = session.settings_path().read_bytes()
     preview = install("--dry-run")
     assert preview.count(".threshold_tokens = 400000") == len(providers.MISTRAL_5)
-    assert preview.count(".reasoning_effort = high") == len(providers.MISTRAL_5)
+    assert preview.count(".reasoning_effort = max") == len(providers.MISTRAL_5)
     assert session.settings_path().read_bytes() == before
     install()
     for model in providers.MISTRAL_5:
         budgets["openai-chat/" + model]["threshold_tokens"] = 400000
-        options[model]["reasoning_effort"] = "high"
+        options[model]["reasoning_effort"] = "max"
     assert session.read_settings() == previous
     assert "up to date" in install()
     backup, = isolated_home.glob("astra-backup-*")
@@ -216,7 +216,7 @@ def test_saved_mistral_switch_and_return_to_astra_are_scoped_and_offline(isolate
     assert cfg["api_base"] == "https://api.mistral.ai/v1" and MODEL not in cfg["model_options"]
     for model in providers.MISTRAL_5:
         session.apply_run_overrides(cfg, {"model": model})
-        assert (cfg["context_window"], cfg["reasoning_effort"]) == (1048576, "high")
+        assert (cfg["context_window"], cfg["reasoning_effort"]) == (1048576, "max")
         assert session.model_efforts(cfg) == ["low", "high", "max"]
         metadata = session.model_metadata(model)
         assert metadata["max_output_tokens"] == 256000 and set(metadata["input_modalities"]) == {"image", "text"}
@@ -241,7 +241,7 @@ def test_one_off_mistral_cli_uses_saved_defaults_without_making_it_active(isolat
         opts = {"provider": providers.CHAT, **session.service_settings("mistral", model=model)}
         cfg = session.new_config(tmp_path, interactive=False, overrides=opts)
         assert cfg["connection_id"] == "mistral"
-        assert cfg["reasoning_effort"] == "high" and cfg["context_window"] == 1048576
+        assert cfg["reasoning_effort"] == "max" and cfg["context_window"] == 1048576
         assert compaction.threshold(cfg, compaction.settings(cfg)) == 400000
         low = session.new_config(tmp_path, interactive=True, overrides={**opts, "reasoning_effort": "low"})
         assert low["reasoning_effort"] == "low"
@@ -263,7 +263,7 @@ def test_upgrade_respects_custom_budgets_and_merges_an_existing_mistral_connecti
     assert updated["name"] == profile["name"] and updated["models"] == ["custom", NANO, FLASH]
     assert updated["config"]["model"] == config["model"]
     models = updated["config"]["model_options"]
-    assert models[FLASH] == {"max_output_tokens": 16000, "context_window": 1048576, "reasoning_effort": "high"}
+    assert models[FLASH] == {"max_output_tokens": 16000, "context_window": 1048576, "reasoning_effort": "max"}
     assert models["custom"] == config["model_options"]["custom"]
     assert "up to date" in install()
 
