@@ -775,6 +775,8 @@ def test_refused_summary_ends_the_turn_and_accounts_without_replacing_history(tm
     assert not a.meta["tool_calls"] and a.meta["model_calls"] == 1 and "conversation_stop" not in a.meta
     assert a.meta["last_context_tokens"] == 5000 and a.meta["input_tokens"] == 100 and a.meta["output_tokens"] == 20
     assert [data["error"] for kind, data in events if kind == "compaction_failed"] == [note]
+    stop, = (e["provider_stop"] for e in mod._recovery.records(a.recovery.journal, 0) if e["kind"] == "turn_end")
+    assert stop["phase"] == "compaction" and stop["scope"] == "request"
 
 
 @pytest.mark.parametrize("signal,status", [
@@ -804,3 +806,29 @@ def test_only_terminal_summary_errors_prevent_the_normal_request(tmp_path, signa
         assert result[0] == status and seen == [True]
     else:
         assert result == ("replied", "done") and seen == [True, False]
+
+
+@pytest.mark.parametrize("broken", ["model_call", "refusal", "compaction_failed", "trace"])
+def test_logging_errors_cannot_turn_a_refused_summary_into_a_followup(tmp_path, monkeypatch, broken):
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}
+    server = FakeResponses([[refusal], [say("unexpected followup")]])
+    try:
+        a, mod = agent(tmp_path, server.url)
+        record = a.journal
+
+        def journal(kind, **fields):
+            if kind == broken:
+                raise OSError("synthetic journal failure")
+            record(kind, **fields)
+
+        def no_trace(*args, **kwargs):
+            raise OSError("synthetic trace failure")
+
+        monkeypatch.setattr(a, "journal", journal)
+        if broken == "trace":
+            monkeypatch.setattr(a.trace, "response", no_trace)
+        assert a.submit("question")[0] == "stopped_refusal"
+        assert mod.Agent(a.h).run() == 1 and len(server.requests) == 1
+        assert a.meta["model_calls"] == 1 and a.last_stop["phase"] == "compaction"
+    finally:
+        server.close()

@@ -210,6 +210,41 @@ and journal identify them. It does not guess when those records disagree or an e
 For a headless request-only refusal, `-p` with `--resume SESSION` can likewise continue with a
 different question. Local files, including the original `task.md`, are not redacted.
 
+### Reviewing a provider stop
+
+```sh
+freehand trace SESSION --stops             # latest stop, jobs and linked workers; lists earlier stop turns
+freehand trace SESSION --stops --turn N    # select an earlier local turn, not an API request number
+freehand trace SESSION --support --turn N  # print a draft for review (omit --turn for the latest)
+```
+
+Both views are local and read-only, even if call tracing is unavailable. They do not upload anything, contact
+an API, resume a turn, acknowledge receipts, or spend allowance. A unique session ID prefix is enough. Do **not**
+send the ordinary `trace --request` output: it contains the actual request, not a redacted report.
+
+`--stops` starts with the lead's stop. It shows managed jobs and direct workers launched during that submission,
+including receipts written after the stop. Rerun it after cleanup to see late exits. A journal or trace warning means
+diagnostic logging is incomplete, not that the refusal was reversed. Workers are matched by parent
+session, operation and, where recorded, invocation. Older operation-only links are labeled. A later invocation
+of the same worker never replaces the original. A refusal hold alone does not prove a new provider decision.
+Missing or incomplete receipts are unknown. Verify partial effects; a successful process exit is not proof of task
+completion. Use `/ps` and `/goal` to inspect outstanding work before sending a different permitted request.
+
+New `turn_end` refusal receipts in `log/journal.jsonl` include a small `provider_stop` object. It records the running
+runtime fingerprint, interface, provider, phase, scope and available transport evidence at the time of the stop.
+A failed WebSocket upgrade has its own HTTP status and optional request ID. A later socket event does **not**
+inherit either. An HTTP 200 stream may still contain a refusal. A response ID is not a request ID. Unrecognized,
+ambiguous or unavailable fields (including older receipts and private model aliases) are shown as `unknown`;
+the report never guesses from the error text, installed package, or current session configuration.
+
+`--support` prints just one draft to standard output. It omits prompts, error text, activity, paths, local IDs,
+runtime hashes and authentication data. Review the provider identifiers, add a brief redacted task description
+and only safe error wording, and use your provider's support channel if appropriate. For OpenAI, see
+[reporting a suspected mistake](https://help.openai.com/en/articles/20001326) and
+[contacting Support](https://help.openai.com/en/articles/6614161). Keep related examples in one case. A draft
+is not a submission, a finding of error, or an appeal. The original journal, output and traces remain private
+and can contain sensitive details.
+
 ### Inspecting context
 
 `/context view` shows the current transcript by item type and estimated token share. For example, if a long

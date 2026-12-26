@@ -10,7 +10,7 @@ import pytest
 
 from fake_providers import _Server
 from fakes import FakeResponses, call, make_session, meta, say, send_sse, stream_events, transcript
-from freehand import export, session
+from freehand import export, session, stops
 from freehand.runtime import pylaunch
 from freehand.runtime.agent import Agent, SessionBusy
 from repl_driver import wait_until
@@ -89,6 +89,7 @@ def test_hold_preserves_running_jobs_without_setup_and_delivers_receipts_once(tm
     assert notices and not results and len(server.requests) == 2
     assert meta(a.h)["status"] == "stopped_refusal"
     assert set(notices[0]["jobs"]) == {"t001_c1", "t001_c2", "t001_c3"}
+    assert stops.report(a.h).count("pending/unknown") == 3
     assert all(key in a.job_command("/ps", "") for key in notices[0]["jobs"])
     assert a.job_command("/stop", "t001_c2").startswith("Stopping")
     (tmp_path / "work/c.release").touch()
@@ -104,6 +105,10 @@ def test_hold_preserves_running_jobs_without_setup_and_delivers_receipts_once(tm
     assert receipts["t001_c1"]["exit_code"] == 0 and receipts["t001_c2"]["stop_requested"]
     assert receipts["t001_c3"]["exit_code"] == 0 and (tmp_path / "work/c.done").read_text() == "x"
     assert len(receipts) == 3 and not a.background_jobs() and not a._finished
+    local = stops.report(a.h)
+    assert local.count("receipt after stop") == 3 and local.count("completed (exit 0)") == 2
+    assert "interrupted" in local and "pending/unknown" not in local
+    assert all(e["operation"] in local for e in receipts.values())
     assert Agent(a.h).run() == 1 and len(server.requests) == 2
     other = Agent(a.h)
     other.start()
@@ -288,6 +293,7 @@ def test_unknown_receipt_is_not_assumed_successful_or_replayed(tmp_path, launch,
     other = Agent(a.h)
     other.start()
     assert "t001_c1: outcome unknown" in other.job_command("/ps", "")
+    assert "pending/unknown" in stops.report(a.h)
     assert len(server.requests) == 2 and other.submit("independent question")[0] == "replied"
     assert "t001_c1: outcome unknown" in json.dumps(server.requests[2])
     assert (tmp_path / "work/a.done").read_text() == "x"

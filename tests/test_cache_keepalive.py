@@ -168,6 +168,11 @@ def test_terminal_refresh_preserves_the_running_receipt_but_stops_the_batch(tmp_
         srv.close()
     assert len(srv.keepalives) == len(srv.requests) == 1
     assert meta(h)["status"] == expected and meta(h)["tool_calls"] == 1
+    if expected == "stopped_refusal":
+        event, = journal(h, "turn_end")
+        stop = event["provider_stop"]
+        assert stop["phase"] == "cache_refresh" and stop["request_id"] is None
+        assert stop["http_status"] == (403 if signal != "refusal" else None)
     assert bool(meta(h).get("conversation_stop")) == (signal == "misalignment_policy_violation")
     assert meta(h).get("cache_keepalives", 0) == int(signal == "refusal")
     assert not (tmp_path / "work/unexpected").exists() and not a.provider.open_calls(transcript(h))
@@ -193,6 +198,8 @@ def test_refresh_refusal_closes_child_admission_while_command_still_running(tmp_
         monkeypatch.setenv(mod._workers.ADMISSION_ENV, agent._admission.link)
         child = mod._workers.Admission(h.parent / "child", {"parent_operation": "a" * 32})
         assert child.closed() and worker.is_alive()
+        wait_until(lambda: meta(h)["status"] == "stopped_refusal", timeout=2, what="durable stop before command exits")
+        assert not (work / "finished").exists()
     finally:
         (work / "release").touch()
         worker.join(6)

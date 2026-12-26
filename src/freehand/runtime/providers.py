@@ -1865,7 +1865,9 @@ class Anthropic:
             if 300 <= exc.status_code < 400:
                 raise HTTPStatusError(exc.status_code, _REDIRECT_ERROR) from None
             body = json.dumps(exc.body) if isinstance(exc.body, (dict, list)) else str(exc.body or exc.message)
-            raise HTTPStatusError(exc.status_code, body, _retry_after(getattr(exc.response, "headers", None))) from None
+            response_headers = getattr(exc.response, "headers", None)
+            raise HTTPStatusError(exc.status_code, body, _retry_after(response_headers),
+                                  request_id(response_headers)) from None
         except anthropic.APITimeoutError:
             agent._check_cancel()
             raise TimeoutError("the Anthropic API timed out") from None

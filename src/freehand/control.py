@@ -272,6 +272,7 @@ class Controller:
         self.history_index = HistoryIndex()
         self.lock = threading.RLock()
         self.agent = Agent(session_dir)
+        self.agent.surface = "web"
         self.questions = questions.Questions(self.lock, self.questions_changed, self.send)
         if user_input:
             self.agent.user_input = self.questions

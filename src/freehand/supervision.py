@@ -68,6 +68,26 @@ def _reason(record: dict[str, Any], rc: int | None) -> str:
     return status or "missing_result"
 
 
+def verified_reason(record: dict[str, Any]) -> str | None:
+    """Reconcile a saved result without trusting an interim decision or spawning a launcher."""
+    rc, code, status = record.get("worker_exit"), record.get("cli_exit"), record.get("status")
+    if (type(rc) is not int or type(code) is not int or not _session_id(record.get("session_id"))
+            or type(record.get("resumed")) is not bool or not isinstance(status, str) or status not in KNOWN):
+        return None
+    for key in ("started_at", "ended_at"):
+        try:
+            if not datetime.datetime.fromisoformat(record.get(key)).tzinfo:
+                return None
+        except (TypeError, ValueError):
+            return None
+    reason = _reason({**record, "run_usage": _usage(record.get("run_usage"))}, rc)
+    hold = reason != "review_required"
+    if (record.get("reason") != reason or record.get("decision") != ("hold" if hold else "review")
+            or code != (128 - rc if rc < 0 else rc or int(hold))):
+        return None
+    return reason
+
+
 class Invocation:
     def __init__(self, name: str | None = None) -> None:
         self.id = name or uuid.uuid4().hex

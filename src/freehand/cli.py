@@ -909,6 +909,24 @@ def cmd_trace(args: argparse.Namespace) -> int:
         print(f"No single session matches {args.id!r} (see `freehand sessions`)." if args.id
               else "No session here yet (pass a session ID).", file=sys.stderr)
         return 1
+    if args.stops or args.support:
+        from freehand import stops
+        if args.output or args.request is not None or args.verify:
+            print("Stop reports cannot be combined with --request, --verify or --output.", file=sys.stderr)
+            return 2
+        try:
+            report = stops.report(d, support=args.support, turn=args.turn)
+        except OSError:
+            print("Cannot read local stop receipts.", file=sys.stderr)
+            return 1
+        if not report:
+            print("No matching refusal receipt in this session.", file=sys.stderr)
+            return 1
+        print(report)
+        return 0
+    if args.turn is not None:
+        print("--turn selects a receipt with --stops or --support.", file=sys.stderr)
+        return 2
     r = calltrace.Reader(calltrace.trace_dir(d))
     if not r.requests:
         print(f"{d.name} has no call trace: sessions record one from this version of Freehand on.", file=sys.stderr)
@@ -1479,6 +1497,10 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     p.set_defaults(func=cmd_sessions)
     p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")
+    reports = p.add_mutually_exclusive_group()
+    reports.add_argument("--stops", action="store_true", help="inspect the latest refusal, jobs and worker receipts")
+    reports.add_argument("--support", action="store_true", help="print a redacted draft for review; sends nothing")
+    p.add_argument("--turn", type=int, metavar="N", help="select a local turn for --stops or --support")
     p.add_argument("--request", type=int, help="print request N exactly as it was sent (JSON)")
     p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")

@@ -12,7 +12,7 @@ import threading
 import pytest
 
 from fakes import FakeResponses, call, say, meta
-from freehand import session
+from freehand import session, stops
 from freehand.runtime import workers
 from freehand.runtime.agent import Agent, Cancelled
 from freehand.runtime.processes import identity
@@ -338,6 +338,11 @@ def test_held_lead_closes_dispatch_for_its_current_worker(tmp_path, isolated_hom
         outcome = json.loads(record.read_bytes())
         assert outcome["status"] == "interrupted" and outcome["run_usage"]["model_calls"] == 1
         assert workers.usage(parent, a.meta)["sessions"] == int(not resumed)
+        local = stops.report(parent)
+        assert outcome["parent_operation"] in local and local.count(outcome["invocation"]) == 1
+        assert "receipt after stop" in local and "interrupted; run model calls=1" in local
+        assert "worker refusal" not in local and outcome["invocation"] not in stops.report(parent, support=True)
+        assert Agent(parent).run() == 1 and len(lead.requests) == 2 and len(child.requests) == 1
     finally:
         release.set()
         (tmp_path / "release").touch()

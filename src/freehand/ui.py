@@ -1424,6 +1424,7 @@ class Interactive:
         self.dir = session_dir
         self.run_overrides: dict[str, Any] = {}
         self.agent = Agent(session_dir)
+        self.agent.surface = "terminal"
         if session_dir not in self.question_boxes:
             self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
         self.questions = self.question_boxes[session_dir]
@@ -1719,8 +1720,23 @@ class Interactive:
             self.c.print()
         self.print_banner(self.c)
         self.renderer.printed, self.renderer.last_kind = True, "banner"
-        if self.resumed and self.agent.items:
+        self.resume_history()
+
+    def resume_history(self) -> None:
+        if not self.resumed:
+            return
+        if self.agent.items:
             self.replay()
+        # The first submission may have been declined before anything entered the transcript.
+        if self.agent.meta.get("conversation_stop") or self.agent.meta["status"] == "stopped_refusal":
+            self.stop_notice()
+
+    def stop_notice(self) -> None:
+        if self.agent.meta.get("conversation_stop"):
+            scope = "Conversation stopped. Local review only."
+        else:
+            scope = "Previous request stopped. A different request is possible."
+        self.renderer.notice(f"{scope} Check /ps for outstanding work. Details: freehand trace {self.dir.name} --stops")
 
     def print_banner(self, c: Console) -> None:
         """The logo's f with the name and the slogan beside it, then what this session is: the model and the
@@ -2264,6 +2280,7 @@ class Interactive:
         elif status == "stopped_refusal":
             self.fresh = not self.agent.items
             self.renderer.close_turn(Text(clean(summary), style="warn"))
+            self.stop_notice()
         elif goal and status.startswith("stopped_"):
             self.renderer.close_turn(Text(clean(summary), style="warn"))
         elif status not in ("replied", "done"):
@@ -3274,8 +3291,7 @@ class Interactive:
             self.c.print(Text("─" * max(self.c.width - 1, 10), style="rule"))
         self.print_banner(self.c)
         r.printed, r.last_kind = True, "banner"
-        if self.resumed and self.agent.items:
-            self.replay()
+        self.resume_history()
 
     def fork(self) -> None:
         """/fork (/branch): this conversation, up to now, copied into a new session that goes on from here; this
@@ -3813,6 +3829,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
+    agent.surface = "headless"
     agent.invocation_id = invocation.id if invocation else None
     agent.log_to_stderr = False
     # Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
