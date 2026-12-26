@@ -1769,6 +1769,7 @@ def test_declined_prompt_stays_visible_but_does_not_block_the_conversation(proje
     srv = _Server(respond)
     try:
         session.save_setting("api_base", srv.url)
+        session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
         session.set_trust(project.hub.cwd, True)
         c = project.hub.create(project.hub.cwd)
         for message, status in [("local only", "stopped_refusal"), ("different question", "replied")]:

@@ -386,7 +386,7 @@ def test_a_cancel_just_after_the_reply_does_not_keep_the_connection(tmp_path):
 def test_declined_request_on_a_reused_socket_does_not_follow_the_next_message(tmp_path, error):
     srv = FakeResponsesWS([[say("ready")], {"error": error}, [say("finished")]])
     try:
-        _, agent = ws_agent(tmp_path, srv.url)
+        _, agent = ws_agent(tmp_path, srv.url, stream_max_retries=0)  # no resend budget: decline stands at once
         assert agent.submit("accepted") == ("replied", "ready")
         idle = agent.provider._idle[0]
         events = []
@@ -399,6 +399,25 @@ def test_declined_request_on_a_reused_socket_does_not_follow_the_next_message(tm
         assert len(srv.creates) == 3 and not srv.http and connections(agent) == ["new", "reused", "new"]
         last = str(srv.creates[-1]["input"])
         assert "only in local history" not in last and "a different question" in last and "accepted" in last
+    finally:
+        srv.close()
+
+
+def test_a_flagged_prompt_is_resent_and_can_succeed_on_the_socket(tmp_path):
+    flagged = ("Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+               "Please try again with a different prompt.")
+    srv = FakeResponsesWS([[say("ready")], {"error": flagged}, [say("recovered")], [say("finished")]])
+    try:
+        _, agent = ws_agent(tmp_path, srv.url)
+        assert agent.submit("accepted") == ("replied", "ready")
+        events = []
+        agent.observer = lambda kind, data: events.append((kind, data))
+        assert agent.submit("resend me") == ("replied", "recovered")
+        assert [e["reason"] for k, e in events if k == "retry"] == ["the provider rejected the prompt"]
+        assert agent.last_stop is None and "conversation_stop" not in agent.meta
+        assert agent.submit("a different question") == ("replied", "finished")
+        assert len(srv.creates) == 4 and not srv.http
+        assert "resend me" in str(srv.creates[1]["input"]) and "resend me" in str(srv.creates[2]["input"])
     finally:
         srv.close()
 

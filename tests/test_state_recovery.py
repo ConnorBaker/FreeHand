@@ -353,7 +353,7 @@ def test_declined_first_headless_task_does_not_reappear_on_a_followup(tmp_path):
 
     srv = DeclineOnce()
     try:
-        h = make_session(tmp_path, srv.url)
+        h = make_session(tmp_path, srv.url, stream_max_retries=0)  # no resend budget: decline stands at once
         runtime = load_runtime(h)
         runtime.Agent(h).run()
         assert meta(h)["status"] == "stopped_refusal" and not transcript(h)

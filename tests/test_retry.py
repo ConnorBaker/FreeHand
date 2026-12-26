@@ -442,12 +442,16 @@ def test_declined_input_is_local_only_and_next_message_works_after_reopen(runner
         failure = mod._providers.HTTPStatusError(400, body, 1)
     else:
         failure = mod.StreamFailure(error.get("code"), body)
-    script([{"output": [say("accepted")]}, failure])
+    # A flagged prompt is resent within the stream budget before the refusal stands; six failures spend it.
+    script([{"output": [say("accepted")]}, *([failure] * 6)])
     assert a.submit("same words") == ("replied", "accepted")
     original = transcript(a.h)
     status, text = a.submit("same words", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
     assert status == "stopped_refusal" and "different request here" in text and "could not be read" not in text
-    assert transcript(a.h) == original and len(sends) == 2 and not waits
+    assert "/model" in text
+    assert transcript(a.h) == original and len(sends) == 7
+    expected = [1] * 5 if response in ("http", "wrapped") else [.2, .4, .8, 1.6, 3.2]
+    assert waits == pytest.approx(expected)
     assert a.meta["model_calls"] == 1
     b = mod.Agent(a.h)
     assert b.start()
@@ -531,7 +535,6 @@ def test_billing_stops_are_not_transient_or_refusals(runner, code, source):
     ("Invalid type for 'input': expected a string.", "error"),
     ("The required message content cannot be empty.", "error"),
     ("Invalid prompt", "stopped_refusal"),
-    ("Your prompt was flagged as potentially violating our usage policy: invalid value", "stopped_refusal"),
 ])
 def test_invalid_prompt_never_retries_or_claims_an_unreported_cause(runner, message, expected):
     mod, agent, waits, events, sends, script = runner
@@ -542,6 +545,59 @@ def test_invalid_prompt_never_retries_or_claims_an_unreported_cause(runner, mess
     assert not any(word in text.lower() for word in ("classifier", "misalignment", "could not be read"))
     assert "conversation_stop" not in agent.meta and len(sends) == 1 and not waits
     assert not agent.items  # A later correction must not include the unaccepted input or attachment.
+
+
+def test_flagged_prompt_is_resent_then_declined_when_the_resends_are_spent(runner):
+    mod, agent, waits, events, sends, script = runner
+    message = "Your prompt was flagged as potentially violating our usage policy: invalid value"
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": message}})
+    script([mod._providers.HTTPStatusError(400, body)] * 6)
+    status, text = agent.submit("request", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
+    assert status == "stopped_refusal" and message in text and "/model" in text
+    assert not any(word in text.lower() for word in ("classifier", "misalignment", "could not be read"))
+    assert "conversation_stop" not in agent.meta and len(sends) == 6
+    assert waits == pytest.approx([.2, .4, .8, 1.6, 3.2])
+    assert sum(1 for k, e in events if k == "retry") == 5
+    assert not agent.items  # A later correction must not include the unaccepted input or attachment.
+    assert agent.last_stop and agent.last_stop["signal"] == "policy_flag"
+
+
+@pytest.mark.parametrize("response", ["stream", "http"])
+def test_a_flagged_prompt_resent_within_the_budget_can_succeed(runner, response):
+    from fakes import say
+    mod, agent, waits, events, sends, script = runner
+    message = "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": message}})
+    failure = (mod.StreamFailure("invalid_prompt", body) if response == "stream"
+               else mod._providers.HTTPStatusError(400, body))
+    script([failure, {"output": [say("recovered")]}])
+    assert agent.submit("request") == ("replied", "recovered")
+    assert len(sends) == 2 and sends[0] == sends[1] and waits == pytest.approx([.2])
+    assert [e["reason"] for k, e in events if k == "retry"] == ["the provider rejected the prompt"]
+    assert agent.last_stop is None and "conversation_stop" not in agent.meta
+
+
+def test_auxiliary_model_calls_do_not_resend_a_flagged_prompt(runner):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"message": "Invalid prompt: your prompt was flagged as potentially "
+                                           "violating our usage policy."}})
+    script([mod.StreamFailure(None, body), {"output": []}])
+    with pytest.raises(mod.ModelError):
+        agent.call_model()  # the flag is clear outside the main turn: summaries and titles never resend
+    assert len(sends) == 1 and not waits
+
+
+@pytest.mark.parametrize("code,message", [
+    ("invalid_prompt", "Invalid prompt: your prompt was flagged as potentially violating our usage policy: "
+                       "invalid image data"),
+    ("cyber_policy", "Invalid prompt: your prompt was flagged as potentially violating our usage policy."),
+])
+def test_rejections_that_are_not_false_positives_are_not_resent(runner, code, message):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": code, "message": message}})
+    script([mod.StreamFailure(code, body), {"output": []}])
+    assert agent.submit("request", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])[0] == "stopped_refusal"
+    assert len(sends) == 1 and not waits
 
 
 def test_corrected_input_keeps_accepted_exchange_with_the_same_text(runner):

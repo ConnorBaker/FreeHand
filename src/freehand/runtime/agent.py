@@ -294,7 +294,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; "
                           "null = use retry counts and keep waiting for a lost network",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
-        "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
+        "stream_max_retries": "stream reconnection retries per transport, also spent resending a prompt the "
+                              "provider flagged as a usage-policy violation (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
@@ -642,6 +643,15 @@ class ModelError(Exception):
             r"expected (?:a |an )?(?:string|array|object|integer)|must be (?:a |an )?(?:string|array|object))\b",
             error_detail(self.body), re.I))
 
+    def resendable_rejection(self) -> bool:
+        """A usage-policy flag on the prompt is often a false positive: the identical request can succeed on
+        a resend, so call_model retries it within the stream budget (Swival retries these too). Structured
+        policy stops, billing and quota limits are decisions about the content, and a rejection that blames
+        an image belongs to the image repair, which drops the image instead of resending it."""
+        if not self.policy or self.codes & POLICY_STOPS or self.billing or self.quota:
+            return False
+        return not image_input_error(self.body)
+
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
             return True
@@ -887,6 +897,7 @@ class Agent:
         self.prompt: str = ""
         self.request_note = ""
         self.initial_meter = False
+        self._resend_rejections = False   # set around the main-turn call only; summaries and titles never resend
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
@@ -1755,7 +1766,9 @@ class Agent:
             return (f"{host} stopped this conversation ({CONVERSATION_STOP}). "
                     "Review the conversation and any earlier actions.")
         if exc.prompt_rejected():
-            return f"{host} declined this request: {detail}"
+            hint = (" Try another model with /model or --model on the next run."
+                    if exc.resendable_rejection() else "")
+            return f"{host} declined this request: {detail}{hint}"
         if exc.billing:
             return f"{host} reported a billing limit: {detail}"
         if "invalid_prompt" in exc.codes:
@@ -1801,11 +1814,18 @@ class Agent:
             self.meta["conversation_stop"] = CONVERSATION_STOP
             self.save_meta()
 
-    def check_provider_error(self, exc: _providers.HTTPStatusError | StreamFailure) -> ModelError:
+    def check_provider_error(self, exc: _providers.HTTPStatusError | StreamFailure, *,
+                             defer: bool = False) -> ModelError:
         if isinstance(exc, StreamFailure):
             err = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.code)
         else:
             err = ModelError(exc.status, exc.body)
+        if defer and err.resendable_rejection():
+            # A usage-policy flag on the prompt is often a false positive: the caller resends the identical
+            # request within its retry budget. Admission, stop evidence and the raise wait until the
+            # resends are spent; only the cancel check runs in the meantime.
+            self._check_cancel()
+            return err
         if err.terminal:
             self._close_admission()
         if CONVERSATION_STOP in err.codes:
@@ -1822,10 +1842,27 @@ class Agent:
             raise err from None
         return err
 
+    def _resend_rejection(self, exc: _providers.HTTPStatusError | StreamFailure, retries: int,
+                          limit: int) -> bool:
+        """Wait out one backoff before resending a prompt the provider flagged as a usage-policy violation.
+        The flag is frequently a false positive and the identical request can succeed, so the resend spends
+        the same stream budget as a reconnect. True: send again. When the wait budget is spent the rejection
+        stands: check_provider_error runs the terminal path (admission, stop evidence) and raises."""
+        wait = exc.retry_after if exc.retry_after is not None else retry_delay(retries)
+        if self._backoff(wait, "the provider rejected the prompt", retries, None,
+                         error_detail(exc.body), max_retries=limit):
+            return True
+        self.check_provider_error(exc)
+        return False
+
     def call_model(self) -> dict[str, Any]:
+        """One model call with its transport retries. While _resend_rejections is set (the main turn only), a
+        prompt the provider flagged as a usage-policy violation is also resent within the same stream budget;
+        auxiliary calls (compaction summaries, titles) never set it because they fall back instead."""
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
+        resend = self._resend_rejections
         self._retry_waited = 0.0
         last: Exception | None = None
         while True:
@@ -1854,7 +1891,13 @@ class Agent:
                     raise last from None
                 reason, status = "the response could not be read", 200
             except _providers.HTTPStatusError as exc:
-                last = self.check_provider_error(exc)
+                last = self.check_provider_error(exc, defer=resend and retries < limit)
+                if last.resendable_rejection():
+                    # Only a rejection deferred above returns here; a spent budget raises below.
+                    if not self._resend_rejection(exc, retries, limit):
+                        raise last from None
+                    retries += 1
+                    continue
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
@@ -1874,7 +1917,12 @@ class Agent:
                 raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
                                     "received it and charged for it. Freehand did not resend it.") from None
             except StreamFailure as exc:
-                last = self.check_provider_error(exc)
+                last = self.check_provider_error(exc, defer=resend and retries < limit)
+                if last.resendable_rejection():
+                    if not self._resend_rejection(exc, retries, limit):
+                        raise last from None
+                    retries += 1
+                    continue
                 if (exc.code in NON_RETRYABLE_CODES
                         or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
@@ -3065,11 +3113,16 @@ class Agent:
                 if candidate is not None:
                     self.items = candidate
                 try:
-                    resp = self.call_model()  # transport retries see the same note, later calls do not
+                    # A flagged prompt is resent within the transport budget; compaction summaries and
+                    # titles never set the flag because they fall back instead. Transport retries see the
+                    # same note, later calls do not.
+                    self._resend_rejections = True
+                    resp = self.call_model()
                 except BaseException:
                     self.items = original
                     raise
                 finally:
+                    self._resend_rejections = False
                     self.request_note = ""
                     self.initial_meter = False
             except ModelError as exc:

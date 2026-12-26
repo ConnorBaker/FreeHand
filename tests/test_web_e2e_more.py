@@ -873,6 +873,7 @@ def test_after_a_declined_prompt_the_same_composer_accepts_a_different_question(
     srv = DeclineOnce()
     project = tmp_path / "project"
     project.mkdir()
+    session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
     httpd, hub = serve(project, srv.url, page)
     try:
         send(page, "declined submission")

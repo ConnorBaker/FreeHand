@@ -179,7 +179,7 @@ def test_nonrefusals_do_not_create_false_positive_drafts(tmp_path, status, code)
 def test_first_decline_visible_on_reopen_without_adding_to_the_next_request(tmp_path):
     srv = DeclineOnce()
     try:
-        a = client(tmp_path, srv)
+        a = client(tmp_path, srv, stream_max_retries=0)  # no resend budget: the decline must stand at once
         drv = Driver(a.h, tmp_path)
         try:
             drv.turn("unaccepted")

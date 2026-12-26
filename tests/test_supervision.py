@@ -191,6 +191,7 @@ def test_refusal_holds_without_resubmitting_or_losing_effects(tmp_path, isolated
     server = (FakeResponses([[call("bash", 1, command="printf x >> ran")], [msg]]) if accepted else DeclineOnce())
     try:
         session.save_setting("api_base", server.url)
+        session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
         assert cli.main(["-p", "private task"] + (["--json"] if as_json else [])) == 1
     finally:
         server.close()
@@ -402,6 +403,7 @@ def test_refusal_does_not_stop_an_independent_worker(isolated_home, tmp_path):
 
     server = FakeResponses([independent])
     refusal = DeclineOnce()
+    session.save_setting("stream_max_retries", 0)  # no resend budget: the held decline must stand at once
     try:
         env = pylaunch.child_env()
         with subprocess.Popen(cli_command(server.url), cwd=tmp_path, stdout=subprocess.PIPE,

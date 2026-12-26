@@ -540,6 +540,7 @@ def test_terminal_accepts_a_different_question_after_a_declined_prompt(tmp_path)
     srv = DeclineOnce()
     try:
         session.save_setting("api_base", srv.url)
+        session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
         directory = session.create(tmp_path, interactive=True)
         drv = Driver(directory, tmp_path)
         try:
