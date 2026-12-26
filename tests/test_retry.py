@@ -600,6 +600,72 @@ def test_rejections_that_are_not_false_positives_are_not_resent(runner, code, me
     assert len(sends) == 1 and not waits
 
 
+FLAGGED = "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+
+
+def chatgpt_send(runner, monkeypatch, outcomes, efforts):
+    """Stub provider.send for a ChatGPT-kind call, recording the effort each attempt is sent with."""
+    mod, agent, waits, events, sends, script = runner
+    monkeypatch.setattr(agent, "credentials", lambda force_refresh=False: (None, "chatgpt"))
+    sequence = iter(outcomes)
+
+    def send(agent_, token, kind):
+        efforts.append(agent_.cfg.get("reasoning_effort"))
+        sends.append(list(agent_.items))
+        out = next(sequence)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(agent.provider, "send", send)
+
+
+def test_chatgpt_resend_lowers_effort_and_restores_it_after_the_call(runner, monkeypatch):
+    from fakes import say
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": FLAGGED}})
+    efforts = []
+    chatgpt_send(runner, monkeypatch, [mod._providers.HTTPStatusError(400, body), {"output": [say("recovered")]}],
+                 efforts)
+    assert agent.submit("request") == ("replied", "recovered")
+    assert efforts == ["high", "low"]
+    assert agent.cfg["reasoning_effort"] == "high"      # the configured effort returns after the call
+    assert [e["reason"] for k, e in events if k == "retry"] == [
+        "the provider rejected the prompt at low reasoning effort"]
+
+
+def test_chatgpt_easing_is_restored_when_the_resends_are_spent(runner, monkeypatch):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": FLAGGED}})
+    efforts = []
+    chatgpt_send(runner, monkeypatch, [mod._providers.HTTPStatusError(400, body)] * 6, efforts)
+    status, text = agent.submit("request")
+    assert status == "stopped_refusal"
+    assert efforts == ["high"] + ["low"] * 5
+    assert agent.cfg["reasoning_effort"] == "high"
+    reasons = [e["reason"] for k, e in events if k == "retry"]
+    assert reasons == ["the provider rejected the prompt at low reasoning effort"] + \
+           ["the provider rejected the prompt"] * 4
+
+
+@pytest.mark.parametrize("effort,extra", [("low", None), ("none", None),
+                                          ("high", {"reasoning": {"effort": "high"}}),
+                                          ("high", {"reasoning_effort": "high"})])
+def test_easing_skips_low_effort_and_an_effort_set_through_request_extra(runner, monkeypatch, effort, extra):
+    from fakes import say
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["reasoning_effort"] = effort
+    agent.cfg["request_extra"] = extra
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": FLAGGED}})
+    efforts = []
+    chatgpt_send(runner, monkeypatch, [mod._providers.HTTPStatusError(400, body), {"output": [say("recovered")]}],
+                 efforts)
+    assert agent.submit("request") == ("replied", "recovered")
+    assert efforts == [effort, effort]
+    assert agent.cfg["reasoning_effort"] == effort
+    assert [e["reason"] for k, e in events if k == "retry"] == ["the provider rejected the prompt"]
+
+
 def test_corrected_input_keeps_accepted_exchange_with_the_same_text(runner):
     from fakes import say, transcript
 

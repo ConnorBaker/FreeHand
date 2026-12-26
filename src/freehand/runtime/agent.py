@@ -904,6 +904,7 @@ class Agent:
         self.request_note = ""
         self.initial_meter = False
         self._resend_rejections = False   # set around the main-turn call only; summaries and titles never resend
+        self._cfg_before_ease: dict[str, Any] | None = None   # cfg saved while a chatgpt resend runs at low effort
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
@@ -1887,14 +1888,36 @@ class Agent:
             raise err from None
         return err
 
+    def _ease_rejected_request(self, kind: str) -> str:
+        """Lower the reasoning effort of a request the ChatGPT backend just rejected, and return what to
+        add to the retry warning. That backend rejects what the model wrote, not the prompt, so an
+        identical resend mostly fails the same way; with little reasoning the model tends to pick another
+        action (Swival eases the same way). An effort set through request_extra wins, and the configured
+        effort returns when the call ends."""
+        if kind != "chatgpt":
+            return ""
+        effort = self.cfg.get("reasoning_effort") or "medium"
+        if effort in ("none", "low"):
+            return ""
+        extra = self.cfg.get("request_extra")
+        if isinstance(extra, dict) and ("reasoning" in extra or "reasoning_effort" in extra):
+            return ""
+        if self._cfg_before_ease is None:
+            self._cfg_before_ease = self.cfg
+            self.cfg = {**self.cfg, "reasoning_effort": "low"}
+        return " at low reasoning effort"
+
     def _resend_rejection(self, exc: _providers.HTTPStatusError | StreamFailure, retries: int,
-                          limit: int) -> bool:
+                          limit: int, kind: str) -> bool:
         """Wait out one backoff before resending a prompt the provider flagged as a usage-policy violation.
         The flag is frequently a false positive and the identical request can succeed, so the resend spends
-        the same stream budget as a reconnect. True: send again. When the wait budget is spent the rejection
-        stands: check_provider_error runs the terminal path (admission, stop evidence) and raises."""
+        the same stream budget as a reconnect; on the ChatGPT backend it runs at low reasoning effort
+        instead, because there the rejection is about what the model wrote. True: send again. When the
+        wait budget is spent the rejection stands: check_provider_error runs the terminal path (admission,
+        stop evidence) and raises."""
+        eased = self._ease_rejected_request(kind)
         wait = exc.retry_after if exc.retry_after is not None else retry_delay(retries)
-        if self._backoff(wait, "the provider rejected the prompt", retries, None,
+        if self._backoff(wait, "the provider rejected the prompt" + eased, retries, None,
                          error_detail(exc.body), max_retries=limit, flag=exc):
             return True
         self.check_provider_error(exc)
@@ -1902,8 +1925,9 @@ class Agent:
 
     def call_model(self) -> dict[str, Any]:
         """One model call with its transport retries. While _resend_rejections is set (the main turn only), a
-        prompt the provider flagged as a usage-policy violation is also resent within the same stream budget;
-        auxiliary calls (compaction summaries, titles) never set it because they fall back instead."""
+        prompt the provider flagged as a usage-policy violation is also resent within the same stream budget,
+        at low reasoning effort on the ChatGPT backend; auxiliary calls (compaction summaries, titles) never
+        set it because they fall back instead."""
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1939,7 +1963,7 @@ class Agent:
                 last = self.check_provider_error(exc, defer=resend and retries < limit)
                 if last.resendable_rejection():
                     # Only a rejection deferred above returns here; a spent budget raises below.
-                    if not self._resend_rejection(exc, retries, limit):
+                    if not self._resend_rejection(exc, retries, limit, kind):
                         raise last from None
                     retries += 1
                     continue
@@ -1964,7 +1988,7 @@ class Agent:
             except StreamFailure as exc:
                 last = self.check_provider_error(exc, defer=resend and retries < limit)
                 if last.resendable_rejection():
-                    if not self._resend_rejection(exc, retries, limit):
+                    if not self._resend_rejection(exc, retries, limit, kind):
                         raise last from None
                     retries += 1
                     continue
@@ -3175,6 +3199,9 @@ class Agent:
                     raise
                 finally:
                     self._resend_rejections = False
+                    if self._cfg_before_ease is not None:
+                        self.cfg = self._cfg_before_ease   # the configured effort returns after the eased call
+                        self._cfg_before_ease = None
                     self.request_note = ""
                     self.initial_meter = False
             except ModelError as exc:

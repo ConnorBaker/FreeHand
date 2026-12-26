@@ -518,6 +518,13 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if plan:
+            # The ChatGPT backend refuses a request that replays the model's own reasoning, reporting it as
+            # a usage-policy violation of the prompt (Swival withholds its reasoning tools there for the
+            # same reason). Reason natively instead: send no earlier reasoning items, and collect no
+            # encrypted reasoning that would never be replayed. The items stay in the local transcript.
+            body["input"] = [it for it in items if it.get("type") != "reasoning"]
+            body.pop("include")
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary"):

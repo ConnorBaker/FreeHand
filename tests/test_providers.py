@@ -907,6 +907,40 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
     ]
 
 
+def test_chatgpt_requests_carry_no_reasoning_items(tmp_path):
+    h = make_session(tmp_path, "https://example.invalid/v1", auth="none")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    agent.items = [agent.provider.user([{"type": "input_text", "text": "hi"}]),
+                   {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"}]
+    chatgpt = agent.provider.body(agent, True)          # plan=True is a ChatGPT sign-in request
+    assert [it.get("type") for it in chatgpt["input"]] == ["message"]
+    assert "include" not in chatgpt
+    other = agent.provider.body(agent, False)
+    assert [it.get("type") for it in other["input"]] == ["message", "reasoning"]
+    assert other["include"] == ["reasoning.encrypted_content"]
+    assert [it.get("type") for it in agent.items] == ["message", "reasoning"]   # the transcript is untouched
+
+
+def test_chatgpt_submit_replays_no_reasoning_items(tmp_path, isolated_home):
+    from fakes import FakeResponses, call, say, signed_in_store
+    signed_in_store(isolated_home, access="plan-token")
+    srv = FakeResponses([[call("bash", 1, command="true")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, auth="chatgpt")
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        assert agent.run() == 0
+    finally:
+        srv.close()
+    assert meta(h)["auth"] == "chatgpt"
+    second = srv.requests[1]
+    assert not [it for it in second["input"] if it.get("type") == "reasoning"]
+    assert "include" not in second
+    assert any(it.get("type") == "reasoning" for it in agent.items)   # kept locally, just never replayed
+    # The other credential keeps replaying them (test_runtime.py asserts enc0 in a later request's input).
+
+
 @pytest.mark.parametrize("saved,flags,expected", [
     ("none", ["check"], "none"),
     ("medium", ["check"], "high"),
