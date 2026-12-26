@@ -117,7 +117,7 @@ can update it with `uv run python scripts/model-metadata.py`, or generate it off
 `uv run python scripts/model-metadata.py --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
-Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,
+By default, connection changes affect **new conversations only**; an existing conversation keeps its snapshot,
 including gateway routes and model overrides. Picking a model in an older, different connection does not replace
 the current new-conversation default. Explicit model/effort selections in a session on the unchanged active
 connection retain the existing CLI behavior of also updating new-session defaults.
@@ -142,7 +142,7 @@ model and reasoning effort. Web and desktop use the same setting; the conversati
 **Unspecified (server default)** removes the setting and omits the request field. It is not the same as explicitly
 choosing **Standard (default)**. A per-model tier overrides the connection's tier; **Inherit connection** (an absent
 or `null` model option) restores inheritance. Switching models restores that model's override or the connection default.
-Saving affects new conversations only; existing conversations retain their connection snapshot.
+Saving affects new conversations only, unless you [refresh an existing session](#refresh-a-session).
 
 For a terminal or headless session, `--fast` requests `priority` (potentially higher usage); `--no-fast`
 requests `default` (Standard), even if the project or model normally uses Fast. Both work with `agent run`
@@ -379,8 +379,8 @@ For different models, for example:
 ```
 
 The Context settings page can save only new-session defaults, or apply to the current session and new defaults.
-Changes to a running session take effect after its current turn. Terminal users can edit the defaults file for
-new sessions, or the existing session's `config.json` while it is idle; the next turn reloads it. No main prompt,
+Changes to a running session take effect after its current turn. Terminal users can edit the defaults and
+[refresh a session](#refresh-a-session), or change its own `config.json` between runs. No main prompt,
 tool description, or status-line format is changed by this setting.
 
 ### Credentials
@@ -450,6 +450,24 @@ one session only.
 `max_turns` limits agent loop iterations per run or user message, not across the whole session. Headless sessions
 (default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn
 numbers and usage totals remain cumulative. `max_cost_usd` still limits the total cost of the session.
+
+### Refresh a session
+
+A normal resume keeps the saved configuration. To update **one** conversation, find its ID with
+`freehand sessions --all` and run `freehand --resume ID --refresh-config`. Or open it and type `/refresh`
+while idle. The command saves the change immediately without sending a message. `-c --refresh-config`
+targets the latest session here. To try it on a copy, use `freehand --resume ID --fork --refresh-config`
+in the terminal. If there is no matching session, refresh does not start a new one.
+
+Refresh replaces the saved connection's model defaults and per-model options (context window, output and
+image limits, effort, request extras and processing tier), plus the global compaction settings. It keeps the
+saved model, even if the default changed. The original connection must still exist with the same endpoint,
+authentication and gateway. No other session or global setting changes. The conversation, prompt, first-message
+instructions, working directory, permissions, cost cap and usage history are not reset or reloaded.
+
+**This can enable Fast or change the compaction threshold.** Resume flags such as `--model`, `--effort` and
+`--no-fast` still override the refreshed settings for the run only, as does an explicit `/fast off`. To check
+what is in effect, use `/status` and `/fast status`. Refresh reads local settings; it does not sync the catalog.
 
 ## Environment variables
 

@@ -628,7 +628,7 @@ def ask_trust(cwd: Path) -> bool | None:
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None, agent: str | None = None) -> int:
+              resume: str | None = None, agent: str | None = None, refresh_config: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
     from rich.console import Console
@@ -649,6 +649,9 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         found = session.for_cwd(cwd, interactive_only=False)
         if found:
             d = found[0]["path"]
+        elif refresh_config:
+            print("No earlier session in this directory to refresh.", file=sys.stderr)
+            return 2
         else:
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
     chosen: dict[str, str] | None = None
@@ -666,7 +669,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             flags = ", ".join("--" + k.replace("_", "-") for k in bound)
             print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
-                                      overrides={k: v for k, v in overrides.items() if k not in bound})
+                                      overrides={k: v for k, v in overrides.items() if k not in bound},
+                                      refresh_config=refresh_config)
     else:
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
@@ -768,7 +772,7 @@ def parse(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespac
     return parser.parse_args(argv)
 
 
-def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
+def pick_session(cwd: Path, wanted: str | None, latest: bool, *, required: bool = False) -> Path | None:
     from freehand import session
     if wanted:
         root = session.sessions_dir()
@@ -779,14 +783,15 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
         return matches[0]
     found = session.for_cwd(cwd)
     if not found:
-        print("No earlier session in this directory; starting a new one.", file=sys.stderr)
+        print("No earlier session in this directory" + (" to refresh." if required else "; starting a new one."),
+              file=sys.stderr)
         return None
     if latest:
         return found[0]["path"]
     from freehand import style, tui, ui
     palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
     pick = tui.select("Resume a session", ui.session_rows(found), style=style.pt_style(palette),
-                      subtitle="Esc starts a new session")
+                      subtitle="Esc cancels" if required else "Esc starts a new session")
     return found[pick]["path"] if pick is not None else None
 
 
@@ -795,7 +800,11 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         print("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.", file=sys.stderr)
         return 2
     from freehand import session, ui
-    d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
+    d = None
+    if args.cont or args.resume is not None:
+        d = pick_session(cwd, args.resume or None, args.cont, required=args.refresh_config)
+        if d is None and args.refresh_config:
+            return 2
     resumed = d is not None
     if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
         before = d.name
@@ -814,8 +823,12 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format
             print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        # model and effort apply to it, without becoming defaults
-        session.apply_run_overrides(app.agent.cfg, {k: v for k, v in overrides.items() if k not in bound})
+        if args.refresh_config:
+            session.refresh_config(app.agent, app.run_overrides)
+            app.status_cmd.trigger()
+            print(ui.refresh_summary(app.agent.cfg), file=sys.stderr)
+        else:
+            session.apply_run_overrides(app.agent.cfg, app.run_overrides)
     try:
         return app.run()
     except Exception as exc:                         # the class exists on Windows only, so it is known by its name
@@ -1399,6 +1412,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="continue the most recent session in this directory (with -p: TASK is its next message)")
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
                         help="resume a session by ID (prefix), or pick one from this directory")
+    parser.add_argument("--refresh-config", action="store_true",
+                        help="with --resume or -c: save updated model and compaction settings to that session "
+                        "(may enable Fast)")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--agent", help="with -p: run as the named agent (see `freehand agent list`)")
@@ -1535,6 +1551,11 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    if args.refresh_config:
+        if args.command or not (args.cont or args.resume is not None):
+            parser.error("--refresh-config requires --resume or -c")
+        if args.task is not None and args.fork:
+            parser.error("--fork with --refresh-config requires an interactive resume")
     if getattr(args, "command_tier", None):
         if args.session_tier and args.command_tier != args.session_tier:
             parser.error("choose either --fast or --no-fast")
@@ -1584,7 +1605,7 @@ def dispatch(args: argparse.Namespace) -> int:
             return 2
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume,
-                         agent=args.agent)
+                         agent=args.agent, refresh_config=args.refresh_config)
     return run_interactive(cwd, args, overrides)
 
 if __name__ == "__main__":

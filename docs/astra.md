@@ -45,6 +45,9 @@ Run without concurrent settings edits. Before replacing anything, it saves the o
 `astra-backup-…/` inside that home. Writes are atomic **per file**, not across the whole set. Restore individual
 files from the printed backup to undo replacements; remove newly created files listed in the preview separately.
 Rerunning with the same settings does not create another backup. Existing sessions keep their own settings.
+To adopt the 872,000-token window, 784,800-token threshold and configured tier in **one** existing Astra
+session, use `freehand --resume ID --refresh-config` or type `/refresh` in that session. This
+[refreshes the model settings](config.md#refresh-a-session), not the instructions already in its history.
 
 ## Fast mode
 

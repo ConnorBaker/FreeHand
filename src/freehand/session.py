@@ -250,6 +250,8 @@ def write_settings(data: dict[str, Any]) -> None:
 
 
 CONNECTION_SETTINGS = ("provider", "gateway", "reasoning_effort", *PROVIDER_SETTINGS)
+MODEL_DEFAULT_KEYS = ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes", "request_extra")
+REFRESH_KEYS = (*MODEL_DEFAULT_KEYS, "service_tier", "model_defaults", "model_options", "compaction")
 
 
 def sync_connection(data: dict[str, Any]) -> None:
@@ -666,6 +668,11 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
             options = profiles[ids[0]]["config"].get("model_options")
             if isinstance(options, dict) and isinstance(options.get(overrides["model"]), dict):
                 connections.activate(settings, ids[0])
+    return _config_from_settings(settings, cwd, interactive, overrides)
+
+
+def _config_from_settings(settings: dict[str, Any], cwd: Path, interactive: bool,
+                          overrides: dict[str, Any] | None) -> dict[str, Any]:
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -692,9 +699,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
-    config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
-                                ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
-                                 "request_extra")}
+    config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in MODEL_DEFAULT_KEYS}
     # A one-off Fast request is not a connection-wide default for subsequent /model switches.
     config["model_defaults"]["service_tier"] = config.get("service_tier")
     check_speed(config, overrides or {})
@@ -706,6 +711,68 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config
+
+
+def _refreshed_settings(saved: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the saved model as for a new session, without switching to the active connection or its model."""
+    from freehand import connections
+    from freehand.workbench import validate_advanced
+
+    settings = read_settings()
+    if not settings and not settings_path().is_file():
+        raise SettingsError(f"No settings file at {settings_path()}.")
+    cid = saved.get("connection_id") or "current"
+    if cid == (settings.get("active_connection") or "current"):
+        profile = settings
+    else:
+        profiles = settings.get("connections")
+        entry = profiles.get(cid) if isinstance(profiles, dict) and isinstance(cid, str) else None
+        profile = entry.get("config") if isinstance(entry, dict) else None
+        if not isinstance(profile, dict):
+            raise SettingsError("This session's connection is no longer saved.")
+    model = saved.get("model")
+    if not isinstance(model, str) or not model:
+        raise SettingsError("The session has no saved model.")
+    # Check model options before they participate in model_changes(). An existing CLI endpoint need not
+    # meet the browser's restrictions for new connections; the resolved route must match exactly instead.
+    source = connections.config_of(profile)
+    validate_advanced({k: v for k, v in source.items() if k in REFRESH_KEYS})
+    if not isinstance(source.get("provider", providers.RESPONSES), str):
+        raise SettingsError("Invalid connection provider.")
+    if "compaction" in settings:
+        source["compaction"] = settings["compaction"]
+    fresh = _config_from_settings(source, Path(saved.get("workdir") or "."), False, {"model": model})
+    if connections.identity(fresh) != connections.identity(saved):
+        raise SettingsError("The saved connection no longer matches this session's endpoint or authentication.")
+    return {key: fresh[key] for key in REFRESH_KEYS if key in fresh}
+
+
+def refresh_config(agent: Agent, overrides: dict[str, Any] | None = None, *, saved_model: str | None = None) -> None:
+    """Refresh just this session's model settings. Resolve run-only choices separately, never into the snapshot."""
+    from freehand import connections
+
+    try:
+        with _file_lock(agent.h, "session.lock"):
+            saved = agent.session_config()
+            if (saved.get("connection_id") != agent.cfg.get("connection_id")
+                    or connections.identity(saved) != connections.identity(agent.cfg)
+                    or saved.get("model") != (saved_model or agent.cfg.get("model"))):
+                raise SettingsError("The session's model or connection changed. Reopen it before refreshing.")
+            changes = _refreshed_settings(saved)
+            # Removed options must fall back to the runtime defaults, not the previous snapshot's values.
+            updated = {k: v for k, v in saved.items() if k not in REFRESH_KEYS}
+            updated.update(changes)
+            live = {k: v for k, v in agent.cfg.items() if k not in REFRESH_KEYS}
+            live.update({k: DEFAULT_CONFIG[k] for k in REFRESH_KEYS if k in DEFAULT_CONFIG})
+            live.update(changes, model=saved["model"])
+            apply_run_overrides(live, overrides or {})
+            if updated != saved:
+                _atomic_write_json(agent.h / "config.json", updated)
+            agent.cfg = live
+            if agent.provider.name == providers.COPILOT:
+                agent.provider.apply_window(agent)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SettingsError(f"Cannot refresh session settings: {exc}") from None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,

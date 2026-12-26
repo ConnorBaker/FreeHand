@@ -43,7 +43,7 @@ from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, contextlog, export, hooks, inputs, meter,
                       questions, session, style, tui, usercommands)
-from freehand.runtime import auth, goals, osutil, providers
+from freehand.runtime import auth, compaction, goals, osutil, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -65,6 +65,7 @@ COMMAND_GROUPS = [
     ("Session", {
         "/new": "start a new session in this directory",
         "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
+        "/refresh": "save current model defaults and compaction settings to this session (may enable Fast)",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
         "/ps": "list running, unreported and recent commands",
@@ -1407,6 +1408,8 @@ class Interactive:
         self.status_cmd = hooks.StatusLineCommand(self.status_payload, cwd, on_update=self.refresh,
                                                    idle=lambda: not self.busy)
         self.open(session_dir)
+        self.run_overrides = {k: v for k, v in (overrides or {}).items()
+                              if k in ("model", "reasoning_effort", "service_tier")}
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
         self.first = None if self.setup_due else first
@@ -1417,6 +1420,7 @@ class Interactive:
         if hasattr(self, "agent"):
             self.agent.close_transport()
         self.dir = session_dir
+        self.run_overrides: dict[str, Any] = {}
         self.agent = Agent(session_dir)
         if session_dir not in self.question_boxes:
             self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
@@ -1428,6 +1432,7 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
+        self.saved_model = self.agent.cfg["model"]  # --model may change only the live value
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
@@ -2272,6 +2277,7 @@ class Interactive:
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
     def set_config(self, key: str, value: Any) -> bool:
+        previous_model = self.agent.cfg.get("model")
         try:
             switched = session.change_setting(self.agent, key, value)
         except (RuntimeError, ValueError, OSError) as exc:
@@ -2280,6 +2286,12 @@ class Interactive:
         if switched and self.agent.items:
             name = providers.FORMAT_NAMES[self.agent.provider.name]
             self.say(f"Switched to the {name} API; the transcript was converted and earlier reasoning left out.", "dim")
+        if key == "model":
+            self.saved_model = value
+        if key == "model" and value != previous_model:
+            self.run_overrides.clear()
+        else:
+            self.run_overrides.pop(key, None)
         session.save_session_setting(self.agent.cfg, key, value)
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
@@ -2696,6 +2708,7 @@ class Interactive:
                 # Run-local like a resume flag: never promote an expensive tier to the connection default.
                 fast = arg == "on" or (not arg and cfg.get("service_tier") not in providers.FAST_TIERS)
                 cfg["service_tier"] = "priority" if fast else "default"
+                self.run_overrides["service_tier"] = cfg["service_tier"]
             tier = cfg.get("service_tier")
             speed = "Fast (higher usage)" if tier in providers.FAST_TIERS else tier or "server default"
             last = self.agent.last_service_tier or "unreported"
@@ -2808,6 +2821,17 @@ class Interactive:
             self.say(f"New session {self.dir.name}", "dim")
         elif cmd == "/resume":
             self.resume()
+        elif cmd == "/refresh":
+            if arg:
+                self.say("Usage: /refresh (only the open session)", "err")
+                return None
+            try:
+                session.refresh_config(self.agent, self.run_overrides, saved_model=self.saved_model)
+            except session.SettingsError as exc:
+                self.say(str(exc), "err")
+                return None
+            self.status_cmd.trigger()
+            self.say(refresh_summary(self.agent.cfg))
         elif cmd == "/rename":
             if arg:
                 session.set_title(self.dir, arg)
@@ -3265,9 +3289,12 @@ class Interactive:
             self.say(f"Cannot fork: {exc}", "dim")
             return
         previous = self.agent.cfg
+        overrides = self.run_overrides
         self.open(d)
         if self.agent.provider.name == providers.RESPONSES and previous["model"] == self.agent.cfg["model"]:
             self.agent.cfg["service_tier"] = previous.get("service_tier")
+            if "service_tier" in overrides:
+                self.run_overrides["service_tier"] = overrides["service_tier"]
         self.forget_inputs()
         self.start_over()
         self.say(f"Forked into {d.name}; the conversation goes on here. {before} is kept as it was: "
@@ -3761,8 +3788,22 @@ class JsonEvents:
 JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an event changes its meaning or loses a field
 
 
+def refresh_summary(cfg: dict[str, Any]) -> str:
+    window = cfg.get("context_window")
+    opts = compaction.settings(cfg)
+    threshold = compaction.threshold(cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+    label = "compaction" if opts["enabled"] else "overflow fallback"
+    parts = [str(cfg["model"]), str(cfg["reasoning_effort"]),
+             f"context {window:,}" if window else "context unknown",
+             f"{label} {threshold:,}" if threshold else "no compaction threshold"]
+    if cfg.get("provider") == providers.RESPONSES:
+        tier = cfg.get("service_tier")
+        parts.append("Fast requested (higher usage)" if tier in providers.FAST_TIERS else tier or "server default")
+    return "Refreshed session settings. This run: " + " · ".join(parts)
+
+
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, refresh_config: bool = False) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
@@ -3821,7 +3862,11 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         else:
             agent.start()
             try:
-                session.apply_run_overrides(agent.cfg, overrides or {})
+                if refresh_config:
+                    session.refresh_config(agent, overrides)
+                    console.print(Text(refresh_summary(agent.cfg)))
+                else:
+                    session.apply_run_overrides(agent.cfg, overrides or {})
                 problem = session.credentials_problem(agent.cfg)
             except session.SettingsError as exc:
                 problem = str(exc)

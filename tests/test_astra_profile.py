@@ -9,6 +9,7 @@ import pytest
 
 from freehand import connections, session, ui
 from freehand.runtime import compaction, providers
+from freehand.runtime.agent import Agent
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gpt-6.3-astra"
@@ -312,6 +313,13 @@ def test_upgrade_to_extended_astra_and_fast_is_scoped_and_reversible(isolated_ho
     prior = json.loads((saved / "config.json").read_text())
     assert prior["service_tier"] == "auto" and prior["context_window"] == 272000
     assert compaction.settings(prior) == {"enabled": True, **OLD_BUDGET}
+    agent = Agent(saved)
+    agent.start()
+    session.refresh_config(agent)
+    for refreshed in (agent.cfg, json.loads((saved / "config.json").read_text())):
+        assert refreshed["model_options"][MODEL] == ASTRA_OPTIONS
+        assert all(refreshed[key] == value for key, value in ASTRA_OPTIONS.items())
+        assert compaction.settings(refreshed) == {"enabled": True, **ASTRA_BUDGET}
     assert any((p / "config.json").read_bytes() == original for p in isolated_home.glob("astra-backup-*"))
     assert "up to date" in install("--fast") and "up to date" in install()
     for interactive in (True, False):

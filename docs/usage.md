@@ -9,6 +9,7 @@ freehand status           # which credentials are there
 cd your/project
 freehand                  # interactive session in this directory
 freehand -c               # continue the last session here (--resume to pick one)
+freehand --resume ID --refresh-config   # save today's model and compaction settings to this session
 freehand -p "fix the failing test"   # headless: activity on stderr, the final summary on stdout
 freehand -p "..." --json  # headless with one JSON event per line on stdout
 freehand -c -p "and now the tests"   # headless: the next message of the last session here (--resume ID for another)
@@ -119,6 +120,7 @@ sharing.
 | `/fast` (`on`, `off`, `status`) | toggle or inspect [Fast mode](config.md#responses-processing-tier) (higher usage) |
 | `/model`, `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers; `/model` also takes a name it does not list |
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
+| `/refresh` | [refresh this session’s model and compaction settings](config.md#refresh-a-session) (may enable Fast) |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/goal` | show the session goal; `/goal <objective>` starts one and checks completion ([details](#session-goals)) |
@@ -463,7 +465,8 @@ reaches `max_turns` or `max_cost_usd`, Freehand stops any remaining background c
 - `-p -` reads the task from standard input. Standard input is read only when asked for like this.
 - `-c -p TASK` sends TASK as the next message of the most recent session in this directory, and
   `--resume ID -p TASK` of a given one. The session keeps its provider; `--model`, `--effort` and (on Responses)
-  `--fast` or `--no-fast` apply to this run.
+  `--fast` or `--no-fast` apply to this run. Add `--refresh-config` to persist the latest model defaults and
+  compaction settings before applying those temporary flags. The refresh summary goes to stderr.
 - Nobody is asked whether to trust the folder, so a folder you have not trusted runs without its `AGENTS.md` and
   project skills, and stderr says so when it has them.
 - A task or message that is a slash command of the kind that is a message (your own, a trusted project's, a
