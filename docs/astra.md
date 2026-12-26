@@ -91,9 +91,9 @@ freehand --provider openai-chat --api-base https://api.mistral.ai/v1 \
   --api-key-env MISTRAL_API_KEY --model mistral-5-flash
 ```
 
-Substitute `mistral-5-nano` for Nano. With this profile the command uses `max`; add `--effort low` or
-`--effort high` to override it. The explicit route and key variable must uniquely match a saved connection
-with options for the model. This selection is in memory only. In the browser, browsing the Mistral group
+Substitute `mistral-5-nano` for Nano. With this profile the command uses `high`, matching Vibe's catalog default; add
+`--effort low` or `--effort max` to override it. The explicit route and key variable must uniquely match a saved
+connection with options for the model. This selection is in memory only. In the browser, browsing the Mistral group
 does not change your default, but **picking a model from another connection** on the new-conversation page
 does. Pick Astra under OpenAI again to switch back. Existing sessions stay on their original connections.
 
@@ -102,8 +102,8 @@ does. Pick Astra under OpenAI again to switch back. Existing sessions stay on th
 | Model | Effort | Local window | Summarize above | Reserve | Keep recent |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `gpt-6.3-astra` | `max` | 872,000 | 784,800 | 87,200 | 50,000 |
-| `mistral-5-flash` | `max` | 1,048,576 | 400,000 | 65,536 | 150,000 |
-| `mistral-5-nano` | `max` | 1,048,576 | 400,000 | 65,536 | 150,000 |
+| `mistral-5-flash` | `high` | 1,048,576 | 400,000 | 65,536 | 150,000 |
+| `mistral-5-nano` | `high` | 1,048,576 | 400,000 | 65,536 | 150,000 |
 
 The versioned IDs `mistral-5-0-flash` and `mistral-5-0-nano` have the same settings. The windows and efforts
 are connection-specific `model_options`. [Compaction](config.md#optional-context-compaction) is enabled for
@@ -165,14 +165,19 @@ Sources checked 2026-12-26, Codex 0.180.0:
 [math]: https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630
 [prefix]: https://developers.openai.com/api/docs/guides/keep-prefix-unchanged
 
-## Why 400k for Mistral 5?
+## Static Vibe 3.2.9 settings for Mistral 5
+
+The checked-in profile was reviewed against the public Vibe 3.2.9 [source revision][vibe-catalog]; it does not
+contact Vibe or update automatically. The known-model table gives Flash and Nano a 1,048,576-token window,
+text/image input and `low`, `high`, `max` reasoning. For a catalog entry, Vibe's default-level rule selects `high`
+when that curated set includes it, so the profile pins `high` explicitly rather than relying on a client default.
 
 On 2026-12-25, Mistral's Vibe Code catalog returned `parameters.auto_compact_threshold = 400000` for both
 Flash and Nano. The profile uses that model-specific value, not Vibe's generic fallback. See the
 [Vibe configuration reference](https://docs.mistral.ai/vibe/code/cli/configuration-reference) and the
 [Vibe source revision][vibe-catalog]. This is a summarization policy, not an API context limit or a
-[pricing threshold](usage.md#mistral-5-api-prices). The reserve and recent-history budgets are Freehand
-profile choices. The installer uses the checked-in values without contacting Mistral.
+[pricing threshold](usage.md#mistral-5-api-prices). The reserve and recent-history budgets remain Freehand
+profile choices. The installer uses the checked-in values without contacting Mistral or Vibe.
 
 [vibe-catalog]: https://github.com/mistralai/mistral-vibe/commit/41cad90b80efbb33d2f6f6d23acca4cdef74d737
 

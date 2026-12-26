@@ -18,10 +18,10 @@
         "auth": "api_key",
         "model": "mistral-5-flash",
         "model_options": {
-          "mistral-5-flash": {"reasoning_effort": "max", "context_window": 1048576},
-          "mistral-5-0-flash": {"reasoning_effort": "max", "context_window": 1048576},
-          "mistral-5-nano": {"reasoning_effort": "max", "context_window": 1048576},
-          "mistral-5-0-nano": {"reasoning_effort": "max", "context_window": 1048576}
+          "mistral-5-flash": {"reasoning_effort": "high", "context_window": 1048576},
+          "mistral-5-0-flash": {"reasoning_effort": "high", "context_window": 1048576},
+          "mistral-5-nano": {"reasoning_effort": "high", "context_window": 1048576},
+          "mistral-5-0-nano": {"reasoning_effort": "high", "context_window": 1048576}
         }
       }
     }
