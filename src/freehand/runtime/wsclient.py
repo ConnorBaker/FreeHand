@@ -120,7 +120,17 @@ class WebSocket:
                 self._buf += chunk
             head, _, self._buf = self._buf.partition(b"\r\n\r\n")
             first, *rest = head.decode("latin-1").split("\r\n")
-            got = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in rest)}
+            got: dict[str, str] = {}
+            for i, line in enumerate(rest):
+                name, _, value = line.partition(":")
+                field = name.strip().lower()
+                if field == "x-request-id":
+                    # A last-wins dict would turn a duplicate or folded header into apparent evidence.
+                    folded = i + 1 < len(rest) and rest[i + 1].startswith((" ", "\t"))
+                    bad = field in got or name != name.strip() or folded
+                    got[field] = "" if bad else value.lstrip(" \t")
+                else:
+                    got[field] = value.strip()
             status = int(first.split()[1]) if len(first.split()) > 1 and first.split()[1].isdigit() else 0
             if status != 101:
                 body = self._buf

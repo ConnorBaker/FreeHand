@@ -59,6 +59,52 @@ def request_items(agent: Any, provider: Any) -> list[dict[str, Any]]:
     return progress.for_request(agent, provider, imagefiles.outgoing(agent, provider.name))
 
 
+_ID_TAIL = r"[a-zA-Z0-9]+(?:[_-][a-zA-Z0-9]+)*"
+_REQUEST_ID = re.compile(r"req[_-]" + _ID_TAIL + r"|[a-fA-F0-9]{32}|"
+                         r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+
+
+def request_id(headers: Any) -> str | None:
+    """Only a single recognized identifier is safe to copy out of the provider's response headers."""
+    if hasattr(headers, "get_all"):                       # HTTPMessage.get() hides duplicates
+        if getattr(headers, "defects", None):             # parsing may have stopped before a duplicate
+            return None
+        values = headers.get_all("X-Request-ID") or []
+    elif hasattr(headers, "items"):
+        values = []
+        for name, value in headers.items():
+            if isinstance(name, str) and name.strip().lower() == "x-request-id":
+                values.append(value if name == name.strip() else None)
+    else:
+        return None
+    if len(values) != 1:
+        return None
+    value = values[0]
+    return value if isinstance(value, str) and len(value) <= 128 and _REQUEST_ID.fullmatch(value) else None
+
+
+def response_id(data: Any) -> str | None:
+    """An event's own id does not identify its response. Don't guess between conflicting sources."""
+    if not isinstance(data, dict):
+        return None
+    candidates = [data.get("response_id")]
+    if isinstance(data.get("response"), dict):
+        candidates.append(data["response"].get("id"))
+    event = any(key in data for key in ("type", "event", "event_id"))
+    if not event and (data.get("object") == "response" or data.get("status") in ("completed", "incomplete", "failed")):
+        candidates.append(data.get("id"))
+    found = None
+    for value in candidates:
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > 128 or not re.fullmatch("resp_" + _ID_TAIL, value):
+            return None
+        if found is not None and found != value:
+            return None
+        found = value
+    return found
+
+
 class StreamFailure(Exception):
     """The stream reported a failure (`response.failed` or an `error` event) after the HTTP 200."""
 
@@ -67,6 +113,7 @@ class StreamFailure(Exception):
         self.code = code
         self.body = body
         self.retry_after = retry_after
+        self.response_id: str | None = None
         if retry_after is None:
             try:
                 data = json.loads(body)
@@ -78,6 +125,7 @@ class StreamFailure(Exception):
 
 def _stream_failure(data: dict[str, Any]) -> StreamFailure:
     """Keep both the event and upstream error codes; a gateway can report different ones."""
+    rid = response_id(data)
     if isinstance(data.get("response"), dict) and data["response"].get("error"):
         data = {**data, "error": data["response"]["error"]}
         del data["response"]
@@ -85,7 +133,9 @@ def _stream_failure(data: dict[str, Any]) -> StreamFailure:
     code = data.get("code")
     if isinstance(error, dict):
         code = code or error.get("code") or error.get("type")
-    return StreamFailure(code, json.dumps(data))
+    failure = StreamFailure(code, json.dumps(data))
+    failure.response_id = rid
+    return failure
 
 
 def refusal_details(resp: dict[str, Any]) -> Any:
@@ -205,9 +255,11 @@ _REDIRECT_ERROR = "The API returned a redirect. Configure the final API address 
 class HTTPStatusError(Exception):
     """An API answered with an error status. call_model turns it into a ModelError and decides on retries."""
 
-    def __init__(self, status: int, body: str, retry_after: float | None = None) -> None:
+    def __init__(self, status: int, body: str, retry_after: float | None = None,
+                 request_id: str | None = None) -> None:
         super().__init__(f"HTTP {status}")
         self.status, self.body, self.retry_after = status, body, retry_after
+        self.request_id = request_id
 
 
 def _retry_after(headers: Any) -> float | None:
@@ -496,7 +548,8 @@ class Responses:
                 # A missing upgrade route is not a refusal of a prompt. All other HTTP errors must pass
                 # through the same policy, authentication, rate-limit and retry checks as a regular POST.
                 if exc.status not in (404, 405, 426):
-                    raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
+                    raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers),
+                                          request_id(exc.headers)) from None
                 agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", handshake=exc)
             except (ws.Closed, OSError) as exc:
                 agent._check_cancel()
@@ -866,7 +919,10 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 agent._resp = resp
                 try:
                     ctype = resp.headers.get("Content-Type") or ""
-                    if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
+                    sse = "event-stream" in ctype or (bool(body.get("stream")) and "json" not in ctype)
+                    status = getattr(resp, "status", None)
+                    agent._http_evidence = (status if type(status) is int else None, request_id(resp.headers), sse)
+                    if sse:
                         try:
                             with _StallWatch(tracker, stall_timeout(agent)) as watch:
                                 return read_stream(watch.lines(resp))
@@ -878,10 +934,11 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 finally:
                     agent._resp = None
     except urllib.error.HTTPError as exc:
+        rid = request_id(exc.headers)
         if 300 <= exc.code < 400:
             exc.close()
-            raise HTTPStatusError(exc.code, _REDIRECT_ERROR) from None
-        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
+            raise HTTPStatusError(exc.code, _REDIRECT_ERROR, request_id=rid) from None
+        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers), rid) from None
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
