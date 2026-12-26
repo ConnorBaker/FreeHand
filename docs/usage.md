@@ -212,6 +212,29 @@ different question. Local files, including the original `task.md`, are not redac
 
 ### Reviewing a provider stop
 
+Freehand automatically prepares a **local Support draft** when a provider refusal stops a turn or a request is
+flagged during a turn. You don't need to run a command or enable tracing. Nothing is uploaded or copied to the
+clipboard automatically.
+
+- **Terminal:** a stop shows the draft and its location, including when you reopen the stopped session.
+  An earlier flag shows its file location without replacing the final answer.
+- **Browser:** expand **Support draft (local · not sent)** under the receipt. **Copy draft for review** copies
+  only the message, not the provider's raw error or the surrounding conversation.
+- **Headless workers and editor sessions:** the draft is saved even when nobody is watching. A top-level
+  `-p` run prints the location on stderr. The draft isn't added to JSON results, editor messages or model input.
+
+Inside the session folder (normally `~/.freehand/sessions/SESSION/`), each terminal refusal gets a
+`support/turn-N.txt` before Freehand waits for running jobs. Earlier flags are saved separately as
+`support/turn-N-flag-M.txt`, even if the turn later succeeds. They show up as individual request notices, not
+failed turns. Each file contains a complete message for review, with no fields you have to fill in.
+
+After cleanup the terminal, browser, headless and editor clients also save a **private** snapshot of linked jobs
+and workers in `log/stops/turn-N.txt`. Don't send that file. Reopening a hold doesn't create a new incident.
+If saving the Support draft fails, you can still copy the preview. Freehand rebuilds the preview from the receipt,
+not from edits to a saved file. A reporting failure doesn't change the provider's decision.
+
+For older incidents, updated job details or a second copy, these read-only views are optional:
+
 ```sh
 freehand trace SESSION --stops             # latest stop, jobs and linked workers; lists earlier stop turns
 freehand trace SESSION --stops --turn N    # select an earlier local turn, not an API request number
@@ -237,9 +260,9 @@ inherit either. An HTTP 200 stream may still contain a refusal. A response ID is
 ambiguous or unavailable fields (including older receipts and private model aliases) are shown as `unknown`;
 the report never guesses from the error text, installed package, or current session configuration.
 
-`--support` prints just one draft to standard output. It omits prompts, error text, activity, paths, local IDs,
-runtime hashes and authentication data. Review the provider identifiers, add a brief redacted task description
-and only safe error wording, and use your provider's support channel if appropriate. For OpenAI, see
+`--support` prints one draft in the same format as the automatic report. Drafts omit prompts, error text,
+activity, paths, local IDs, runtime hashes and authentication data. Review the provider identifiers before
+sharing. You can add a short redacted task description or safe error wording if helpful. For OpenAI, see
 [reporting a suspected mistake](https://help.openai.com/en/articles/20001326) and
 [contacting Support](https://help.openai.com/en/articles/6614161). Keep related examples in one case. A draft
 is not a submission, a finding of error, or an appeal. The original journal, output and traces remain private

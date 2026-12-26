@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, contextlog, export, hooks, inputs, questions, session, ui
+from freehand import attachments, contextlog, export, hooks, inputs, questions, session, stops, ui
 from freehand.runtime import osutil
 from freehand.runtime.agent import HANDOFF_GRACE_S, Agent, Cancelled, SessionBusy, SessionChanged, image_part
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -235,6 +235,9 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
             if out and out[-1]["type"] == "assistant":
                 out[-1]["cut"] = True                    # what the model was writing when it was stopped
             out.append({"type": "interrupt", "at": e.get("ts")})
+        elif k == "provider_flag":
+            if preview := stops.preview(e):
+                out.append({"type": k, "at": e.get("ts"), **preview})
         elif k == "refusal":
             out.append({"type": "turn_end", "status": "stopped_refusal", "summary": ""})
         elif k == "turn_end":
@@ -242,7 +245,8 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
             if (e["status"] == "stopped_refusal" and out
                     and out[-1] == {"type": "turn_end", "status": "stopped_refusal", "summary": ""}):
                 out.pop()
-            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
+            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts"),
+                        **stops.preview(e)})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
         elif k in ("bash", "apply_patch", "view_image", "request_user_input"):
@@ -308,6 +312,7 @@ class Controller:
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         self._reply_start = 0                             # journal offset before the current call
+        self._submission_after: int | None = None          # last turn before a pending live receipt
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
         # session's lock, and what it does goes into the journal. A watcher follows it for the page.
         self.elsewhere = self.locked_elsewhere()
@@ -338,6 +343,8 @@ class Controller:
                 pass  # An optional inbox marker must not make an otherwise completed turn fail.
         with self.lock:
             kind = event.get("type")
+            if kind in ("turn_end", "idle"):
+                self._submission_after = None
             if kind == "retry":
                 self.retry = dict(event)
             elif kind in ("model_call", "text", "reasoning", "tool_start", "retry_end", "turn_end",
@@ -389,10 +396,11 @@ class Controller:
                 return None
             with self.lock:
                 said, start, seq = self._said, self._reply_start, self.seq
-                held = self.doing and self.doing["kind"] == "job_hold"
-            # The refusal is durable before the jobs finish. Replaying it now would fold the live
-            # row and duplicate the terminal receipt that the controller still owes this window.
-            if held:
+                pending = (self._submission_after is not None and self.agent.meta["turn"] > self._submission_after
+                           and self.agent.last_stop is not None)
+            # The refusal can reach disk before job cleanup, change summaries and local diagnostics
+            # finish. The live turn_end (and its draft) will follow this sequence number.
+            if pending:
                 rows = page["history"]
                 for i in range(len(rows) - 1, -1, -1):
                     if rows[i]["type"] == "user" and not rows[i].get("queued"):
@@ -597,6 +605,9 @@ class Controller:
                 status, output = questions.receipt(output)
                 ok = bool(status)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+        elif kind == "provider_flag":
+            if preview := stops.preview(data):
+                self.emit({"type": kind, **preview})
         elif kind in ("goal", "job_hold"):
             self.emit({"type": kind, **data})
         elif kind == "compaction_start":
@@ -944,6 +955,8 @@ class Controller:
             nonlocal kept
             kept = ui.stop_reply(self.agent, self._said, self._said_at)
 
+        with self.lock:
+            self._submission_after = self.agent.meta["turn"]
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
                                                 on_cancel=stopped, **({"goal": goal} if goal else {}))
@@ -979,11 +992,15 @@ class Controller:
             self.report_changes(snap.get("commit"))
         else:
             finish_text()
+        draft = {}
         if status == "stopped_refusal":
             self.fresh = not self.agent.items
+            if self.agent.last_stop:
+                stops.snapshot(self.agent)
+                draft = stops.preview(self.agent.meta)
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
+                   "elapsed_s": elapsed_s, **draft})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():

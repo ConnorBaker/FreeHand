@@ -60,6 +60,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import osutil as _osutil
     from . import calltrace as _trace
     from . import imagefiles as _images
+    from . import support as _support
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -75,6 +76,7 @@ except ImportError:                    # run as a script (container mode): its o
     import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import imagefiles as _images  # noqa: E402
+    import support as _support  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -181,6 +183,10 @@ PRICING: dict[str, dict[str, Any]] = {
                  "long_above": 200_000},
     "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
 }
+
+
+def stop_evidence(event: dict) -> dict:
+    return _support.evidence(event, PRICING, POLICY_STOPS)
 
 
 def cached_pricing(model: str) -> dict[str, Any] | None:
@@ -938,6 +944,7 @@ class Agent:
         self._summary = ""                              # the reasoning summary part being streamed
         self.surface = "runtime"
         self.last_stop: dict[str, Any] | None = None
+        self.support_path: Path | None = None
         self._trace_incomplete = False
         self._journal_incomplete = False
         self._runtime_hash: str | None = None
@@ -1285,8 +1292,9 @@ class Agent:
         return added
 
     # ---- classifier refusals ------------------------------------------------------------------------------------- #
-    def _stop_evidence(self, error: ModelError | None = None, *, details: Any = None, http_error: bool = False,
-                       request_id: str | None = None, response_id: str | None = None, refresh: bool = False) -> None:
+    def _provider_evidence(self, error: ModelError | None = None, *, details: Any = None, http_error: bool = False,
+                           request_id: str | None = None, response_id: str | None = None,
+                           refresh: bool = False) -> dict[str, Any]:
         # Use the wire status, not ModelError.status: the latter includes synthetic retry categories.
         transport = "http" if refresh else self._last_transport
         status = None
@@ -1311,7 +1319,7 @@ class Agent:
             filtered = isinstance(details, dict) and details.get("type") == "content_filter"
             signal = "content_filter" if filtered else "refusal"
         model = self.cfg.get("model")
-        self.last_stop = {
+        return {
             "ts": round(now(), 3), "surface": self.surface, "provider": self.provider.name,
             "model": model if isinstance(model, str) and model in PRICING else None,
             "phase": "cache_refresh" if refresh else "compaction" if self._compacting else "request",
@@ -1322,14 +1330,46 @@ class Agent:
             "version": VERSION, "src_hash": self._runtime_hash,
         }
 
+    def _report_flag(self, exc: _providers.HTTPStatusError | StreamFailure) -> None:
+        # Individual flags are not turn outcomes. Never set last_stop or a restart guard for one.
+        if not self._admission:
+            return
+        self._flag_number += 1
+        if isinstance(exc, StreamFailure):
+            raw = self._provider_evidence(ModelError(200, exc.body, exc.code), response_id=exc.response_id)
+        else:
+            raw = self._provider_evidence(ModelError(exc.status, exc.body), http_error=True, request_id=exc.request_id)
+        turn = self.meta["turn"]
+        fields = {"provider_flag": raw, "number": self._flag_number}
+        try:
+            text = _support.draft(stop_evidence({"provider_stop": raw}), flag=True)
+            _support.save(self.h, turn, text, flag=self._flag_number)
+        except Exception:  # noqa: BLE001 (still offer the in-memory receipt)
+            fields["support_save_failed"] = True
+        with contextlib.suppress(OSError):
+            self.journal("provider_flag", **fields)
+        self.observe("provider_flag", turn=turn, **fields)
+
+    def _stop_evidence(self, error: ModelError | None = None, **fields: Any) -> None:
+        self.last_stop = self._provider_evidence(error, **fields)
         # A cache refusal can precede the foreground exit by minutes. Even the trace and the terminal
         # receipt can fail. A bare restart during that gap must not reissue the request.
         if self._admission and (error is None or error.prompt_rejected()):
-            self.meta.update(status="stopped_refusal", finish_summary="Turn stopped. Check local receipts.")
+            self.meta.update(status="stopped_refusal", finish_summary="Turn stopped. Check local receipts.",
+                             provider_stop=self.last_stop)
             self.save_meta()
+            # A foreground command or held jobs can outlive the client. Prepare the shareable file
+            # now, independently of receipts and well before a display or a journal write can fail.
+            try:
+                text = _support.draft(stop_evidence(self.meta))
+                self.support_path = _support.save(self.h, self.meta["turn"], text)
+            except Exception:  # noqa: BLE001 (a diagnostic failure must not unstop the request)
+                self.meta["support_save_failed"] = True
 
     def _record_refusal(self, summary: str, **fields: Any) -> None:
         self.meta.update(status="stopped_refusal", finish_summary=summary)
+        if self.meta.get("support_save_failed"):
+            fields["support_save_failed"] = True
         if self._trace_incomplete:
             fields["trace_incomplete"] = True
         if self._journal_incomplete:
@@ -1609,7 +1649,8 @@ class Agent:
         return min(100, max(0, int(default if value is None else value)))
 
     def _backoff(self, wait: float, reason: str, attempt: int, status: int | None = None, detail: str = "",
-                 *, layer: str = "stream", max_retries: int | None = None) -> bool:
+                 *, layer: str = "stream", max_retries: int | None = None,
+                 flag: _providers.HTTPStatusError | StreamFailure | None = None) -> bool:
         # An explicitly configured legacy budget remains an additional cap on waits, not a request deadline.
         budget = self.cfg.get("retry_budget_s")
         if budget is not None and self._retry_waited + wait > float(budget):
@@ -1618,6 +1659,10 @@ class Agent:
         self.observe("retry", reason=reason, status=status, wait_s=wait, attempt=attempt + 1,
                      detail=detail[:2000], layer=layer, max_retries=max_retries,
                      retry_at=time.time() + wait, waiting_for_network=layer == "connection")
+        # Only after the budget check: a final refusal has its own receipt for this same response.
+        if flag is not None:
+            with contextlib.suppress(Exception):  # optional diagnostics can't change the request outcome
+                self._report_flag(flag)
         self._sleep(wait)
         self._retry_waited += wait
         if status == 429 or (status is not None and status >= 500):
@@ -1850,7 +1895,7 @@ class Agent:
         stands: check_provider_error runs the terminal path (admission, stop evidence) and raises."""
         wait = exc.retry_after if exc.retry_after is not None else retry_delay(retries)
         if self._backoff(wait, "the provider rejected the prompt", retries, None,
-                         error_detail(exc.body), max_retries=limit):
+                         error_detail(exc.body), max_retries=limit, flag=exc):
             return True
         self.check_provider_error(exc)
         return False
@@ -2573,6 +2618,7 @@ class Agent:
         """Headless: work on task.md until the model replies with no tool calls or pending background jobs,
         or a stop condition is reached."""
         with self._session_lock():
+            self.last_stop = self.support_path = None
             resumed = self.start()
             # A bare runtime restart has no new user input, even after a request-only refusal.
             if self.meta.get("conversation_stop") or self.meta["status"] == "stopped_refusal":
@@ -2792,6 +2838,7 @@ class Agent:
                 # Check under ownership before appending user input or starting a goal. A blocked
                 # invocation has known zero usage, distinct from a failure before loading the session.
                 if self.meta.get("conversation_stop"):
+                    self.last_stop = self.support_path = None
                     self.turn_start_meta = self.meta.copy()
                     return "stopped_refusal", CONVERSATION_STOP_MESSAGE
                 if clear_cancel:
@@ -2860,11 +2907,15 @@ class Agent:
             self._interactive = interactive
             if self.user_input is not None:
                 self.load_prompt()
+        self.meta.pop("provider_stop", None)
+        self.meta.pop("support_save_failed", None)
+        self.support_path = None
         # Keep session-wide turn numbers while giving each run its own loop budget.
         self.turn_start_meta = self.meta.copy()
         _workers.begin(self.h, self.meta, interactive)
         # Establish a trusted usage baseline even if the first call dies before the end of its batch.
         self.save_meta()
+        self.turn_start_meta["journal_position"] = self.meta["journal_position"]
         start_turn = self.meta["turn"]
         self._admission = _workers.Admission(self.h, self.meta)
         self._cache_stop = None
@@ -3064,6 +3115,7 @@ class Agent:
             if rollback is not None:  # Background results and messages can arrive during a forced summary.
                 rollback[0].extend(self.items[pending_start:])
             m["turn"] += 1
+            self._flag_number = 0
             self.recovery.output_turn = max(self.recovery.output_turn + 1, m["turn"])
             if rollback is None:
                 # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.

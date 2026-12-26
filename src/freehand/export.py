@@ -205,6 +205,8 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             yield {"kind": "changes", "files": ev.get("files") or [], "commit": ev.get("commit"), "to": ev.get("to")}
         elif kind == "rewind":
             yield {"kind": "rewind", "users": ev.get("users")}
+        elif kind == "provider_flag":
+            yield {k: ev.get(k) for k in ("kind", "turn", "number", "provider_flag", "support_save_failed", "ts")}
         elif kind == "refusal":
             yield {"kind": "refusal", "details": ev.get("details")}
         elif kind == "turn_end":
@@ -212,7 +214,10 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             if legacy_prompt_error(status, summary):
                 # Neither the title nor a next-question suggestion should quote a pre-upgrade declined prompt.
                 status = "stopped_refusal"
-            yield {"kind": "turn_end", "status": status, "summary": summary, "ts": ev.get("ts")}
+            receipt = {"kind": "turn_end", "status": status, "summary": summary, "ts": ev.get("ts")}
+            if status == "stopped_refusal" and isinstance(ev.get("provider_stop"), dict):
+                receipt.update(provider_stop=ev["provider_stop"], support_save_failed=ev.get("support_save_failed"))
+            yield receipt
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
     if pending:

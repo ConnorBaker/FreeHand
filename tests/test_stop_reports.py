@@ -70,6 +70,7 @@ def test_http_stop_is_private_and_reports_never_invoke_the_model(tmp_path, ids, 
         for hidden in ("SENTINEL", "req_body", srv.url, str(tmp_path), a.h.name):
             assert hidden not in json.dumps(e) + draft + local
         assert real_hash not in draft and "turn 1" not in draft
+        assert a.support_path.read_text(encoding="utf-8") == draft
         assert meta(a.h) == old and receipts(a.h) == [rec]
         assert len(srv.requests) == 1 and auth == [False]
     finally:
@@ -114,6 +115,11 @@ def test_retry_and_subsequent_requests_cannot_supply_each_others_ids(tmp_path, s
         assert "req_current" in stops.report(a.h, support=True, turn=1)
         assert "req_retry" not in stops.report(a.h, turn=1)
         assert "Earlier stops" in stops.report(a.h)
+        assert sorted(p.name for p in (a.h / "support").iterdir()) == ["turn-1.txt", "turn-2.txt"]
+        for turn in (1, 2):
+            expected = stops.report(a.h, support=True, turn=turn)
+            assert (a.h / f"support/turn-{turn}.txt").read_text(encoding="utf-8") == expected + "\n"
+        assert a.support_path is None and not stops.preview(meta(a.h))
     finally:
         srv.close()
 
@@ -172,6 +178,7 @@ def test_nonrefusals_do_not_create_false_positive_drafts(tmp_path, status, code)
         a = client(tmp_path, srv)
         assert a.submit("test")[0] == "error" and len(srv.requests) == 1
         assert not receipts(a.h) and stops.report(a.h, support=True) is None
+        assert not (a.h / "support").exists() and not (a.h / "log/stops").exists()
     finally:
         srv.close()
 
@@ -183,7 +190,13 @@ def test_first_decline_visible_on_reopen_without_adding_to_the_next_request(tmp_
         drv = Driver(a.h, tmp_path)
         try:
             drv.turn("unaccepted")
-            assert "--stops" in drv.out and not transcript(a.h)
+            assert "Support draft (local · not sent)" in drv.out and not transcript(a.h)
+            draft = a.h / "support/turn-1.txt"
+            private = a.h / "log/stops/turn-1.txt"
+            text = draft.read_text(encoding="utf-8").rstrip()
+            assert text == stops.report(a.h, support=True) and text in drv.out
+            assert str(draft) in drv.out and str(private) in drv.out
+            assert private.read_text(encoding="utf-8").rstrip() == stops.report(a.h)
             event, = receipts(a.h)
             assert event["provider_stop"]["surface"] == "terminal"
             assert event["provider_stop"]["code"] is None and event["provider_stop"]["signal"] == "policy_flag"
@@ -192,9 +205,11 @@ def test_first_decline_visible_on_reopen_without_adding_to_the_next_request(tmp_
         again = Driver(a.h, tmp_path)
         try:
             assert "Previous request stopped" in again.out and len(srv.requests) == 1
+            assert text in again.out and str(draft) in again.out and str(private) in again.out
             again.turn("another task")
             assert "New answer." in again.out and len(srv.requests) == 2
-            assert all(x not in str(srv.requests[1]) for x in ("unaccepted", "--stops", "provider_stop"))
+            hidden = ("unaccepted", "--stops", "provider_stop", "Support draft", "Subject:")
+            assert all(x not in str(srv.requests[1]) for x in hidden)
         finally:
             again.quit()
     finally:
@@ -218,6 +233,8 @@ def test_crash_recording_turn_end_does_not_resend_or_double_count(tmp_path, monk
             a.submit("test")
         assert agent.Agent(a.h).run() == 1 and len(srv.requests) == 1
         assert meta(a.h)["status"] == "stopped_refusal" and meta(a.h)["model_calls"] == 1
+        draft = stops.preview(meta(a.h))["support_draft"]
+        assert a.support_path.read_text(encoding="utf-8") == draft + "\n"
     finally:
         srv.close()
 

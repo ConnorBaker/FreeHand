@@ -527,3 +527,21 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def test_refusal_prepares_draft_locally_without_adding_it_to_acp_messages(peers, tmp_path):
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "private detail"}]}
+    srv = FakeResponses([[refusal]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "private request"))["result"] == {"stopReason": "refusal"}
+        directory = session.find(sid)
+        draft = (directory / "support/turn-1.txt").read_text(encoding="utf-8")
+        assert "(acp)" in draft and "private" not in draft and sid not in draft
+        assert (directory / "log/stops/turn-1.txt").is_file()
+        assert len(srv.requests) == 1 and "possible false positive" not in str(peer.seen)
+    finally:
+        srv.close()

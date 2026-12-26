@@ -1186,6 +1186,20 @@ const ENDINGS = {
   stopped_max_cost: "Stopped at this session's cost limit.",
 };
 
+function supportDraft(text, saveFailed) {
+  const box = el("details", "support-draft");
+  const heading = el("summary", "", "Support draft (local · not sent)");
+  if (saveFailed) heading.append(el("span", "save-failed", "Could not save the draft to disk."));
+  const preview = el("pre", "", text);
+  preview.tabIndex = 0;
+  const button = el("button", "btn", "Copy draft for review");
+  button.type = "button";
+  button.prepend(icon("copy"));
+  button.addEventListener("click", () => copy(text));
+  box.append(heading, preview, button);
+  return box;
+}
+
 function filesChip(ev) {
   const added = ev.files.reduce((n, f) => n + (f.added || 0), 0);
   const deleted = ev.files.reduce((n, f) => n + (f.deleted || 0), 0);
@@ -1927,6 +1941,15 @@ function showEvent(ev) {
       view.workDescription = toolDescription(ev.args) || view.workDescription;
       endTool(addTool(ev.name, ev.args), ev);
       break;
+    case "provider_flag": {
+      // The durable flag can arrive in opening history just before its live event.
+      if (!ev.support_draft || !/^\d+-\d+$/.test(ev.flag_id)) break;
+      if (!view.replaying && log.querySelector(`.support-draft[data-flag="${ev.flag_id}"]`)) break;
+      const box = supportDraft(ev.support_draft, ev.support_save_failed);
+      box.dataset.flag = ev.flag_id;
+      add(box);
+      break;
+    }
     case "job_hold":
       rollbackCall();
       closeBlocks();
@@ -2048,6 +2071,9 @@ function showEvent(ev) {
           again.addEventListener("click", () => tryAgain(n, asked));
           receipt.append(again);
         }
+      }
+      if (ev.status === "stopped_refusal" && typeof ev.support_draft === "string" && ev.support_draft) {
+        add(supportDraft(ev.support_draft, ev.support_save_failed));
       }
       if (ev.not_sent && ev.not_sent.length) {
         const back = !view.replaying && ev.give_back && ev.give_back.length;

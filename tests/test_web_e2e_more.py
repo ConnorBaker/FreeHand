@@ -842,6 +842,8 @@ def test_declined_message_can_be_followed_up_before_the_http_acknowledgement(tmp
     from fake_providers import DeclineOnce
 
     srv = DeclineOnce()
+    # The race requires a terminal decline before the delayed acknowledgement.
+    session.save_setting("stream_max_retries", 0)
     httpd, hub = serve(tmp_path, srv.url, page)
     try:
         # Delay only the acknowledgement, not the stream carrying the actual outcome.

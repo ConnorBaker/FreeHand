@@ -465,12 +465,13 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 
 /* a turn that is over: what led to its answer, behind one line */
 .turn { margin-top: 12px; margin-bottom: 4px; }
-.turn > summary { list-style: none; cursor: pointer; font-size: 13px; color: var(--muted); padding: 2px 0;
-                  display: flex; gap: 8px; align-items: center; width: max-content; max-width: 100%; }
-.turn > summary::-webkit-details-marker { display: none; }
-.turn > summary::after { content: "›"; color: var(--faint); transition: transform .12s; }
-.turn[open] > summary::after { transform: rotate(90deg); }
-.turn > summary:hover { color: var(--ink); }
+:is(.turn, .support-draft) > summary {
+  list-style: none; cursor: pointer; font-size: 13px; color: var(--muted); padding: 2px 0;
+  display: flex; gap: 8px; align-items: center; width: max-content; max-width: 100%; }
+:is(.turn, .support-draft) > summary::-webkit-details-marker { display: none; }
+:is(.turn, .support-draft) > summary::after { content: "›"; color: var(--faint); transition: transform .12s; }
+:is(.turn, .support-draft)[open] > summary::after { transform: rotate(90deg); }
+:is(.turn, .support-draft) > summary:hover { color: var(--ink); }
 .turn > summary .n { color: var(--faint); font-variant-numeric: tabular-nums; }
 .turn > summary .n::before { content: "· "; }
 /* while it works: how long, right after the count */
@@ -528,11 +529,14 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step .status { font-size: 12px; color: var(--faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .step.failed .status { color: var(--red); }
 .step.running .status { color: var(--pink); }
-.step pre { font: 12px/1.55 var(--mono); background: var(--codebg); border: 1px solid var(--hair);
-            border-radius: 8px; padding: 8px 12px; margin: 2px 0 8px; max-height: min(200px, 35vh); overflow: auto;
-            overscroll-behavior: contain; scrollbar-width: thin;
-            white-space: pre-wrap; overflow-wrap: anywhere; color: var(--soft); }
+.step pre, .support-draft pre {
+  font: 12px/1.55 var(--mono); background: var(--codebg); border: 1px solid var(--hair);
+  border-radius: 8px; padding: 8px 12px; margin: 2px 0 8px; max-height: min(200px, 35vh); overflow: auto;
+  overscroll-behavior: contain; scrollbar-width: thin;
+  white-space: pre-wrap; overflow-wrap: anywhere; color: var(--soft); }
 .step pre:empty { display: none; }
+.support-draft pre { max-height: min(360px, 45vh); user-select: all; }
+.support-draft .save-failed { color: var(--amber); }
 .step.shell::before { border-color: var(--ink); }
 .step .shared { font-size: 12px; color: var(--faint); }
 
@@ -1265,7 +1269,7 @@ dialog.picture[open]::backdrop { background-color: rgba(10, 10, 14, .78); }
 .round .i { animation: pop-in var(--swift) var(--ease); transform-origin: center; }
 #composer { transition: border-color var(--swift) ease-out, box-shadow var(--swift) ease-out; }
 #composer:focus-within { box-shadow: 0 3px 18px rgba(0, 0, 0, .06); }
-.turn > summary::after, .work > summary::after {
+:is(.turn, .work, .support-draft) > summary::after {
   transition: transform var(--swift) var(--ease); }
 
 /* one disclosure mark everywhere: the chevron the conversation uses, not the browser's triangle */

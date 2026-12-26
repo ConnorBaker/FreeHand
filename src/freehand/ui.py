@@ -42,8 +42,8 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, contextlog, export, hooks, inputs, meter,
-                      questions, session, style, supervision, tui, usercommands)
-from freehand.runtime import auth, compaction, goals, osutil, providers
+                      questions, session, stops, style, supervision, tui, usercommands)
+from freehand.runtime import auth, compaction, goals, osutil, providers, support
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -635,6 +635,21 @@ class Spinner:
             self.stream.flush()
 
 
+def flag_notice(console: Console, directory: Path, event: dict[str, Any]) -> None:
+    # An individual request can be flagged during a successful turn. Keep the answer prominent.
+    receipt = stops.preview(event)
+    if not receipt:
+        return
+    soft = not isinstance(console.file, tui.ScreenLog)
+    path = support.path(directory, event["turn"], flag=event["number"])
+    if receipt.get("support_save_failed"):
+        console.print(Text("Request flagged. Could not save the local Support draft. Nothing was sent.", style="warn"))
+        console.print(Text(receipt["support_draft"]), soft_wrap=soft)
+    else:
+        label = f"Request flagged · Support draft (local · not sent): {clean(path)}"
+        console.print(Text(label, style="dim"), soft_wrap=soft)
+
+
 class Renderer:
     """Shows what the agent does. *live* (interactive): a tool call is printed once it ends, with its outcome, while
     the input area shows it running; otherwise its header is printed when it starts."""
@@ -676,6 +691,7 @@ class Renderer:
         self._tail: tuple[Any, list[str]] = (None, [])
         self.logc: Any = None                # the full screen's LogConsole: lets a retry take a cut reply back
         self.call_state: tuple[Any, ...] | None = None
+        self.session_dir: Path | None = None
         self.set_theme(style.detect(theme))
 
     def paint_spinner(self, frame: str, words: str) -> str:
@@ -902,6 +918,11 @@ class Renderer:
             self.phase = "background"
             if kind == "job_hold":
                 self.notice(data["note"], "warn")
+        elif kind == "provider_flag" and self.live and self.session_dir:
+            flag_notice(self.c, self.session_dir, data)
+            # Redrawing a later partial response must not take the previous flag notice with it.
+            if self.logc and self.call_state:
+                self.call_state = (self.logc.mark(), *self.call_state[1:])
         elif kind == "retry":
             self.retry(data)
         elif kind == "transport_fallback":
@@ -1291,6 +1312,8 @@ class Renderer:
                     "images_before": entry.get("images_before"), "images_after": entry.get("images_after"),
                     "viewed": entry.get("viewed")}
             self.images_viewed(data) if data["viewed"] else self.context_edit(data)
+        elif k == "provider_flag":
+            self(k, entry)
         elif k == "goal":
             if entry["status"] in ("paused", "blocked", "budget_limited", "usage_limited") and self.in_turn:
                 self.close_turn(Text(clean(entry["note"]), style="warn"))
@@ -1438,6 +1461,7 @@ class Interactive:
         self.saved_model = self.agent.cfg["model"]  # --model may change only the live value
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+        self.renderer.session_dir = session_dir
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
@@ -1731,12 +1755,34 @@ class Interactive:
         if self.agent.meta.get("conversation_stop") or self.agent.meta["status"] == "stopped_refusal":
             self.stop_notice()
 
-    def stop_notice(self) -> None:
+    def stop_notice(self, *, live: bool = False) -> None:
         if self.agent.meta.get("conversation_stop"):
             scope = "Conversation stopped. Local review only."
         else:
             scope = "Previous request stopped. A different request is possible."
-        self.renderer.notice(f"{scope} Check /ps for outstanding work. Details: freehand trace {self.dir.name} --stops")
+        receipt = stops.preview(self.agent.meta)
+        draft = receipt.get("support_draft")
+        turn = self.agent.meta["turn"]
+        if draft is None and not live:
+            # Older versions had a terminal journal receipt but no evidence in the restart checkpoint.
+            with contextlib.suppress(OSError, ValueError):
+                draft = stops.report(self.dir, support=True, turn=turn)
+        local = stops.snapshot(self.agent) if live else support.existing(self.dir, turn, local=True)
+        self.renderer.notice(scope)
+        if not draft:
+            self.renderer.notice(f"Local details: freehand trace {self.dir.name} --stops")
+            return
+        # ScreenLog joins Rich's wrapped lines on copy. Elsewhere let the terminal wrap long IDs.
+        soft = not isinstance(self.c.file, tui.ScreenLog)
+        self.c.print(Text("Support draft (local · not sent)", style="bold"))
+        self.c.print(Text(draft), soft_wrap=soft)
+        path = self.agent.support_path if live else support.existing(self.dir, turn)
+        if receipt.get("support_save_failed"):
+            self.renderer.notice("Could not save the draft to disk. You can copy it above.", "warn")
+        elif path:
+            self.c.print(Text(f"Saved: {clean(path)}", style="dim"), soft_wrap=soft)
+        if local:
+            self.c.print(Text(f"Private details (do not send): {clean(local)}", style="dim"), soft_wrap=soft)
 
     def print_banner(self, c: Console) -> None:
         """The logo's f with the name and the slogan beside it, then what this session is: the model and the
@@ -2280,7 +2326,7 @@ class Interactive:
         elif status == "stopped_refusal":
             self.fresh = not self.agent.items
             self.renderer.close_turn(Text(clean(summary), style="warn"))
-            self.stop_notice()
+            self.stop_notice(live=True)
         elif goal and status.startswith("stopped_"):
             self.renderer.close_turn(Text(clean(summary), style="warn"))
         elif status not in ("replied", "done"):
@@ -3842,7 +3888,15 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
                      Renderer(console, workdir=workdir,
                               theme=session.load_settings().get("theme")))
-    agent.observer = renderer
+
+    def observe(kind: str, data: dict[str, Any]) -> None:
+        if kind == "provider_flag":
+            if not os.environ.get("FREEHAND_SESSION"):
+                flag_notice(console, session_dir, data)
+            return
+        renderer(kind, data)
+
+    agent.observer = observe
     identity = {"invocation": invocation.id} if invocation else {}
     if json_out is not None:
         renderer.emit({"type": "session", **identity, "schema": JSON_SCHEMA, "id": session_dir.name,
@@ -3947,6 +4001,18 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if signals and status == "stopped_refusal":
         rc = 128 + signals[0]
     result(status, summary)
+    if status == "stopped_refusal" and agent.last_stop:
+        local = stops.snapshot(agent)
+        # Nested stderr and stdout can become a tool result. Keep the draft and identifiers out of both.
+        if not os.environ.get("FREEHAND_SESSION"):
+            with contextlib.suppress(OSError, ValueError):  # A diagnostic pipe can close before the worker exits.
+                if agent.support_path:
+                    label = f"Support draft (local · not sent): {clean(agent.support_path)}"
+                    console.print(Text(label), soft_wrap=True)
+                else:
+                    console.print(Text("Could not save the local Support draft. Nothing was sent."))
+                if local:
+                    console.print(Text(f"Private details (do not send): {clean(local)}"), soft_wrap=True)
     if json_out is not None:
         return rc, ""
     renderer.gap("done")

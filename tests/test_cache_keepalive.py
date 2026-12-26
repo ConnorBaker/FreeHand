@@ -172,6 +172,8 @@ def test_terminal_refresh_preserves_the_running_receipt_but_stops_the_batch(tmp_
         event, = journal(h, "turn_end")
         stop = event["provider_stop"]
         assert stop["phase"] == "cache_refresh" and stop["request_id"] is None
+        draft, = (h / "support").glob("*.txt")
+        assert "phase=cache_refresh" in draft.read_text(encoding="utf-8")
         assert stop["http_status"] == (403 if signal != "refusal" else None)
     assert bool(meta(h).get("conversation_stop")) == (signal == "misalignment_policy_violation")
     assert meta(h).get("cache_keepalives", 0) == int(signal == "refusal")

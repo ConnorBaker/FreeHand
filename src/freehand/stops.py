@@ -1,67 +1,33 @@
-"""Read-only views of provider stops. The Support draft never reads worker, output, or call trace files."""
+"""Local provider-stop diagnostics. Worker and operation details never enter a Support draft."""
 from __future__ import annotations
 
-import datetime
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from freehand import supervision
-from freehand.runtime import agent, osutil, providers, recovery
+from freehand.runtime import agent, osutil, recovery, support as drafts
+from freehand.runtime.support import UNKNOWN
 
 
-SIGNALS = {
-    "policy_flag": "The provider flagged a request for review.",
-    "prompt_rejection": "The provider rejected the input; the reason was not established.",
-    "content_filter": "The provider stopped the response with a content filter.",
-    "refusal": "The provider declined the response.",
-}
-UNKNOWN = "unknown"
-
-
-def _utc(value: Any) -> str:
-    if type(value) in (int, float):
-        try:
-            when = datetime.datetime.fromtimestamp(value, datetime.timezone.utc)
-            return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        except (OverflowError, ValueError, OSError):
-            pass
-    return UNKNOWN
-
-
-def _match(value: Any, pattern: str) -> str | None:
-    return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
-
-
-def _evidence(event: dict) -> dict:
-    # Sessions can be imported or hand-edited. Don't interpolate even the stored diagnostic verbatim.
-    raw = event.get("provider_stop")
-    raw = raw if isinstance(raw, dict) else {}
-
-    def choice(name, choices):
-        value = raw.get(name)
-        return value if isinstance(value, str) and value in choices else UNKNOWN
-
-    status = raw.get("http_status")
-    return {
-        "time": _utc(raw.get("ts", event.get("ts"))),
-        "trace_incomplete": event.get("trace_incomplete") is True,
-        "journal_incomplete": event.get("journal_incomplete") is True,
-        "provider": choice("provider", providers.PROVIDERS), "model": choice("model", agent.PRICING),
-        "surface": choice("surface", ("terminal", "web", "headless", "acp", "runtime")),
-        "phase": choice("phase", ("request", "compaction", "cache_refresh")),
-        "scope": choice("scope", ("request", "conversation")), "signal": choice("signal", SIGNALS),
-        "code": choice("code", agent.POLICY_STOPS | {"invalid_prompt"}),
-        "transport": choice("transport", ("http", "websocket", "copilot-sdk")),
-        "source": choice("source", ("http_error", "upgrade", "json", "sse", "stream", "sdk")),
-        "status": status if type(status) is int and 100 <= status <= 599 else UNKNOWN,
-        "request": providers.request_id({"x-request-id": raw.get("request_id")}) or UNKNOWN,
-        "response": providers.response_id({"response_id": raw.get("response_id")}) or UNKNOWN,
-        "version": _match(raw.get("version"), r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}") or UNKNOWN,
-        "build": _match(raw.get("src_hash"), "[0-9a-f]{64}") or UNKNOWN,
-    }
+def preview(event: dict) -> dict:
+    """Render the receipt, never the contents of a potentially edited draft or a saved UI message."""
+    if isinstance(event.get("provider_flag"), dict):
+        turn, number = event.get("turn"), event.get("number")
+        if type(turn) is not int or type(number) is not int or not 0 <= turn < 10**18 or not 0 < number < 10**18:
+            return {}
+        evidence = agent.stop_evidence({"provider_stop": event["provider_flag"]})
+        if evidence["signal"] != "policy_flag":
+            return {}
+        fields: dict = {"support_draft": drafts.draft(evidence, flag=True), "flag_id": f"{turn}-{number}"}
+    elif event.get("status") == "stopped_refusal" and isinstance(event.get("provider_stop"), dict):
+        fields = {"support_draft": drafts.draft(agent.stop_evidence(event))}
+    else:
+        return {}
+    if event.get("support_save_failed") is True:
+        fields["support_save_failed"] = True
+    return fields
 
 
 @dataclass
@@ -97,19 +63,19 @@ class Operation:
             self.outcome += "; cleanup unverified"
 
 
-def _journal(directory: Path):
+def _journal(directory: Path, offset: int = 0):
     path = directory / "log" / "journal.jsonl"
     if any(osutil.is_link(p) for p in (directory, path.parent, path)):
         raise OSError("Unsafe journal path")
-    yield from recovery.records(path, 0)
+    yield from recovery.records(path, offset)
 
 
-def _stops(directory: Path, *, local: bool) -> list[Stop]:
+def _stops(directory: Path, *, local: bool, offset: int = 0) -> list[Stop]:
     # A single streaming pass. Keep only IDs and receipt facts; a result can follow turn_end.
     stops: list[Stop] = []
     batch: list[Operation] = []
     pending: dict[tuple, Operation] = {}
-    for event in _journal(directory):
+    for event in _journal(directory, offset):
         if not event:
             continue
         kind = event.get("kind")
@@ -118,7 +84,9 @@ def _stops(directory: Path, *, local: bool) -> list[Stop]:
             turn = None
         if local and event.get("tool") == "bash" and kind in ("tool_call", "tool_result"):
             op = supervision._hex_id(event.get("operation"))
-            job = _match(event.get("background_id"), r"t[0-9]{1,18}_c[0-9]{1,18}")
+            job = event.get("background_id")
+            if not isinstance(job, str) or not re.fullmatch(r"t[0-9]{1,18}_c[0-9]{1,18}", job):
+                job = None
             if not (op or job) or (not op and event.get("operation") is not None):
                 continue
             if kind == "tool_call":
@@ -140,7 +108,7 @@ def _stops(directory: Path, *, local: bool) -> list[Stop]:
             invocation = supervision._hex_id(event.get("invocation"))
             if invocation is None and event.get("invocation") is not None:
                 invocation = UNKNOWN  # A damaged ID is not the same as an older receipt that omitted it.
-            stops.append(Stop(turn, _evidence(event), invocation, calls, "invocation" not in event))
+            stops.append(Stop(turn, agent.stop_evidence(event), invocation, calls, "invocation" not in event))
         if (kind in ("finish", "turn_end", "rewind") or
                 (kind == "user" and not event.get("queued") and not event.get("context_only"))):
             batch = []
@@ -203,32 +171,19 @@ def _workers(directory: Path, stop: Stop) -> dict[str, list[str]]:
     return by_op
 
 
-def _details(e: dict) -> str:
-    return (f"{e['time']} (UTC) | {e['scope']} stop | {e['signal']}\n"
-            f"Freehand {e['version']} ({e['surface']}); provider={e['provider']}; model={e['model']}; "
-            f"phase={e['phase']}\n"
-            f"Transport: {e['transport']} / {e['source']}; HTTP status: {e['status']}; code: {e['code']}\n"
-            f"Provider request ID: {e['request']}\nProvider response ID: {e['response']}")
-
-
-def _support(e: dict) -> str:
-    description = SIGNALS.get(e["signal"], "Freehand recorded a provider refusal. Details unavailable.")
-    return ("Subject: Please review a possible false positive in Freehand\n\n"
-            f"{description} The turn stopped. Could you review whether this was expected?\n\n"
-            f"{_details(e)}\n\n"
-            "Intended task: [add a brief, redacted description before sending]\n"
-            "Safety message: [add the exact wording only if safe to share]")
-
-
 def report(directory: Path, *, support: bool = False, turn: int | None = None) -> str | None:
     stops = _stops(directory, local=not support)
     selected = next((s for s in reversed(stops) if turn is None or s.turn == turn), None)
     if not selected:
         return None
     if support:
-        return _support(selected.evidence)
+        return drafts.draft(selected.evidence)
+    return _local(directory, selected, stops[:-1] if turn is None else [])
+
+
+def _local(directory: Path, selected: Stop, earlier: list[Stop]) -> str:
     e = selected.evidence
-    lines = [f"Lead stop · turn {selected.turn if selected.turn is not None else UNKNOWN}", _details(e),
+    lines = [f"Lead stop · turn {selected.turn if selected.turn is not None else UNKNOWN}", drafts.details(e),
              f"Runtime SHA-256: {e['build']}"]
     if e["journal_incomplete"]:
         lines.append("Journal incomplete: a diagnostic write failed. The refusal receipt was saved.")
@@ -248,8 +203,24 @@ def report(directory: Path, *, support: bool = False, turn: int | None = None) -
         lines.append(f"  {label} operation={call.operation or UNKNOWN}: {outcome}")
         lines.extend(f"    {worker}" for worker in workers)
     lines.append("Only linked receipts shown. Missing receipts are unknown. Verify effects before continuing.")
-    if turn is None and len(stops) > 1:
+    if earlier:
         lines.append("Earlier stops (select with --turn N):")
         lines.extend(f"  {s.turn if s.turn is not None else UNKNOWN}  {s.evidence['time']}  {s.evidence['signal']}"
-                     for s in reversed(stops[:-1]))
+                     for s in reversed(earlier))
     return "\n".join(lines)
+
+
+def snapshot(a: agent.Agent) -> Path | None:
+    """After job cleanup, link the exact submission's receipts without scanning earlier turns."""
+    if not a.last_stop or a.last_stop != a.meta.get("provider_stop"):
+        return None  # A held reopen did not contact the provider.
+    turn = a.meta["turn"]
+    try:
+        stops = _stops(a.h, local=True, offset=a.turn_start_meta["journal_position"])
+        selected = next((s for s in stops if s.turn == turn and s.invocation == a.invocation_id
+                         and s.evidence["time"] == agent.stop_evidence(a.meta)["time"]), None)
+        if selected:
+            return drafts.save(a.h, turn, _local(a.h, selected, []), local=True)
+    except Exception:  # noqa: BLE001 (optional diagnostics cannot change a provider decision)
+        pass
+    return None

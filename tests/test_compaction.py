@@ -777,6 +777,8 @@ def test_refused_summary_ends_the_turn_and_accounts_without_replacing_history(tm
     assert [data["error"] for kind, data in events if kind == "compaction_failed"] == [note]
     stop, = (e["provider_stop"] for e in mod._recovery.records(a.recovery.journal, 0) if e["kind"] == "turn_end")
     assert stop["phase"] == "compaction" and stop["scope"] == "request"
+    draft, = (a.h / "support").glob("*.txt")
+    assert "phase=compaction" in draft.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("signal,status", [

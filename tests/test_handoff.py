@@ -239,3 +239,35 @@ def test_request_hold_returns_queued_and_steered_messages_without_waking(setup, 
     assert c.agent.meta["status"] == "stopped_refusal" and not c.titling
     receipt, = [e for e in c.opening_history(True)["history"] if e["type"] == "turn_end"]
     assert receipt["status"] == "stopped_refusal" and receipt["summary"] and not c.state()["job_hold"]
+
+
+def test_reconnect_while_recording_diagnostics_sees_each_refusal_once(setup, monkeypatch):
+    from freehand import stops
+
+    c, server = setup
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}
+    server.script = [[refusal], [refusal]]
+    c.send("first")
+    c.worker.join(6)
+    started, ready = threading.Event(), threading.Event()
+    original = stops.snapshot
+
+    def delayed(agent):
+        started.set()
+        ready.wait(8)
+        return original(agent)
+
+    monkeypatch.setattr(stops, "snapshot", delayed)
+    c.send("independent")
+    try:
+        assert started.wait(6)
+        for recent in (True, False):
+            page = c.opening_history(recent)
+            previous, = [e for e in page["history"] if e.get("support_draft")]
+            assert previous["status"] == "stopped_refusal"
+    finally:
+        ready.set()
+        c.worker.join(6)
+    live, = [e for e in c.replay_after(page["seq"]) if e.get("support_draft")]
+    assert live["status"] == "stopped_refusal" and not c.busy and len(server.requests) == 2
+    assert len([e for e in c.opening_history(True)["history"] if e.get("support_draft")]) == 2

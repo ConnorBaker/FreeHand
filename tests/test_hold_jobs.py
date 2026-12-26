@@ -229,6 +229,10 @@ def test_real_headless_automatic_and_signal_hold(tmp_path, isolated_home, cancel
 
                 wait_until(lambda: waiting() or proc.poll() is not None, timeout=10, what="private hold receipt")
                 assert proc.poll() is None
+                draft, = (isolated_home / "sessions").glob("*/support/turn-2.txt")
+                prepared = draft.read_bytes()
+                assert b"possible false positive" in prepared and b"t001_c1" not in prepared
+                assert not (draft.parent.parent / "log/stops/turn-2.txt").exists()
                 if cancel:
                     proc.send_signal(signal.SIGTERM)
                 else:
@@ -247,7 +251,13 @@ def test_real_headless_automatic_and_signal_hold(tmp_path, isolated_home, cancel
         assert events[-1]["status"] == record["status"] == "stopped_refusal"
         assert record["run_usage"] == events[-1]["run_usage"] and len(server.requests) == 2
         assert record["run_usage"]["model_calls"] == 2 and record["run_usage"]["tool_calls"] == 1
-        receipt = exits(Agent(session.find(record["session_id"])))["t001_c1"]
+        directory = session.find(record["session_id"])
+        assert draft.read_bytes() == prepared and draft.parent.parent == directory
+        private = (directory / "log/stops/turn-2.txt").read_text(encoding="utf-8")
+        assert "receipt after stop" in private and record["invocation"] in private
+        assert "t001_c1" in private and "result-a" not in private
+        assert b"Support draft" not in stdout and b"support_draft" not in stdout
+        receipt = exits(Agent(directory))["t001_c1"]
         if cancel:
             assert receipt["stop_requested"] and not (tmp_path / "a.done").exists()
         else:
