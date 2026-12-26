@@ -924,6 +924,7 @@ class Agent:
         self.neutral_stop = False
         self._drain_until: float | None = None
         self._admission: _workers.Admission | None = None
+        self.invocation_id: str | None = None
         self._journal_lock = threading.Lock()
         self._cleanup_lock = threading.Lock()
         self._stopping: dict[subprocess.Popen, bool] = {}
@@ -2025,6 +2026,9 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        env.pop(_workers.INVOCATION_ENV, None)
+        if self.invocation_id:
+            env[_workers.INVOCATION_ENV] = self.invocation_id
         env.pop(_workers.OPERATION_ENV, None)
         env.pop(_workers.ADMISSION_ENV, None)
         if op := self.recovery.operations.get(outfile.stem):

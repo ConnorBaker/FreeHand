@@ -24,10 +24,16 @@ result or neither event. Invalid CLI syntax rejected before worker dispatch does
 | `schema`, `invocation` | Record format (1), unique invocation ID. |
 | `started_at`, `ended_at` | UTC times. A missing end time is not proof a worker is still running. |
 | `session_id`, `resumed`, `parent_session` | Full session ID, resume flag and invoking session when known. |
+| `parent_operation`, `parent_invocation` | Calling Bash operation and, for a headless parent, its invocation. |
 | `status` | Terminal result, not the session's idle state. Unknown statuses are labeled `unknown`. |
 | `run_usage` | This invocation's usage only; sum once per invocation. `null` is unknown, not zero. |
 | `worker_exit`, `cli_exit` | Observed process exit (negative for a POSIX signal) and exit returned to the caller. |
 | `decision`, `reason` | `pending` while unresolved, `review` for a reply to check, or `hold` with a reason. |
+
+Match a nested launch to its caller using these parent IDs, even if it stopped before acquiring a session ID.
+One Bash operation can launch several children. The IDs identify the current caller, not necessarily the worker's
+original creator. Missing or invalid IDs remain unknown (`null`, or absent in older records). These are local
+correlation hints, not proof of authorization. They are not added to the JSON event stream.
 
 Only `done` or `replied` with a session ID, valid `run_usage` and worker exit zero qualify for `review`.
 **Held invocations return nonzero**, even when the worker itself returned zero for a refusal or exhausted

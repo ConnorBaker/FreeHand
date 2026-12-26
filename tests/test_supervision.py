@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -10,9 +11,9 @@ import sys
 import pytest
 
 from fake_providers import DeclineOnce
-from fakes import FakeResponses, call, meta, say, transcript
+from fakes import PKG, FakeResponses, call, meta, say, transcript
 from freehand import cli, session, supervision, ui
-from freehand.runtime import pylaunch
+from freehand.runtime import pylaunch, workers
 
 
 def read(home, invocation=None):
@@ -56,6 +57,9 @@ def test_automatic_private_invocations_and_resumed_usage(tmp_path, isolated_home
         assert one["status"] == "done" and one["resumed"] is False
         assert one["run_usage"]["tool_calls"] == 1 and one["run_usage"]["model_calls"] == 2
         sid = one["session_id"]
+        caller = session.create(tmp_path, interactive=False)
+        monkeypatch.setenv("FREEHAND_SESSION", str(caller))
+        monkeypatch.setenv(workers.OPERATION_ENV, "a" * 32)
         assert cli.main(["--resume", sid, "--json", "-p", "private follow-up"]) == 0
         second = events(capsys)
         assert second[0]["invocation"] == second[-1]["invocation"] != one["invocation"]
@@ -64,6 +68,7 @@ def test_automatic_private_invocations_and_resumed_usage(tmp_path, isolated_home
         assert two["run_usage"]["model_calls"] == 1 and two["run_usage"]["tool_calls"] == 0
         assert two["status"] == "replied" and meta(session.find(sid))["status"] == "idle"
         assert two["resumed"] is True and two["session_id"] == sid
+        assert two["parent_session"] == caller.name and two["parent_operation"] == "a" * 32
         assert cli.main(["-c", "-p", "private more"]) == 0
         assert capsys.readouterr().out == "third\n"
     finally:
@@ -76,6 +81,104 @@ def test_automatic_private_invocations_and_resumed_usage(tmp_path, isolated_home
         assert r["started_at"] <= r["ended_at"] and r["session_id"] == sid
         assert r["decision"] == "review" and r["worker_exit"] == r["cli_exit"] == 0
         assert "usage" not in r and "summary" not in r
+
+
+def test_launch_links_survive_interrupted_worker_checkpoints(tmp_path, isolated_home, monkeypatch):
+    parent = session.create(tmp_path, interactive=False)
+    monkeypatch.setenv("FREEHAND_SESSION", str(parent))
+    monkeypatch.setenv(workers.OPERATION_ENV, "a" * 32)
+    monkeypatch.setenv(workers.INVOCATION_ENV, "b" * 32)
+
+    def checkpoint():
+        data = read(isolated_home)
+        assert data["parent_session"] == parent.name and data["parent_operation"] == "a" * 32
+        assert data["parent_invocation"] == "b" * 32
+        return data
+
+    launcher = supervision.Invocation()
+    pending = checkpoint()
+    assert pending["decision"] == "pending" and pending["session_id"] is None
+    monkeypatch.delenv("FREEHAND_SESSION")
+    worker = supervision.Invocation(launcher.id)
+    worker.session("20261021-093000-123abc", resumed=True)
+    assert checkpoint()["resumed"]
+    worker.result("interrupted")
+    assert checkpoint()["status"] == "interrupted"
+    assert launcher.finish(130) == 130
+    assert checkpoint()["reason"] == "interrupted"
+
+
+@pytest.mark.parametrize("parent,operation,invocation", [("bad", "a" * 32, "b" * 32),
+                                                       ("20261021-093000-123abc", "A" * 32, "b" * 31),
+                                                       ("20261021-093000-123abc", "a" * 33, "x" * 32)])
+def test_unknown_or_malformed_links_are_not_recorded(isolated_home, monkeypatch, parent, operation, invocation):
+    monkeypatch.setenv("FREEHAND_SESSION", parent)
+    monkeypatch.setenv(workers.OPERATION_ENV, operation)
+    monkeypatch.setenv(workers.INVOCATION_ENV, invocation)
+    supervision.Invocation()
+    pending = read(isolated_home)
+    assert pending["parent_operation"] is pending["parent_invocation"] is None
+
+
+def test_legacy_checkpoint_cannot_acquire_links_from_the_worker_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SESSION", str(session.create(tmp_path, interactive=False)))
+    launcher = supervision.Invocation()
+    legacy = dict(launcher.record)
+    del legacy["parent_operation"], legacy["parent_invocation"]
+    launcher.path.write_text(json.dumps(legacy))
+    monkeypatch.setenv(workers.OPERATION_ENV, "a" * 32)
+    monkeypatch.setenv(workers.INVOCATION_ENV, "b" * 32)
+    worker = supervision.Invocation(launcher.id)
+    assert worker.record["parent_operation"] is worker.record["parent_invocation"] is None
+
+
+@pytest.mark.parametrize("change", [{"parent_operation": []}, {"parent_invocation": "private"},
+                                    {"parent_session": None}])
+def test_invalid_launch_links_are_held(tmp_path, isolated_home, monkeypatch, change):
+    monkeypatch.setenv("FREEHAND_SESSION", str(session.create(tmp_path, interactive=True)))
+    monkeypatch.setenv(workers.OPERATION_ENV, "a" * 32)
+    launcher = supervision.Invocation()
+    launcher.path.write_text(json.dumps({**launcher.record, **change}))
+    with pytest.raises(ValueError):
+        supervision.Invocation(launcher.id)
+    assert launcher.finish(0) == 1
+    record = read(isolated_home)
+    assert record["reason"] == "invalid_record" and record["parent_operation"] == "a" * 32
+    assert "private" not in str(record)
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_nested_worker_records_only_its_immediate_caller(tmp_path, isolated_home, monkeypatch, capsys, interactive):
+    from freehand.runtime.agent import Agent
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(workers.INVOCATION_ENV, "c" * 32)  # Never pass a grandparent ID through to Bash.
+    child = FakeResponses([[say("child")]])
+    command = shlex.join(["env", f"PYTHONPATH={PKG.parent}", f"FREEHAND_HOME={isolated_home}", sys.executable,
+                          "-m", "freehand", "--json", "--api-base", child.url, "-p", "test"]) + " > events"
+    lead = FakeResponses([[call("bash", 1, command=command, timeout_s=15)], [say("lead")]])
+    try:
+        if interactive:
+            parent = session.create(tmp_path, interactive=True, overrides={"api_base": lead.url, "auth": "none"})
+            agent = Agent(parent)
+            agent.start()
+            assert agent.submit("test") == ("replied", "lead")
+            expected = None
+        else:
+            assert cli.main(["--json", "--api-base", lead.url, "-p", "test"]) == 0
+            start = events(capsys)[0]
+            parent, expected = session.find(start["id"]), start["invocation"]
+        stream = (tmp_path / "events").read_text(encoding="utf-8")
+        first, *_, last = map(json.loads, stream.splitlines())
+        record = read(isolated_home, first["invocation"])
+        assert record["status"] == last["status"] == "done" and record["parent_session"] == parent.name
+        assert record["parent_invocation"] == expected
+        assert record["parent_operation"] == meta(session.find(first["id"]))["parent_operation"]
+        assert "parent_operation" not in stream and "parent_invocation" not in stream
+        assert record["parent_operation"] not in stream and (not expected or expected not in stream)
+    finally:
+        lead.close()
+        child.close()
 
 
 @pytest.mark.parametrize("as_json", [True, False])
@@ -224,13 +327,16 @@ def test_missing_exit_after_result_still_keeps_status_and_usage(isolated_home):
     assert "private" not in str(data)
 
 
-@pytest.mark.parametrize("bad", [b"not-json", b'[:]', b'{"status":"done"}', b'x' * 5000, None])
+@pytest.mark.parametrize("bad", [b"not-json", b'[:]', b'{"status":"done"}', b'x' * 5000, None, "relinked"])
 def test_launcher_rejects_missing_or_inconsistent_checkpoint(isolated_home, bad):
     def run(invocation):
         invocation.session("20261021-093000-123abc", resumed=True)
         invocation.result("done", {k: 0 for k in (*supervision.COUNTERS, "cost_usd")})
         if bad is None:
             invocation.path.unlink()
+        elif bad == "relinked":
+            changed = dict(invocation.record, parent_session="20261021-093000-123def", parent_operation="c" * 32)
+            invocation.path.write_text(json.dumps(changed))
         else:
             invocation.path.write_bytes(bad)
         return 0

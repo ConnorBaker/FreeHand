@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand.runtime import auth, osutil, pylaunch
+from freehand.runtime import auth, osutil, pylaunch, workers
 
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM) + ((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ())
@@ -26,13 +26,20 @@ KNOWN = REVIEW | LIMITS | {"stopped_refusal", "error", "interrupted", "context_f
                            "stopped_goal_blocked"}
 COUNTERS = ("model_calls", "tool_calls", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")
 
+PARENT_IDS = ("parent_operation", "parent_invocation")
+LAUNCH_FIELDS = ("started_at", "parent_session", *PARENT_IDS)
+
 
 def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
 
 
-def _session_id(name: str) -> str | None:
-    return name if re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", name) else None
+def _session_id(name: Any) -> str | None:
+    return name if isinstance(name, str) and re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}", name) else None
+
+
+def _hex_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value) else None
 
 
 def _usage(usage: Any) -> dict[str, Any] | None:
@@ -64,16 +71,19 @@ def _reason(record: dict[str, Any], rc: int | None) -> str:
 class Invocation:
     def __init__(self, name: str | None = None) -> None:
         self.id = name or uuid.uuid4().hex
-        if not re.fullmatch("[0-9a-f]{32}", self.id):
+        if not _hex_id(self.id):
             raise ValueError("invalid invocation ID")
         directory = auth.home() / "supervision"
         directory.mkdir(mode=0o700, exist_ok=True)
         if osutil.is_link(directory):
             raise OSError("unsafe supervision directory")
         self.path = directory / f"{self.id}.json"
+        parent = _session_id(Path(os.environ.get("FREEHAND_SESSION", "")).name)
         self.record: dict[str, Any] = {
             "schema": 1, "invocation": self.id, "started_at": _now(), "ended_at": None,
-            "parent_session": _session_id(Path(os.environ.get("FREEHAND_SESSION", "")).name),
+            "parent_session": parent,
+            "parent_operation": _hex_id(os.environ.get(workers.OPERATION_ENV)) if parent else None,
+            "parent_invocation": _hex_id(os.environ.get(workers.INVOCATION_ENV)) if parent else None,
             "session_id": None, "resumed": None, "status": None, "run_usage": None,
             "worker_exit": None, "cli_exit": None, "decision": "pending", "reason": None,
         }
@@ -84,7 +94,8 @@ class Invocation:
             pending = self._read()
             if pending["session_id"] or pending["status"]:
                 raise ValueError("invocation already in use")
-            self.record["started_at"] = pending["started_at"]
+            # The launcher's identity, not a resumed session's original parent or the worker's environment.
+            self.record.update({key: pending[key] for key in LAUNCH_FIELDS})
 
     def _save(self) -> None:
         fd, tmp = tempfile.mkstemp(dir=self.path.parent)
@@ -100,12 +111,17 @@ class Invocation:
         if osutil.is_link(self.path) or self.path.stat().st_size > 4096:
             raise ValueError("invalid checkpoint")
         data = json.loads(osutil.read_text(self.path))
+        if isinstance(data, dict):
+            for key in PARENT_IDS:
+                data.setdefault(key, None)  # Earlier schema 1 checkpoints have no correlation IDs.
         if not isinstance(data, dict) or data.keys() != self.record.keys():
             raise ValueError("invalid checkpoint fields")
-        sid, status = data["session_id"], data["status"]
+        parent, sid, status = data["parent_session"], data["session_id"], data["status"]
         if (data["invocation"] != self.id or data["schema"] != 1 or data["decision"] != "pending"
                 or data["ended_at"] is not None or not isinstance(data["started_at"], str)
-                or (sid is not None and (not isinstance(sid, str) or not _session_id(sid)))
+                or (parent is not None and not _session_id(parent))
+                or any(data[k] is not None and (not parent or not _hex_id(data[k])) for k in PARENT_IDS)
+                or (sid is not None and not _session_id(sid))
                 or (sid is None and data["resumed"] is not None) or (sid and type(data["resumed"]) is not bool)
                 or (status is not None and (not isinstance(status, str) or status not in KNOWN | {"unknown"}))):
             raise ValueError("invalid checkpoint values")
@@ -130,6 +146,8 @@ class Invocation:
     def finish(self, rc: int | None) -> int:
         try:
             data = self._read()
+            if any(data[key] != self.record[key] for key in LAUNCH_FIELDS):
+                raise ValueError("inconsistent launch fields")
             self.record.update(session_id=data["session_id"], resumed=data["resumed"], status=data["status"],
                                run_usage=_usage(data["run_usage"]))
             reason = _reason(self.record, rc)

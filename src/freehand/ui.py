@@ -3808,6 +3808,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
+    agent.invocation_id = invocation.id if invocation else None
     agent.log_to_stderr = False
     # Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
     try:
