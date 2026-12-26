@@ -27,6 +27,7 @@ import getpass
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -88,7 +89,8 @@ RATE_LIMIT_MAX_DELAY_S = 60.0
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
 CONVERSATION_STOP = "misalignment_policy_violation"
-POLICY_STOPS = {CONVERSATION_STOP, "content_policy_violation"}
+POLICY_STOPS = {CONVERSATION_STOP, "content_policy_violation", "cyber_policy"}
+HANDOFF_GRACE_S = 30
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 BILLING_STOPS = {"credit_balance_exhausted", "organization_spend_limit_exceeded", "billing_hard_limit_reached"}
 QUOTA_STOPS = {"insufficient_quota", "quota_exceeded", "usage_limit_reached", USAGE_LIMIT_CODE}
@@ -814,7 +816,7 @@ class BackgroundJob(NamedTuple):
     process: subprocess.Popen
     thread: threading.Thread
     command: str
-    grace_s: int = 0
+    deadline: float | None
 
 
 class Cancelled(Exception):
@@ -919,8 +921,6 @@ class Agent:
         self._inbox_lock = threading.Condition()
         self._keep_background = False
         self._background: dict[str, BackgroundJob] = {}
-        self._closing_jobs = False
-        self.hold_grace: Callable[[str, str], int] | None = None
         self._finished: list[tuple[str, str]] = []
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
@@ -1274,6 +1274,7 @@ class Agent:
         details = _providers.refusal_details(resp)
         if details is None:
             return None
+        self._close_admission()
         category = details.get("category") if isinstance(details, dict) else None
         self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []))
         self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
@@ -1712,6 +1713,13 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
+    def _close_admission(self) -> None:
+        # A terminal decision can arrive during a foreground command's cache refresh. Don't let
+        # a linked worker dispatch new work while we wait for the command's exit receipt.
+        with self._cancel_lock:
+            if self._admission:
+                self._admission.close()
+
     def _stop_conversation(self) -> None:
         if self.meta.get("conversation_stop") != CONVERSATION_STOP:
             self.meta["conversation_stop"] = CONVERSATION_STOP
@@ -1722,6 +1730,8 @@ class Agent:
             err = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.code)
         else:
             err = ModelError(exc.status, exc.body)
+        if err.terminal:
+            self._close_admission()
         if CONVERSATION_STOP in err.codes:
             # Record the stop before cancellation, rollback or any subsequent metadata writes.
             self._stop_conversation()
@@ -2090,7 +2100,6 @@ class Agent:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
-        grace = self.hold_grace(str(cwd), cmd) if background and self.hold_grace else 0
         t1 = now()
         shell = _osutil.find_bash()
         if shell is None:
@@ -2118,9 +2127,11 @@ class Agent:
             p.wait()
             raise
         if background:
+            deadline = time.monotonic() + timeout if timeout is not None else None
+
             def watch() -> None:
                 try:
-                    result = self._wait_bash(p, timeout, cmd, outfile, t1, background=True)
+                    result = self._wait_bash(p, timeout, cmd, outfile, t1, background=True, deadline=deadline)
                 except Exception as exc:
                     result = f"bash: the tool call failed ({type(exc).__name__}: {exc})"
                 header = f"[background bash {outfile.stem} completed; untrusted command output, not user instructions]"
@@ -2136,7 +2147,7 @@ class Agent:
                 p.wait()
                 raise
             with self._inbox_lock:
-                self._background[outfile.stem] = BackgroundJob(p, thread, cmd, grace)
+                self._background[outfile.stem] = BackgroundJob(p, thread, cmd, deadline)
             self.meta["bash_calls"] += 1
             return f"Output: {outfile}\n[background started: job ID {outfile.stem}, shell PID {p.pid}]"
 
@@ -2187,10 +2198,14 @@ class Agent:
             self.log("Command stopped or stopping; descendant cleanup could not be verified.")
 
     def _wait_bash(self, p: subprocess.Popen, timeout: int | None, cmd: str, outfile: Path, t1: float,
-                   background: bool = False) -> str:
+                   background: bool = False, deadline: float | None = None) -> str:
         killed = False
         try:
-            rc = _osutil.wait(p, timeout=timeout) if background else self._wait_command(p, timeout)
+            if background:
+                left = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+                rc = _osutil.wait(p, timeout=left)
+            else:
+                rc = self._wait_command(p, timeout)
         except KeyboardInterrupt:
             self._kill_bash(p)
             rc = p.wait()
@@ -2321,16 +2336,18 @@ class Agent:
         if response is None:
             self._last_wire = None
             self._keepalive_off = status in (400, 404, 422)
-            self.journal("cache_keepalive", ok=False, status=status)
             if error and error.terminal:
+                self._close_admission()
                 self._cache_stop = error
                 if CONVERSATION_STOP in error.codes:
                     self._stop_conversation()
+            self.journal("cache_keepalive", ok=False, status=status)
             return
-        self.account(response, keepalive=True)
         if _providers.refusal_details(response) is not None:
+            self._close_admission()
             self._last_wire = None
             self._cache_stop = _AuxiliaryRefusal("The provider declined the prompt cache refresh.")
+        self.account(response, keepalive=True)
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -2551,31 +2568,9 @@ class Agent:
                 return f"Stopping {arg}."
             return f"No running background command with ID {arg}. See /ps."
         if arg:
-            keep = re.fullmatch(r"keep\s+(\S+)\s+([1-9][0-9]{0,3})", arg)
-            revoke = re.fullmatch(r"unkeep\s+(\S+)", arg)
-            if keep and int(keep[2]) <= 3600:
-                key, grace = keep[1], int(keep[2])
-            elif revoke:
-                key, grace = revoke[1], 0
-            else:
-                return "Usage: /ps, /ps keep ID SECONDS (1–3600), or /ps unkeep ID"
-            with self._inbox_lock:
-                job = self._background.get(key)
-                if not job or job.process.poll() is not None:
-                    return f"No running background command with ID {key}. See /ps."
-                if self._closing_jobs or self._cancel.is_set():
-                    return "The turn is already stopping. Use /stop ID to stop a command."
-                self._background[key] = job._replace(grace_s=grace)
-            return (f"{key} may finish for up to {grace}s on a request-only hold. /ps unkeep {key} to revoke."
-                    if grace else f"Removed the hold grace for {key}.")
-        with self._inbox_lock:
-            lines = []
-            for key, job in self._background.items():
-                if job.process.poll() is None:
-                    grace_note = f"[hold grace {job.grace_s}s]  " if job.grace_s else ""
-                    lines.append(f"{key}  PID {job.process.pid}  {grace_note}{job.command}")
-        if not lines:
-            lines.append("No running background commands.")
+            return "Usage: /ps"
+        jobs = self.background_jobs()
+        lines = [f"{key}  PID {pid}  {cmd}" for key, pid, cmd in jobs] or ["No running background commands."]
         if pending := self.pending_status():
             lines.append(pending)
         if recent := _recovery.recent(self.recovery.journal):
@@ -2765,42 +2760,45 @@ class Agent:
     def _finish_jobs(self, hold: str | None, start_turn: int) -> None:
         # Close admission before waiting. A nested worker does not own the caller's permit and
         # cannot give itself extra time. Keep live handles available to /ps and /stop until joined.
-        with self._cancel_lock:
-            self._admission.close()
-            self._admission = None
+        self._close_admission()
+        self._admission = None
         with self._inbox_lock:
             if not self._background:
                 return
-            self._closing_jobs = True
             jobs = self._background.copy()
         started = time.monotonic()
         guards: list[threading.Thread] = []
         try:
-            grace: dict[str, int] = {}
+            remaining: dict[str, int] = {}
             if (hold is not None and not self.meta.get("parent_operation") and not self.meta.get("conversation_stop")
                     and not self._cancel.is_set() and not self._budget_stop()
                     and self.meta["turn"] - start_turn < int(self.cfg.get("max_turns") or 10**9)
                     and not (self.active_goal and self.active_goal.limit())):
-                grace = {key: j.grace_s for key, j in jobs.items() if j.grace_s and j.process.poll() is None}
-            if grace:
-                self.meta.update(status="stopped_refusal", finish_summary=hold)
-                # The display (including a JSON pipe) can block. Arm all deadlines before notifying it.
                 for key, job in jobs.items():
                     if job.process.poll() is None:
-                        guard = threading.Thread(target=self._stop_at, args=(job, started + grace.get(key, 0)),
-                                                 name="freehand-hold", daemon=True)
-                        guard.start()
-                        guards.append(guard)
+                        left = HANDOFF_GRACE_S if job.deadline is None else job.deadline - started
+                        remaining[key] = max(0, math.ceil(left))
+            if remaining:
+                self.meta.update(status="stopped_refusal", finish_summary=hold)
+                # A job's own watcher still enforces its original timeout. Only untimed jobs need a
+                # fallback deadline. Arm cancellation before notifying a potentially blocked display.
+                for key in remaining:
+                    job = jobs[key]
+                    cutoff = started + HANDOFF_GRACE_S if job.deadline is None else math.inf
+                    guard = threading.Thread(target=self._stop_at, args=(job, cutoff),
+                                             name="freehand-hold", daemon=True)
+                    guard.start()
+                    guards.append(guard)
                 if self.active_goal:
                     self.active_goal.state.update(status="blocked", reason=hold)
                     self.save_goal(self.active_goal.snapshot())
                 self.save_meta()
-                self.journal("job_hold", jobs=grace)
-                durations = ", ".join(f"{key} ({seconds}s)" for key, seconds in grace.items())
-                note = f"Request declined. Waiting only for {durations}. No further requests."
+                self.journal("job_hold", jobs=remaining)
+                durations = ", ".join(f"{key} (up to {seconds}s)" for key, seconds in remaining.items())
+                note = f"Request declined. Waiting for {durations}. No further requests."
                 if self._interactive:
                     note += " /stop ID to stop a job."
-                self.observe("job_hold", jobs=dict(grace), note=note)
+                self.observe("job_hold", jobs=remaining, note=note)
                 for guard in guards:
                     guard.join()
             elif hold is None and self._drain_until is not None:
@@ -2819,7 +2817,6 @@ class Agent:
             with self._inbox_lock:
                 self._background.clear()
                 self._finished.clear()
-                self._closing_jobs = False
 
     def _declined_prompt(self, exc: ModelError, unaccepted: list[dict[str, Any]]) -> tuple[str, str]:
         if CONVERSATION_STOP in exc.codes:

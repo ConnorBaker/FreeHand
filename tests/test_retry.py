@@ -458,6 +458,23 @@ def test_declined_input_is_local_only_and_next_message_works_after_reopen(runner
     assert [e["text"] for e in journal if e["kind"] == "user"] == ["same words", "same words", "another question"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_structured_cyber_policy_holds_without_transport_retry(runner, wrapped):
+    from fakes import say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "cyber_policy", "message": "Provider flagged this request."}})
+    if wrapped:
+        error = mod._providers.HTTPStatusError(429, json.dumps({"error": {"metadata": {"raw": body}}}), 1)
+    else:
+        error = mod.StreamFailure("cyber_policy", body)
+    script([error, {"output": [say("independent reply")]}])
+    assert a.submit("declined")[0] == "stopped_refusal"
+    assert not waits and len(sends) == 1 and not transcript(a.h)
+    assert a.submit("different question") == ("replied", "independent reply")
+    assert len(sends) == 2 and "declined" not in str(sends[1])
+
+
 def test_policy_decision_after_a_tool_keeps_the_accepted_exchange_and_blocks_goal(runner):
     from fakes import call, say, transcript
 

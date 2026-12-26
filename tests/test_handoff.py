@@ -220,7 +220,6 @@ def test_idle_handoff_cancels_an_already_started_title_request(setup, monkeypatc
 
 def test_request_hold_returns_queued_and_steered_messages_without_waking(setup, tmp_path):
     c, server = setup
-    c.agent.hold_grace = lambda cwd, command: 10
     server.script = [[call("bash", 1, command=GATE, background=True, timeout_s=14)],
                      [{**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}]]
     events = []

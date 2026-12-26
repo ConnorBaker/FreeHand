@@ -77,11 +77,11 @@ Give each assignment an owner, baseline revision, allowed files and actions, bud
 check. Record verified effects and your next decision separately. Use a separate worktree per writer.
 [Named agents](usage.md#named-agents) and worktrees organize work; neither restricts what a process can do.
 Enforce permissions outside Freehand; see [the security model](security.md). A lead's goal budget does not cap its
-workers. A worker's refusal does not cancel a sibling. A **lead's** refusal normally stops its managed children.
-For independent commands, see [finishing a job on a request hold](usage.md#finishing-a-job-on-a-request-hold).
-A selected worker may finish an already dispatched command, not make more calls. Linked workers cannot grant
-themselves extra time. Use the same Freehand version and home: [admission](interruption-recovery.md) is cooperative,
-not a guarantee about arbitrary shell scripts, other hosts or separate services.
+workers. A worker's refusal does not cancel a sibling. When the lead receives a request-only refusal, it
+[waits for commands already running](usage.md#finishing-a-job-on-a-request-hold) without dispatching more work.
+Linked workers can finish an already dispatched command but do not get a separate wait for their own jobs.
+Use the same Freehand version and home: [admission](interruption-recovery.md) is cooperative, not a guarantee
+about arbitrary shell scripts, other hosts or separate services.
 
 ## Decide what can continue
 

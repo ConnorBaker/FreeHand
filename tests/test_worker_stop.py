@@ -327,7 +327,6 @@ def test_held_lead_closes_dispatch_for_its_current_worker(tmp_path, isolated_hom
     t.start()
     try:
         wait_until(lambda: (tmp_path / "ready").exists(), timeout=9, what="worker already in a foreground command")
-        assert "8s" in a.job_command("/ps", "keep t001_c1 8")
         release.set()
         assert waiting.wait(5)
         (tmp_path / "release").touch()

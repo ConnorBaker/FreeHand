@@ -175,6 +175,33 @@ def test_terminal_refresh_preserves_the_running_receipt_but_stops_the_batch(tmp_
     assert [e["exit_code"] for e in journal(h, "tool_result")] == [0]
 
 
+def test_refresh_refusal_closes_child_admission_while_command_still_running(tmp_path, monkeypatch):
+    from repl_driver import wait_until
+
+    gate = "touch running; until test -e release; do sleep .03; done; touch finished"
+    srv = FakeAnthropic([[tool_use("bash", 1, command=gate, timeout_s=10)]])
+    srv.keepalive_error = (403, {"type": "error", "error": {"type": "content_policy_violation"}})
+    h = claude(tmp_path / "sessions", srv.url, monkeypatch)
+    work = h.parent / "work"
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    worker = threading.Thread(target=agent.run)
+    worker.start()
+    try:
+        wait_until(lambda: agent._cache_stop and (work / "running").exists(), timeout=6, what="declined refresh")
+        assert agent._admission.owner and not (work / "finished").exists()
+        monkeypatch.setenv(mod._workers.ADMISSION_ENV, agent._admission.link)
+        child = mod._workers.Admission(h.parent / "child", {"parent_operation": "a" * 32})
+        assert child.closed() and worker.is_alive()
+    finally:
+        (work / "release").touch()
+        worker.join(6)
+        srv.close()
+    assert not worker.is_alive() and (work / "finished").exists()
+    assert meta(h)["status"] == "stopped_refusal" and len(srv.requests) == len(srv.keepalives) == 1
+    assert [e["exit_code"] for e in journal(h, "tool_result")] == [0]
+
+
 def test_the_timeout_still_kills_a_command_that_is_being_kept_warm(tmp_path, monkeypatch):
     srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="sleep 30", timeout_s=1)], [text("done")]],
                  cache_keepalive_max=1)

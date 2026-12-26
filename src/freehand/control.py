@@ -21,7 +21,7 @@ from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, contextlog, export, hooks, inputs, questions, session, ui
 from freehand.runtime import osutil
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part
+from freehand.runtime.agent import HANDOFF_GRACE_S, Agent, Cancelled, SessionBusy, SessionChanged, image_part
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -1023,7 +1023,7 @@ class Controller:
                 self.agent.close_transport()
         self.suggestions.cancel()
 
-    def handoff(self, grace_s: float = 30) -> bool:
+    def handoff(self, grace_s: float = HANDOFF_GRACE_S) -> bool:
         """Planned owner transfer. True only once the original turn has given up its session lock.
 
         The grace period bounds draining, not synchronous cleanup. Do not start a replacement if we time out.

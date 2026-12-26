@@ -68,7 +68,7 @@ COMMAND_GROUPS = [
         "/refresh": "save current model defaults and compaction settings to this session (may enable Fast)",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
-        "/ps": "list jobs; /ps keep ID SECONDS to allow time to finish on a request hold, /ps unkeep ID to revoke",
+        "/ps": "list running, unreported and recent commands",
         "/stop": "stop a background command by ID (/stop t001_c1)",
         "/quit": "leave (Ctrl-D also works)",
     }),
