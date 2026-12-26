@@ -10,6 +10,7 @@ class Replay(NamedTuple):
     items: list[dict[str, Any]]
     collapsed: int = 0
     retained: int = 0
+    withheld: int = 0
 
 
 _EXIT = re.compile(r"\[exit (-?\d+)(?:, \d+\.\d+s)?\]")
@@ -60,17 +61,84 @@ def _batch(items: list[dict[str, Any]], start: int) -> list[_Receipt] | None:
     return receipts
 
 
+def _thinking(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return ""
+    chunks = []
+    for part in content:
+        if part.get("type") != "thinking":
+            continue
+        trace = part.get("thinking")
+        if isinstance(trace, str):
+            chunks.append(trace)
+        elif isinstance(trace, list):
+            for block in trace:
+                if not isinstance(block, dict):
+                    return ""
+                if block.get("type") == "tool_reference":
+                    continue
+                if block.get("type") != "text" or not isinstance(block.get("text"), str):
+                    return ""
+                chunks.append(block["text"])
+        else:
+            return ""
+    return "".join(chunks)
+
+
+def _echo(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Ignore short plans. Sample across the whole trace so small insertions don't hide a long copy."""
+    # Sample the longer trace: quoting a small part of a prior plan does not make it a copy.
+    shorter, longer = sorted((_thinking(before), _thinking(after)), key=len)
+    if len(shorter) < 1024:
+        return False
+    # Bound the number of searches even for very long reasoning. A shared prefix alone isn't enough.
+    width = 128
+    samples = min(16, len(longer) // width)
+    starts = ((len(longer) - width) * i // (samples - 1) for i in range(samples))
+    offset = hits = 0
+    for start in starts:
+        match = shorter.find(longer[start:start + width], offset)
+        if match >= 0:
+            # Match in order and only once: one shared fragment cannot account for an entire trace.
+            offset = match + width
+            hits += 1
+    return hits * 4 >= samples * 3
+
+
+def _echoes(items: list[dict[str, Any]], batches: dict[int, tuple[str, ...]], omit: set[int]) -> set[int]:
+    # Compare neighbors before and after collapsing receipts. Two different lead-ins can become
+    # adjacent when a redundant batch between them disappears from the outgoing request.
+    echoes: set[int] = set()
+    previous = retained = None
+    end = 0
+    for i, arguments in batches.items():
+        if i != end:  # Not a continuous run of complete foreground batches.
+            previous = retained = None
+        neighbors = {previous}
+        if i not in omit:
+            neighbors.add(retained)
+            retained = i
+        for other in neighbors:
+            if other is not None and batches[other] == arguments and _echo(items[other], items[i]):
+                echoes.update((other, i))
+        previous = i
+        end = i + 1 + len(arguments)
+    return echoes
+
+
 def project(items: list[dict[str, Any]]) -> Replay:
     """Match nonconsecutive batches too, but never across a user, delivery, note, or unfinished exchange.
 
-    Flash can repeat both the text and the commands with fresh IDs and different thinking. Keep the latest
-    message intact. Compare to the nearest occurrence, not any earlier state: A → B → A is a change.
+    Receipt counts require matching visible text. For copied thinking, even the latest copy can seed
+    another repeat; only compare consecutive complete batches, regardless of the visible wording.
     """
     seen: dict[tuple[str, tuple[str, ...]], tuple[int, list[_Receipt]]] = {}
     last: dict[str, int] = {}
     counts: dict[int, int] = {}
     omit: set[int] = set()
     changed: dict[int, dict[str, Any]] = {}
+    batches: dict[int, tuple[str, ...]] = {}
     collapsed = 0
     i = 0
     while i < len(items):
@@ -81,6 +149,8 @@ def project(items: list[dict[str, Any]]) -> Replay:
             last.clear()
             i += 1
             continue
+        arguments = tuple(op.arguments for op in batch)
+        batches[i] = arguments
         content = msg.get("content")
         if isinstance(content, str):
             text = content
@@ -89,7 +159,7 @@ def project(items: list[dict[str, Any]]) -> Replay:
         else:
             text = ""
         if text.strip():
-            key = text, tuple(op.arguments for op in batch)
+            key = text, arguments
             if key in seen:
                 old, previous = seen[key]
                 keep = []
@@ -113,12 +183,18 @@ def project(items: list[dict[str, Any]]) -> Replay:
             last[op.command] = i
         i += 1 + len(batch)
 
-    if not omit and not changed:
+    # Older matches may already be gone or reduced to calls with distinct results.
+    echoes = _echoes(items, batches, omit).difference(omit, changed)
+    if not omit and not changed and not echoes:
         return Replay(items)
     retained = len(changed)
+    for index in echoes:
+        message = items[index]
+        visible = [part for part in message["content"] if part.get("type") != "thinking"]
+        changed[index] = {**message, "content": visible or ""}
     for index, count in counts.items():
         receipt = items[index]
         note = f"\n[harness] {count} matching executions, including this one."
         changed[index] = {**receipt, "content": receipt["content"] + note}
     result = [changed.get(i, msg) for i, msg in enumerate(items) if i not in omit]
-    return Replay(result, collapsed, retained)
+    return Replay(result, collapsed, retained, len(echoes))

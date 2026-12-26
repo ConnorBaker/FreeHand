@@ -184,7 +184,7 @@ def user_start(item: dict[str, Any]) -> bool:
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
 
 
-def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
+def prepare(items: list[dict[str, Any]], keep_tokens: int, *, agent: Any = None) -> dict[str, Any] | None:
     previous = text(items[0].get("content")) if items else ""
     start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
     previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
@@ -213,6 +213,15 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
     if not candidates:
         return None
     cut = candidates[-1]
+    if agent is not None and agent.provider.name == "openai-chat" and items[cut].get("tool_calls"):
+        # Leaving just the second half of a Flash echo restores its copied reasoning on the next request.
+        # Keep at most one extra exchange; a long loop must not pin the entire transcript.
+        prior = candidates[-2] if len(candidates) > 1 else start
+        end = cut + 1 + len(items[cut]["tool_calls"])
+        if agent.provider.replay(agent.cfg, items[prior:end]).withheld:
+            if prior == start:
+                return None
+            cut = prior
     turn_start = max((i for i in range(start, cut + 1) if user_start(items[i])), default=start)
     split = not user_start(items[cut]) and turn_start < cut
     return {"cut": cut, "previous": previous, "history": items[start:turn_start if split else cut],

@@ -1256,8 +1256,9 @@ class Chat:
         def prepare() -> dict[str, Any]:
             body, replay = self._request(agent)
             agent.sending(body, "messages")
-            if replay.collapsed or replay.retained:
-                _trace_note(agent, "flash_replay", collapsed=replay.collapsed, retained=replay.retained)
+            if replay.collapsed or replay.retained or replay.withheld:
+                _trace_note(agent, "flash_replay", collapsed=replay.collapsed, retained=replay.retained,
+                            withheld=replay.withheld)
             return body
 
         body = prepare()

@@ -80,20 +80,24 @@ output share that window.** Allow room for the reply, tool definitions and resul
 a synced catalog or your own settings may give you a different local window. That changes the context meter
 and when compaction can run, not the [price per token](#mistral-5-api-prices).
 
-**Flash loop recovery is automatic**, including on resume. Flash can repeat an earlier message and its
-commands even after receiving their results. When both the visible text and the entire ordered batch of
-foreground Bash calls match, Freehand sends only the latest copy of the assistant's text and reasoning in
-later requests. The batches need not be adjacent. A new user message, a background launch, a different tool
-or an incomplete exchange separates them. Repeating just the text or just the commands does not qualify.
+**Flash loop recovery is automatic**, including on resume. Flash can repeat earlier commands even after
+receiving their results. Freehand checks complete, ordered batches of foreground Bash calls. A new user
+message, a background launch, a different tool or an incomplete exchange separates them. There are two checks:
 
-Freehand compares each command's output and exit status, ignoring only the elapsed time in the exit line.
-It keeps changed and truncated results with their calls. Identical results share a receipt with a count
-such as “3 matching executions, including this one.” A count is not a guarantee that the command had no
-side effects. **Every requested command still runs normally.** This reduces repetition in Flash's input;
-it neither hides replies from you nor prevents the first repeat. The transcript, journal, output files and
-charges are not rewritten. The call trace records the outgoing request and a `flash_replay` note with the
-number of older batches removed (`collapsed`) or kept for distinct results (`retained`). Nano and other
-models do not use this filter.
+- When both the visible text and all the call arguments match, Freehand keeps the latest assistant reply.
+  The batches need not be adjacent. Changed and truncated results stay with their calls. Identical output
+  and exit status (ignoring elapsed time) can share a receipt such as “3 matching executions, including this
+  one.” This does not mean the command had no side effects.
+- When consecutive batches have the same arguments and Flash copies most of a long reasoning trace,
+  Freehand also withholds that reasoning from later requests, **including the latest copy**. The visible
+  wording can differ. This check compares neighbors both before and after redundant batches are removed.
+  It does not change reasoning effort, add a prompt or remove fresh reasoning from unrelated work.
+
+**Every requested command still runs normally.** This reduces repetition in Flash's input; it cannot
+prevent the first repeat or guarantee that the loop will stop. It does not hide displayed replies or rewrite
+the transcript, journal, output files or charges. The `flash_replay` call trace note counts older batches
+removed (`collapsed`), older batches kept for distinct results (`retained`) and remaining assistant messages
+whose copied reasoning was withheld (`withheld`). Nano and other models do not use this filter.
 
 ## In a session
 

@@ -1903,7 +1903,7 @@ class Agent:
         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
         if not force and (limit is None or before <= limit):
             return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"], agent=self)
         if prepared is None:
             return False
         self._check_cancel()
