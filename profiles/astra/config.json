@@ -3,7 +3,8 @@
   "model_options": {
     "gpt-6.3-astra": {
       "reasoning_effort": "max",
-      "context_window": 272000
+      "context_window": 872000,
+      "service_tier": "priority"
     }
   },
   "connections": {
@@ -29,8 +30,8 @@
     "enabled": true,
     "model_overrides": {
       "openai-responses/gpt-6.3-astra": {
-        "threshold_tokens": 220000,
-        "reserve_tokens": 32768,
+        "threshold_tokens": 784800,
+        "reserve_tokens": 87200,
         "keep_recent_tokens": 50000
       },
       "openai-chat/mistral-5-flash": {

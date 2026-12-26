@@ -29,7 +29,8 @@
 - Check resources or job state when they affect the next decision. Read monitoring reports only for new measurements
   or diagnosis. Before repeating a check, identify what changed or which uncertainty it can resolve.
 - Context edits invalidate cached prefixes. Prefer fewer, substantial edits over frequent small trims.
-  With the local 272k window, reassess around 160–180k tokens, or earlier before unusually large inputs.
+  With the 872k Astra window, reassess around 600–650k tokens, before the 784,800-token summary threshold.
+  Use the active session's limits for other windows. Reassess earlier before unusually large inputs.
   Do not treat the threshold as a target or discard relevant evidence merely to reduce token counts.
 - Preserve a stable transcript prefix where possible. Remove complete tool exchanges, matching calls and
   results by ID. Never retain an orphaned result or remove an outstanding call.

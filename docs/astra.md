@@ -2,7 +2,8 @@
 
 This profile keeps OpenAI Responses with `gpt-6.3-astra` as the default and adds a separate Mistral Chat
 Completions connection for Flash and Nano. It does not change how you sign in to OpenAI. The installer name
-`install-astra-profile` is unchanged.
+`install-astra-profile` is unchanged. **Installing this profile now requests Fast and enables extended
+context for Astra.** Both can increase usage. Pass `--no-fast` to install with Standard processing instead.
 
 Installing FreeHand alone does **not** install this profile. From a checkout of
 [ConnorBaker/FreeHand](https://github.com/ConnorBaker/FreeHand), review the
@@ -45,6 +46,37 @@ Run without concurrent settings edits. Before replacing anything, it saves the o
 files from the printed backup to undo replacements; remove newly created files listed in the preview separately.
 Rerunning with the same settings does not create another backup. Existing sessions keep their own settings.
 
+## Fast mode
+
+The preset sets `model_options.gpt-6.3-astra.service_tier` to `priority` for **new** sessions, including
+named agents. This does not lower `max` effort or change the connection-wide tier, other models or Mistral.
+To preview the **whole profile** with Standard speed instead, run:
+
+```sh
+nix run .#install-astra-profile -- --no-fast --dry-run
+```
+
+Omit `--dry-run` to apply. Repeat `--no-fast` on subsequent installs to keep Standard. The default install
+(or `--fast`) restores the Fast request. For one session use `freehand --model gpt-6.3-astra --fast` or
+`--no-fast`. In the terminal, `/fast` toggles the request for this run; `/fast status` shows the request
+and the last reported tier.
+
+[OpenAI Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) accepts `priority` (the
+[Codex catalog][catalog] spelling FreeHand uses) or `fast`. GPT-6.3 Astra supports Fast, not Ultrafast.
+[ChatGPT/Codex pricing](https://learn.chatgpt.com/docs/pricing#speed-multipliers) lists **2×** included
+usage and credits for Astra Fast, subject to plan terms and promotions. Longer histories can consume more.
+Faster token generation doesn't guarantee a proportional improvement in elapsed time, especially during builds.
+
+FreeHand uses the [plan API](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations),
+not the Codex backend. On 2026-12-26 a ChatGPT sign-in advertised `priority` for Astra. A small streamed
+comparison at `max` returned `service_tier: "default"` for **both** `default` and `priority` requests.
+The literal `fast` alias returned HTTP 400. This verifies acceptance of `priority` on that connection,
+**not delivery of Fast** or a speedup. Other plans, routes or times can differ.
+
+`freehand check --model gpt-6.3-astra --fast` sends **live requests** and reports the agent response tiers.
+Only a returned `priority` or `fast` confirms Fast. FreeHand doesn't retry without the tier or change
+credentials to obtain it. See [processing tiers](config.md#responses-processing-tier).
+
 ## Run Mistral without changing the default
 
 With an existing OpenAI sign-in, use `freehand login mistral` **without** `--default` once if you need to
@@ -66,7 +98,7 @@ does. Pick Astra under OpenAI again to switch back. Existing sessions stay on th
 
 | Model | Effort | Local window | Summarize above | Reserve | Keep recent |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `gpt-6.3-astra` | `max` | 272,000 | 220,000 | 32,768 | 50,000 |
+| `gpt-6.3-astra` | `max` | 872,000 | 784,800 | 87,200 | 50,000 |
 | `mistral-5-flash` | `max` | 1,048,576 | 400,000 | 65,536 | 150,000 |
 | `mistral-5-nano` | `max` | 1,048,576 | 400,000 | 65,536 | 150,000 |
 
@@ -80,18 +112,55 @@ Summaries are lossy, cost a model call and retain recent tokens at safe message 
 The old Astra-only preset applied 220k to every model, including ones with much larger windows. The
 installer removes the previous preset's matching global budgets when upgrading. It preserves customized
 fallbacks. Without a custom fallback, other models use their own known window minus Freehand's default
-16,384-token reserve, not Astra's 220k. The installer also sets the dark theme.
+16,384-token reserve. Upgrading the later, model-scoped 272k preset replaces just the Astra window,
+tier and compaction budgets in an otherwise current configuration. The installer also sets the dark theme.
 
-## Why 272k?
+## Why 872k?
 
-`model_options.gpt-6.3-astra` selects `max` fixed reasoning effort and a **local** window of 272,000 tokens,
-including on a fresh device with no cached model list. This does not grant access, change a service's limit or
-cap the size of every request. The [public model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
-lists 1,050,000 tokens total and separate long-context prices above 272,000 input tokens. A plan or deployment
-may offer less. Check your connection before raising a budget. No global context-window override is installed.
+The profile follows the **maximum configurable window**, not the short default or the advertised total.
+On 2026-12-26 the plan `/v1/models` entry for `gpt-6.3-astra` reported `context_window: 272000`,
+`max_context_window: 872000` and `auto_compact_token_limit: null`. The [Codex catalog][catalog] agrees.
+The installer uses checked-in settings without discovery. A local setting neither grants access nor
+caps every request. Verify the limits of your connection; no million-token request was used to test them.
 
-Use `/context view` to inspect the current context. Reassess Astra around 160–180k or before a large input;
-retain necessary evidence.
+| Setting | Former short preset | Current preset | Full API, confirmed 922k input |
+| --- | ---: | ---: | ---: |
+| `context_window` | 272,000 | 872,000 | 1,050,000 |
+| `threshold_tokens` | 220,000 | 784,800 | 829,800 |
+| `reserve_tokens` | 32,768 | 87,200 | 128,000 |
+| `keep_recent_tokens` | 50,000 | 50,000 | 50,000 |
+
+- [Codex model guidance](https://developers.openai.com/codex/models) and the [catalog][catalog] distinguish
+  a 272k default from the 872k maximum. Codex [clamps the configured window][clamp], then [computes][math]
+  its normal auto limit as 90% of that window (784,800). Its separate 95% usable cap is 828,400; don't
+  multiply the two percentages. The 87,200-token margin accommodates estimates and a burst of tool results.
+  This is a client policy, not a measured quality optimum. With `/context view`, reassess around 600–650k
+  or before a large input. Older, shorter sessions should use their own limits.
+- The [API model specification](https://developers.openai.com/api/docs/models/gpt-6.3-astra) lists
+  **1,050,000 total = 922,000 input + 128,000 output**. On a deployment that supports that input, a comparable policy
+  starts summaries at 90% of **input**, leaving 92,200 input tokens plus the output reserve. 90% of the
+  headline total would be 945,000, already above the input maximum. This is a derived setting, not an
+  OpenAI recommendation. Neither the window nor the reserve is sent as `max_output_tokens`.
+- FreeHand summarizes **above** the smaller of the threshold and window minus reserve, not a second
+  subtraction from the threshold. It uses reported input plus estimates for additions when possible.
+  A large paste can still overflow. Keeping 50k recent avoids raising the post-summary minimum; raise it
+  if summaries lose important working state. Longer spans mean fewer summaries but bigger requests, more
+  expensive cache refills, and potentially slower turns. [Changing the prefix][prefix] can lose cache hits.
+
+For an isolated comparison, use a **new, idle session's** `config.json` before resuming: set `context_window`
+there and merge the three token budgets into `compaction.model_overrides["openai-responses/gpt-6.3-astra"]`
+with `compaction.enabled` true. For persistent changes, use `model_options.gpt-6.3-astra.context_window` in
+settings and the active connection mirror, plus the same compaction override. Review the window
+guidance in your own instructions. Reinstalling the profile restores the 872k window. The short preset
+can be preferable when cost or latency matters more than uninterrupted history. Compare task correctness,
+compactions, latency and actual plan usage on similar work.
+
+Sources checked 2026-12-26, Codex 0.180.0:
+
+[catalog]: https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/models-manager/models.json
+[clamp]: https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/models-manager/src/model_info.rs#L20-L32
+[math]: https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630
+[prefix]: https://developers.openai.com/api/docs/guides/keep-prefix-unchanged
 
 ## Why 400k for Mistral 5?
 
@@ -123,8 +192,12 @@ connection offers Astra with `freehand models` before starting work. The install
 For new calls the built-in estimate uses the published standard API rates (USD per million tokens,
 30-minute cache writes): input/cached read/write/output **8 / 0.40 / 10 / 40**, or **16 / 0.80 / 20 / 60**
 for the full request above 272,000 input tokens. The window preference doesn't set that pricing boundary.
-Plan usage is an API equivalent, not a subscription invoice. Other tiers, discounts and retention periods can
-differ. No past calls are repriced and unknown past spending stays unknown.
+A direct OpenAI Responses call **served** as `fast` or `priority` doubles the corresponding estimate,
+including cached reads and writes. An explicit `pricing_per_token` wins. A request for Fast alone does not
+prove delivery; an absent tier uses the Standard estimate. The session's `log/journal.jsonl` records
+`requested_service_tier` and returned `service_tier` on model calls when available. Plan usage is an API
+equivalent, not a subscription invoice. Other tiers, discounts and retention periods can differ. No past
+calls are repriced and unknown past spending stays unknown.
 
 ## Checking the connection
 

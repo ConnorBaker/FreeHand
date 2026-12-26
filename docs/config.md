@@ -144,8 +144,18 @@ choosing **Standard (default)**. A per-model tier overrides the connection's tie
 or `null` model option) restores inheritance. Switching models restores that model's override or the connection default.
 Saving affects new conversations only; existing conversations retain their connection snapshot.
 
-For CLI/headless use, set this in `~/.freehand/config.json` for new sessions, or in a session's `config.json` before
-resuming it:
+For a terminal or headless session, `--fast` requests `priority` (potentially higher usage); `--no-fast`
+requests `default` (Standard), even if the project or model normally uses Fast. Both work with `agent run`
+and `check`. They override the selected model's tier without changing its effort or the connection defaults.
+A new session saves the choice in its snapshot; a resume flag applies only to that run. In the terminal,
+`/fast` toggles the request, `/fast on` and `/fast off` set it explicitly, and `/fast status` shows the
+request and the last reported response tier this run. The toggle is temporary. Switching models resolves
+the next model's own settings. `/new` starts with the configured tier, not the one-off flag. An interactive
+fork on the same model keeps the live choice for this run. Automatic title calls use Standard instead of
+inheriting an explicit Fast tier.
+
+For a persistent default, set this in `~/.freehand/config.json` for new sessions, or in a session's
+`config.json` before resuming it:
 
 ```json
 {
@@ -159,21 +169,23 @@ Freehand does not change model, effort or authentication, silently downgrade the
 without it. The service decides availability and actual processing; requesting a tier does not guarantee it is used.
 `request_extra` remains Chat Completions only; this setting does not add a tier to Chat or Anthropic requests.
 
-Authentication differences (official documentation checked 2026-12-03; no live inference probe):
+Authentication differences (checked 2026-12-26):
 
 - **OpenAI API key:** [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode) documents both
   `priority` and `fast` on supported models, at a per-token premium over Standard. The
   [Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create) also lists
   `auto`, `default`, `flex`, `scale` and `ultrafast`; access and availability vary. With no tier supplied, OpenAI uses
   project defaults, which may themselves enable Fast mode. Its response can report a different actual tier, for
-  example `default` after a service-side downgrade. Freehand's local token-cost estimates are not a tier-aware bill.
+  example `default` after a service-side downgrade. For the built-in GPT-6 family on direct OpenAI Responses,
+  a returned `fast` or `priority` doubles the Standard estimate at that context length. Custom prices are not
+  multiplied. A missing tier uses the Standard estimate. See [Astra Fast mode](astra.md#fast-mode).
 - **ChatGPT sign-in:** uses the same public Responses endpoint but draws on ChatGPT plan usage, not API-key billing.
   The [plan API requirements](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
   require `store: false` and `stream: true`, and reject fields such as `max_output_tokens`; Freehand preserves these
-  restrictions. They do not list `service_tier` as unsupported, but do not explicitly confirm `priority` availability
-  or its plan-usage treatment either. **Priority on ChatGPT plans is unconfirmed**, not implied by API-key support.
-  Freehand forwards an explicitly chosen tier with either authentication method and surfaces any service rejection;
-  it never falls back to an API key to obtain a tier. Leave it unspecified if unsure.
+  restrictions. On one [Astra plan check](astra.md#fast-mode), `priority` was listed and accepted but served
+  as `default`; the API-key alias `fast` was rejected. Do not infer actual Fast delivery from acceptance or
+  timing. Freehand forwards an explicitly chosen tier with either authentication method, surfaces any service
+  rejection, and never falls back to an API key to obtain a tier.
 - **Compatible Responses services:** support and pricing are defined by that service. Saved tier names not in the
   dropdown are preserved; Freehand does not maintain a model-specific tier allowlist.
 

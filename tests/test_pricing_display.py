@@ -113,3 +113,31 @@ def test_astra_63_prices_the_entire_request_at_one_tier(tmp_path, inp, rates):
     totals = charge(tmp_path, "gpt-6.3-astra", usage(inp, *counts[1:]))
     expected = sum(n * rate for n, rate in zip(counts, rates)) / 1_000_000
     assert totals["cost_known"] and totals["cost_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("requested,served,multiplier", [
+    ("priority", "fast", 2), ("fast", "priority", 2), (None, "fast", 2),
+    ("priority", "default", 1), ("priority", None, 1), (None, "ultrafast", 1),
+])
+@pytest.mark.parametrize("inp,rates", [(272000, (8, .4, 10, 40)), (272001, (16, .8, 20, 60))])
+def test_astra_fast_charges_served_tier_and_enforces_budget(tmp_path, requested, served, multiplier, inp, rates):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    counts = (inp - 120000, 90000, 30000, 4000)
+    standard = sum(n * rate for n, rate in zip(counts, rates)) / 1_000_000
+    agent.cfg.update(model="gpt-6.3-astra", service_tier=requested, max_cost_usd=1.5 * standard)
+    agent.account({"usage": usage(inp, *counts[1:]), "service_tier": served})
+    assert agent.meta["cost_usd"] == pytest.approx(multiplier * standard)
+    assert bool(agent._budget_stop()) == (multiplier == 2)
+    assert agent.last_service_tier == served
+
+
+@pytest.mark.parametrize("cfg,expected", [({"pricing_per_token": {"input": .0001}}, .1),
+                                           ({"api_base": "https://other.example/v1"}, .008),
+                                           ({"provider": "openai-chat"}, .008)])
+def test_openai_fast_does_not_multiply_custom_or_unrelated_prices(tmp_path, cfg, expected):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    agent.cfg.update(model="gpt-6.3-astra", **cfg)
+    agent.account({"usage": usage(1000), "service_tier": "fast"})
+    assert agent.meta["cost_usd"] == pytest.approx(expected)

@@ -51,6 +51,7 @@ except ImportError:                    # run as a script (container mode)
 
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
+FAST_TIERS = ("priority", "fast")  # Codex uses priority; OpenAI accepts both spellings.
 
 
 def request_items(agent: Any, provider: Any) -> list[dict[str, Any]]:

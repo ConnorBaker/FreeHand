@@ -55,13 +55,16 @@ CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the ba
               "'echo freehand-check && cat check_token.txt' right now, then reply with its output.")
 
 
-def reasoning_round_trip(token: str, model: str, api_base: str, effort: str = "high") -> tuple[bool, str]:
+def reasoning_round_trip(token: str, model: str, api_base: str, effort: str = "high",
+                         service_tier: str | None = None) -> tuple[bool, str]:
     """Two direct calls: one that needs some reasoning, then one that sends its encrypted reasoning back."""
     import urllib.request
 
     def call(items: list[dict[str, Any]]) -> dict[str, Any]:
         body = {"model": model, "instructions": "You are a careful assistant.", "store": False, "stream": True,
                 "reasoning": {"effort": effort}, "include": ["reasoning.encrypted_content"], "input": items}
+        if service_tier is not None:
+            body["service_tier"] = service_tier
         req = urllib.request.Request(f"{api_base.rstrip('/')}/responses", data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
                                               "User-Agent": runtime.Agent.user_agent})
@@ -474,6 +477,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         ("api_base", getattr(args, "api_base", None) or preset.get("api_base")),
         ("api_key_env", getattr(args, "api_key_env", None) or preset.get("api_key_env")),
         ("model", model_arg or preset.get("model")),
+        ("service_tier", args.session_tier),
     ) if v}
     cfg = sess.new_config(Path.cwd(), interactive=False, overrides=overrides)
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
@@ -531,18 +535,26 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         run_cfg = cfg
 
+    selected = cfg if model == cfg.get("model") else {**cfg, **sess.model_changes(cfg, model)}
+    tier = args.session_tier or selected.get("service_tier")
     effort = args.session_effort
     if effort is not None:
         if not _effort_allowed(cfg, model, effort):
             return 2
-    elif model == cfg.get("model"):
-        effort = cfg["reasoning_effort"]
     else:
-        effort = sess.model_changes(cfg, model).get("reasoning_effort", cfg["reasoning_effort"])
-    run_cfg.update(model=model, reasoning_effort=effort, max_turns=6)
+        effort = selected["reasoning_effort"]
+    run_cfg.update(model=model, reasoning_effort=effort, service_tier=tier, max_turns=6)
 
     print(f"  model for the run: {model} (reasoning effort {effort})")
     events: Counter[str] = Counter()
+    served: Counter[str] = Counter()
+
+    def observe(kind: str, data: dict[str, Any]) -> None:
+        events[kind] += 1
+        if kind in ("response.completed", "response.incomplete"):
+            actual = (data.get("response") or {}).get("service_tier")
+            served[actual if isinstance(actual, str) and actual.isidentifier() else "unreported"] += 1
+
     with tempfile.TemporaryDirectory(prefix="freehand-check-") as td:
         sdir, work = Path(td) / "session", Path(td) / "work"
         sdir.mkdir()
@@ -553,7 +565,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         (sdir / "config.json").write_text(json.dumps({**run_cfg, "workdir": str(work)}), encoding="utf-8")
         agent = runtime.Agent(sdir)
         agent.log_to_stderr = False
-        agent.stream_listener = lambda kind, data: events.update([kind])
+        agent.stream_listener = observe
         rc = agent.run()
         meta = json.loads(osutil.read_text((sdir / ".state" / "meta.json")))
         items = json.loads(osutil.read_text((sdir / "transcript.json")))["items"]
@@ -570,6 +582,11 @@ def cmd_check(args: argparse.Namespace) -> int:
                     metered += 1
 
     done = meta["status"] == "done"
+    if prov_name == providers.RESPONSES and (tier or any(name in providers.FAST_TIERS for name in served)):
+        actual = ", ".join(f"{name} × {count}" for name, count in served.items()) or "unreported"
+        print(f"  processing tier requested: {tier or 'unspecified'}; agent responses: {actual}")
+        if tier in providers.FAST_TIERS and not any(name in providers.FAST_TIERS for name in served):
+            print("  Fast not confirmed: the service did not report a Fast response.")
     report(done, f"agent run: status {meta['status']} after {meta['model_calls']} model calls"
            + ("" if done else f" — {str(meta.get('finish_summary'))[:600]}"))
     report(events["response.completed"] >= 1 and events["response.output_item.done"] >= 1,
@@ -577,9 +594,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     outputs = _tool_outputs(items, prov_name)
     report(any("freehand-check" in o for o in outputs), "function tool call (bash) accepted and executed")
     if use_chatgpt:
+        if tier and not done:
+            return 1  # Do not send more diagnostics after a rejected tier.
         try:
             passed, detail = reasoning_round_trip(store.access_token(), model,
-                                                  runtime.DEFAULT_CONFIG["api_base"], effort)
+                                                  runtime.DEFAULT_CONFIG["api_base"], effort, tier)
         except Exception as exc:  # noqa: BLE001
             passed, detail = False, f"failed: {exc}"
         report(passed, f"encrypted reasoning round trip: {detail}")
@@ -700,7 +719,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
         if not args.name:
             print("Usage: freehand agent run NAME TASK", file=sys.stderr)
             return 2
-        overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort)) if v}
+        overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
+                                       ("service_tier", args.session_tier)) if v}
         return run_print(" ".join(args.task) or "-", cwd, overrides, args.json, agent=args.name)
     trusted = session.trust(cwd) is True
     found = session.agents(cwd, project=trusted)
@@ -1359,6 +1379,14 @@ def windows_problem(command: str | None) -> str | None:
     return None
 
 
+def speed_flags(parser: argparse.ArgumentParser, dest: str) -> None:
+    speed = parser.add_mutually_exclusive_group()
+    speed.add_argument("--fast", dest=dest, action="store_const", const="priority",
+                       help="request Fast on OpenAI Responses (higher usage; same model and effort)")
+    speed.add_argument("--no-fast", dest=dest, action="store_const", const="default",
+                       help="request Standard on OpenAI Responses")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
@@ -1377,6 +1405,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=modelmetadata.LEVELS,
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
+    speed_flags(parser, "session_tier")
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
@@ -1437,6 +1466,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--model", dest="session_model", default=argparse.SUPPRESS)
     p.add_argument("--effort", dest="session_effort", default=argparse.SUPPRESS)
+    speed_flags(p, "command_tier")
     p.set_defaults(func=cmd_agent)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
     p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
@@ -1499,11 +1529,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
     p.add_argument("--effort", dest="session_effort", default=argparse.SUPPRESS, choices=modelmetadata.LEVELS,
                    help="reasoning effort for the check")
+    speed_flags(p, "command_tier")
     p.set_defaults(func=cmd_check)
     commands = set(sub.choices)
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    if getattr(args, "command_tier", None):
+        if args.session_tier and args.command_tier != args.session_tier:
+            parser.error("choose either --fast or --no-fast")
+        args.session_tier = args.command_tier
+    if args.session_tier and args.command not in (None, "check"):
+        if args.command != "agent" or args.action != "run":
+            parser.error("--fast/--no-fast requires a session, agent run or check")
+        if args.provider or args.api_base or args.api_key_env:
+            parser.error("use --agent NAME -p TASK to override the connection for a named agent")
     if args.agent is not None and (not args.agent or args.command or args.task is None or args.cont
                                    or args.resume is not None):
         parser.error("--agent NAME requires a new -p task; a resumed session keeps its original role")
@@ -1513,9 +1553,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.
             session.read_settings()
+        return dispatch(args)
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    from freehand import session
     if sys.platform == "win32":
         utf8_when_redirected()
         problem = windows_problem(args.command)
@@ -1527,7 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
-                                    ("api_key_env", args.api_key_env)) if v}
+                                    ("api_key_env", args.api_key_env), ("service_tier", args.session_tier)) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

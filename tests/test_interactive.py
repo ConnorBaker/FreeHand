@@ -554,3 +554,48 @@ def test_terminal_accepts_a_different_question_after_a_declined_prompt(tmp_path)
             drv.quit()
     finally:
         srv.close()
+
+
+def test_fast_toggle_is_local_and_independent_of_effort(tmp_path):
+    srv = FakeResponses([[say("first")], [say("second")]])
+    try:
+        session.write_settings({"api_base": srv.url, "model": "gpt-6.3-astra", "reasoning_effort": "max"})
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        drv.send("/fast on\r")
+        wait_until(lambda: "Fast (higher usage)" in drv.out, what="Fast enabled")
+        drv.turn("first turn")
+        drv.send("/fast\r")
+        wait_until(lambda: "requested: default" in drv.out, what="Standard requested")
+        drv.turn("second turn")
+        drv.quit()
+    finally:
+        srv.close()
+    assert [(r["service_tier"], r["reasoning"]["effort"]) for r in srv.requests] == [
+        ("priority", "max"), ("default", "max")]
+    assert not session.read_settings().get("service_tier")
+    assert not json.loads((d / "config.json").read_text()).get("service_tier")
+
+
+def test_fast_override_does_not_leak_to_titles_or_new_sessions_and_off_survives_fork(tmp_path):
+    srv = FakeResponses([[say("first")], [say("A title")], [say("second")], [say("third")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        flags = {"service_tier": "priority"}
+        d = session.create(tmp_path, interactive=True, overrides=flags)
+        drv = Driver(d, tmp_path, overrides=flags)
+        drv.turn("first turn")
+        assert session.auto_title(d) == "A title"
+        drv.send("/fast off\r")
+        wait_until(lambda: "requested: default" in drv.out, what="Standard requested")
+        drv.send("/fork\r")
+        wait_until(lambda: "Forked into" in drv.out, what="conversation copied")
+        drv.turn("second turn")
+        fork = drv.app.dir
+        drv.send("/new\r")
+        wait_until(lambda: drv.app.dir != fork, what="new conversation")
+        drv.turn("third turn")
+        drv.quit()
+    finally:
+        srv.close()
+    assert [r.get("service_tier") for r in srv.requests] == ["priority", "default", "default", None]

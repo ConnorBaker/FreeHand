@@ -48,7 +48,7 @@ def migrate_budget(data):
             and all(compaction.get(k) == v for k, v in previous.items())):
         for key in previous:
             del compaction[key]
-        yield "Move the old global 220000-token budget to Astra only"
+        yield "Remove the old global 220000-token budget before applying model-specific budgets"
 
 
 def add_mistral(profiles, preset):
@@ -78,7 +78,7 @@ def add_mistral(profiles, preset):
             yield f"Add {', '.join(missing)} to saved Mistral models"
 
 
-def plan(home):
+def plan(home, fast):
     config = home / "config.json"
     roles = sorted((PROFILE / "agents").glob("*.md"))
     files = {home / "AGENTS.md": ROOT / "docs/AGENTS.global.md"}
@@ -103,6 +103,9 @@ def plan(home):
         if options is not None and options != data.get("model_options", {}):
             raise ValueError("Reconcile model_options in the active connection and top-level config before installing.")
     preset = session.read_settings_file(PROFILE / "config.json")
+    if fast is not None:
+        # A connection-wide tier would also send a billable request on other Responses models.
+        preset["model_options"]["gpt-6.3-astra"]["service_tier"] = "priority" if fast else "default"
     mistral = preset.pop("connections")["mistral"]
     changes = list(migrate_budget(data))
     changes.extend(merge(data, preset))
@@ -141,8 +144,8 @@ def write(path, content):
             tmp.unlink(missing_ok=True)
 
 
-def install(home, dry_run):
-    updates = list(plan(home))  # validate everything before changing any file
+def install(home, dry_run, fast):
+    updates = list(plan(home, fast))  # validate everything before changing any file
     for path, old, _ in updates:
         print("Create" if old is None else "Replace", path)
     if not updates:
@@ -167,16 +170,18 @@ def install(home, dry_run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true", help="preview without writing to the Freehand home")
+    parser.add_argument("--fast", action=argparse.BooleanOptionalAction,
+                        help="request Fast (preset; higher usage) or Standard for Astra only")
     args = parser.parse_args()
     home = Path(os.environ.get("FREEHAND_HOME") or Path.home() / ".freehand").resolve()
     try:
         if args.dry_run:
-            install(home, True)
+            install(home, True, args.fast)
         else:
             if osutil.is_link(home / "config.lock"):
                 raise ValueError("Refusing to use a linked config.lock.")
             with session._settings_lock():
-                install(home, False)
+                install(home, False, args.fast)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 

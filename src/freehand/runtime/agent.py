@@ -108,6 +108,9 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
 # output. A request with more than LONG_CONTEXT_ABOVE input tokens is billed entirely at its "long" rates.
 # Prices change: pricing_per_token in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
+# Both short and long Fast rates are twice Standard for these models (OpenAI API pricing, 2026-12-26).
+DOUBLE_FAST_RATES = {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+                     "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}
 PRICING: dict[str, dict[str, Any]] = {
     # Standard, 30-minute cache writes (developers.openai.com/api/docs/models/gpt-6.3-astra, 2026-12-23).
     "gpt-6.3-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
@@ -857,6 +860,7 @@ class Agent:
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self.last_service_tier: str | None = None
         self.prompt: str = ""
         self.request_note = ""
         self.initial_meter = False
@@ -1807,6 +1811,8 @@ class Agent:
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
         rate = self._rates(inp)
+        responses = self.cfg.get("provider") == _providers.RESPONSES
+        served = resp.get("service_tier") if responses else None
         m = self.meta
         reported_cost = u.get("cost_usd")
         mistral_5 = base_model(priced) in _providers.MISTRAL_5
@@ -1819,6 +1825,11 @@ class Agent:
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
                     + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
+            # Responses can downgrade Fast to Standard, or serve Fast via a project default.
+            if (served in _providers.FAST_TIERS and priced in DOUBLE_FAST_RATES
+                    and not self.cfg.get("pricing_per_token")
+                    and str(self.cfg.get("api_base")).rstrip("/") == _auth.RESOURCE):
+                cost *= 2
             # Mistral's enterprise priority tier is billed only when served, never just because it was requested.
             if (mistral_rates and u.get("service_tier") == "priority"
                     and urllib.parse.urlparse(str(self.cfg.get("api_base"))).hostname == "api.mistral.ai"):
@@ -1854,7 +1865,13 @@ class Agent:
         m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
-        self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+        tiers = {}
+        if responses and self.cfg.get("service_tier"):
+            tiers["requested_service_tier"] = self.cfg["service_tier"]
+        self.last_service_tier = served if isinstance(served, str) and served.isidentifier() else None
+        if self.last_service_tier:
+            tiers["service_tier"] = self.last_service_tier
+        self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced, **tiers,
                      usage_checkpoint=self._usage_checkpoint(),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,

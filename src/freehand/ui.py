@@ -74,6 +74,7 @@ COMMAND_GROUPS = [
     ("Model", {
         "/model": "switch the model",
         "/effort": "reasoning effort, among those the model takes",
+        "/fast": "toggle Fast for this model (higher usage); on, off or status",
         "/usage": "session and worker tokens, cost and your ChatGPT plan's page",
     }),
     ("Setup", {
@@ -1356,8 +1357,8 @@ class Interactive:
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
                  overrides: dict[str, Any] | None = None) -> None:
         self.cwd = cwd
-        # --model, --effort and the rest as given to this process: /new and /fork keep them, as the first one had
-        self.overrides = dict(overrides or {})
+        # /new keeps --model and --effort, not a one-off premium tier from a different session.
+        self.overrides = {k: v for k, v in (overrides or {}).items() if k != "service_tier"}
         self.hidden_steps = 0                            # of a resumed session, not drawn (ctrl+o draws them)
         # in a terminal the session runs on one fixed full screen: what it prints goes to a log
         # shown above the input, which stays at the bottom; scrolling moves through the log, never the terminal
@@ -2683,6 +2684,22 @@ class Interactive:
                              f"({arg} takes {efforts_text(offered)})", "dim")
             self.say(f"Model: {self.agent.cfg['model']}")
             self.status_cmd.trigger()
+        elif cmd == "/fast":
+            cfg = self.agent.cfg
+            if self.agent.provider.name != providers.RESPONSES:
+                self.say("Fast mode requires an OpenAI Responses connection.", "err")
+                return None
+            if arg not in ("", "on", "off", "status"):
+                self.say("Usage: /fast [on|off|status]", "err")
+                return None
+            if arg != "status":
+                # Run-local like a resume flag: never promote an expensive tier to the connection default.
+                fast = arg == "on" or (not arg and cfg.get("service_tier") not in providers.FAST_TIERS)
+                cfg["service_tier"] = "priority" if fast else "default"
+            tier = cfg.get("service_tier")
+            speed = "Fast (higher usage)" if tier in providers.FAST_TIERS else tier or "server default"
+            last = self.agent.last_service_tier or "unreported"
+            self.say(f"Processing tier requested: {speed} · last response this run: {last}")
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")
@@ -3247,7 +3264,10 @@ class Interactive:
         except RuntimeError as exc:
             self.say(f"Cannot fork: {exc}", "dim")
             return
+        previous = self.agent.cfg
         self.open(d)
+        if self.agent.provider.name == providers.RESPONSES and previous["model"] == self.agent.cfg["model"]:
+            self.agent.cfg["service_tier"] = previous.get("service_tier")
         self.forget_inputs()
         self.start_over()
         self.say(f"Forked into {d.name}; the conversation goes on here. {before} is kept as it was: "
@@ -3800,8 +3820,11 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
-            session.apply_run_overrides(agent.cfg, overrides or {})
-            problem = session.credentials_problem(agent.cfg)
+            try:
+                session.apply_run_overrides(agent.cfg, overrides or {})
+                problem = session.credentials_problem(agent.cfg)
+            except session.SettingsError as exc:
+                problem = str(exc)
             if problem:
                 console.print(Text(problem))
                 if json_out is not None:

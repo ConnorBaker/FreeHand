@@ -285,11 +285,14 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     # Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
     routed = config.get("provider") == providers.COPILOT and model == "auto"
     options = config.get("model_options") or {}
+    defaults = config.get("model_defaults") or {}
     if not options:
-        window = (config.get("model_defaults") or {}).get("context_window")
+        window = defaults.get("context_window")
         changed: dict[str, Any] = {"context_window": window or (None if routed else context_window(model))}
+        # A temporary --model may already have reset the live tier but not the saved session's.
+        if config.get("provider") == providers.RESPONSES:
+            changed["service_tier"] = defaults.get("service_tier")
     else:
-        defaults = config.get("model_defaults") or {}
         changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
                                                 "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
@@ -303,12 +306,18 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     return changed
 
 
+def check_speed(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    if "service_tier" in overrides and config.get("provider", providers.RESPONSES) != providers.RESPONSES:
+        raise SettingsError("Fast mode requires an OpenAI Responses connection.")
+
+
 def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
-    """Apply --model and --effort to a resumed session's config for this run. A new model brings its own context
+    """Apply model, effort and speed to a resumed session for this run. A new model brings its own context
     window and output limits, as /model and a new session give it, so the context meter and compaction follow the
     model in use rather than the one the session was saved with."""
     if not overrides:
         return
+    check_speed(config, overrides)
     model = overrides.get("model")
     # Repeating the saved model is not a model switch; keep the session's saved settings (such as explicit effort).
     if model and str(model) != config.get("model"):
@@ -331,7 +340,13 @@ def change_setting(agent: Agent, key: str, value: Any) -> bool:
         changes.update(model_changes(agent.cfg, value))
     with agent._session_lock():
         cfg = agent.session_config()
+        same_model = key == "model" and value == agent.cfg.get("model")
+        # Selecting the current model must neither clear a temporary speed choice nor save it.
+        if same_model and value == cfg.get("model"):
+            changes.pop("service_tier", None)
         _atomic_write_json(agent.h / "config.json", {**cfg, **changes})
+        if same_model:
+            changes.pop("service_tier", None)
         agent.cfg.update(changes)
     return False
 
@@ -679,7 +694,10 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["connection_id"] = settings.get("active_connection") or "current"
     config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
-                                 "request_extra", "service_tier")}
+                                 "request_extra")}
+    # A one-off Fast request is not a connection-wide default for subsequent /model switches.
+    config["model_defaults"]["service_tier"] = config.get("service_tier")
+    check_speed(config, overrides or {})
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
@@ -694,16 +712,16 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
-    d.mkdir(parents=True)
     if cwd is None:
         project = False
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
+    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    d.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -978,6 +996,9 @@ def auto_title(d: Path, *, register: Callable[[Agent], bool] | None = None) -> s
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
         h = Path(td) / "title"
         h.mkdir()
+        # This unmetered background call does not need the session's premium processing speed.
+        if cfg.get("service_tier") in providers.FAST_TIERS:
+            cfg["service_tier"] = "default"
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
                     "progress_updates": False})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")

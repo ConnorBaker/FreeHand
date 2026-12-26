@@ -116,6 +116,7 @@ sharing.
 
 | Command | What it does |
 |---|---|
+| `/fast` (`on`, `off`, `status`) | toggle or inspect [Fast mode](config.md#responses-processing-tier) (higher usage) |
 | `/model`, `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers; `/model` also takes a name it does not list |
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
@@ -461,7 +462,8 @@ reaches `max_turns` or `max_cost_usd`, Freehand stops any remaining background c
 
 - `-p -` reads the task from standard input. Standard input is read only when asked for like this.
 - `-c -p TASK` sends TASK as the next message of the most recent session in this directory, and
-  `--resume ID -p TASK` of a given one. The session keeps its provider; `--model` and `--effort` apply to this run.
+  `--resume ID -p TASK` of a given one. The session keeps its provider; `--model`, `--effort` and (on Responses)
+  `--fast` or `--no-fast` apply to this run.
 - Nobody is asked whether to trust the folder, so a folder you have not trusted runs without its `AGENTS.md` and
   project skills, and stderr says so when it has them.
 - A task or message that is a slash command of the kind that is a message (your own, a trusted project's, a

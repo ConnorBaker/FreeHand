@@ -949,7 +949,8 @@ def test_check_rejects_an_unsupported_effort(monkeypatch, capsys):
 
 @pytest.mark.parametrize("flags", [["check"], ["check", "--model", "gpt-6.3-astra"],
                                    ["check", "--model", "gpt-6.3-astra", "--effort", "max"],
-                                   ["--model", "gpt-6.3-astra", "--effort", "max", "check"]])
+                                   ["--model", "gpt-6.3-astra", "--effort", "max", "check"],
+                                   ["--fast", "check"], ["check", "--model", "gpt-6.3-astra", "--no-fast"]])
 @pytest.mark.parametrize("meter", [True, False])
 def test_chatgpt_check_uses_the_selected_models_effort(monkeypatch, flags, meter, capsys):
     from fakes import FakeResponses, call, say
@@ -966,11 +967,17 @@ def test_chatgpt_check_uses_the_selected_models_effort(monkeypatch, flags, meter
         monkeypatch.setattr(cli.auth, "list_models", lambda *args: [{"slug": m} for m in (cli.CHECK_MODEL, astra)])
         session.save_setting("model", astra)
         session.save_setting("model_options", {cli.CHECK_MODEL: {"reasoning_effort": "medium"},
-                                               astra: {"reasoning_effort": "max"}})
+                                               astra: {"reasoning_effort": "max", "service_tier": "priority"}})
         rc = cli.main(["--api-base", srv.url, *flags])
     finally:
         srv.close()
     assert rc == (0 if meter else 1)
-    assert ("✗ developer-role" in capsys.readouterr().out) == (not meter)
+    out = capsys.readouterr().out
+    assert ("✗ developer-role" in out) == (not meter)
+    tier = "default" if "--no-fast" in flags else "priority" if astra in flags or "--fast" in flags else None
+    assert [r.get("service_tier") for r in srv.requests] == [tier] * 4
+    if tier:
+        assert f"processing tier requested: {tier}; agent responses: unreported" in out
+    assert ("Fast not confirmed" in out) == (tier == "priority")
     expected = (astra, "max") if astra in flags else (cli.CHECK_MODEL, "medium")
     assert [(r["model"], r["reasoning"]["effort"]) for r in srv.requests] == [expected] * 4

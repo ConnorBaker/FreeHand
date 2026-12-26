@@ -13,7 +13,9 @@ from freehand.runtime import compaction, providers
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = "gpt-6.3-astra"
 FLASH, NANO = "mistral-5-flash", "mistral-5-nano"
-ASTRA_BUDGET = {"threshold_tokens": 220000, "reserve_tokens": 32768, "keep_recent_tokens": 50000}
+OLD_BUDGET = {"threshold_tokens": 220000, "reserve_tokens": 32768, "keep_recent_tokens": 50000}
+ASTRA_BUDGET = {"threshold_tokens": 784800, "reserve_tokens": 87200, "keep_recent_tokens": 50000}
+ASTRA_OPTIONS = {"context_window": 872000, "reasoning_effort": "max", "service_tier": "priority"}
 MISTRAL_BUDGET = {"threshold_tokens": 400000, "reserve_tokens": 65536, "keep_recent_tokens": 150000}
 
 
@@ -26,17 +28,19 @@ def install(*args, status=0):
 
 def test_preset_requires_no_cache_or_sign_in(isolated_home, tmp_path):
     home = isolated_home
-    assert "272000" in install("--dry-run")
+    assert "872000" in install("--dry-run")
     assert not home.exists()
     install()
     for interactive in (True, False):
         cfg = session.new_config(tmp_path, interactive=interactive)
-        assert (cfg["model"], cfg["context_window"], cfg["reasoning_effort"]) == (MODEL, 272000, "max")
+        assert (cfg["model"], cfg["context_window"], cfg["reasoning_effort"]) == (MODEL, 872000, "max")
+        assert cfg["service_tier"] == "priority"
         settings = compaction.settings(cfg)
         assert settings == {"enabled": True, **ASTRA_BUDGET}
-        assert compaction.threshold(cfg, settings) == 220000
+        assert compaction.threshold(cfg, settings) == 784800
         sol = session.model_changes(cfg, "gpt-6.1-sol")
         assert sol["context_window"] == 500000 and sol["reasoning_effort"] == "high"
+        assert sol["service_tier"] is None
         other = {**cfg, **sol, "model": "gpt-6.1-sol"}
         assert compaction.settings(other) == {**compaction.DEFAULTS, "enabled": True}
         assert compaction.threshold(other, compaction.settings(other)) == 500000 - 16384
@@ -134,13 +138,13 @@ def test_profile_then_remote_login_keeps_astra_defaults(isolated_home, tmp_path,
     assert "ssh -L 1455:127.0.0.1:1455" in capsys.readouterr().err and callable(captured["open_browser"])
     assert cli.main(["agent", "list"]) == 0 and "investigator" in capsys.readouterr().out
     cfg = session.new_config(tmp_path, interactive=True)
-    assert (cfg["model"], cfg["reasoning_effort"], cfg["context_window"]) == (MODEL, "max", 272000)
+    assert (cfg["model"], cfg["reasoning_effort"], cfg["context_window"]) == (MODEL, "max", 872000)
     assert "up to date" in install()
 
 
 def test_upgrade_removes_only_the_old_profile_budget_and_backs_up_once(isolated_home):
     original = {"model": MODEL, "model_options": {MODEL: {"context_window": 272000, "reasoning_effort": "max"}},
-                "compaction": {"enabled": True, **ASTRA_BUDGET,
+                "compaction": {"enabled": True, **OLD_BUDGET,
                                "model_overrides": {"openai-chat/custom": {"threshold_tokens": 8000}}}}
     session.write_settings(original)
     before = session.settings_path().read_bytes()
@@ -149,7 +153,7 @@ def test_upgrade_removes_only_the_old_profile_budget_and_backs_up_once(isolated_
     assert session.settings_path().read_bytes() == before
     install()
     data = session.read_settings()
-    assert data["model"] == MODEL and data["model_options"] == original["model_options"]
+    assert data["model"] == MODEL and data["model_options"] == {MODEL: ASTRA_OPTIONS}
     assert set(data["compaction"]) == {"enabled", "model_overrides"}
     overrides = data["compaction"]["model_overrides"]
     assert overrides["openai-responses/" + MODEL] == ASTRA_BUDGET
@@ -181,11 +185,11 @@ def test_upgrade_to_vibe_threshold_changes_only_mistral_triggers(isolated_home):
 
 
 def test_matching_numbers_alone_do_not_identify_the_legacy_profile(isolated_home):
-    session.write_settings({"compaction": {"enabled": True, **ASTRA_BUDGET}})
+    session.write_settings({"compaction": {"enabled": True, **OLD_BUDGET}})
     install()
     assert "up to date" in install()
     fallback = session.read_settings()["compaction"]
-    assert all(fallback[k] == v for k, v in ASTRA_BUDGET.items())
+    assert all(fallback[k] == v for k, v in OLD_BUDGET.items())
 
 
 def test_saved_mistral_switch_and_return_to_astra_are_scoped_and_offline(isolated_home, tmp_path, monkeypatch):
@@ -213,7 +217,8 @@ def test_saved_mistral_switch_and_return_to_astra_are_scoped_and_offline(isolate
     session.set_default_provider(providers.RESPONSES, {"auth": "auto"})
     restored = session.new_config(tmp_path, interactive=True)
     assert restored["connection_id"] == active and restored["model"] == MODEL
-    assert restored["context_window"] == 272000 and compaction.settings(restored)["threshold_tokens"] == 220000
+    assert restored["context_window"] == 872000 and compaction.settings(restored)["threshold_tokens"] == 784800
+    assert restored["service_tier"] == "priority"
     assert restored["api_key_env"] == "OPENAI_API_KEY"
     assert not (isolated_home / "auth.json").exists() and not (isolated_home / "models.json").exists()
     assert "up to date" in install()
@@ -238,7 +243,7 @@ def test_upgrade_respects_custom_budgets_and_merges_an_existing_mistral_connecti
     config = {"provider": providers.CHAT, **session.service_settings("mistral"),
               "model_options": {FLASH: {"max_output_tokens": 16000}, "custom": {"reasoning_effort": "low"}}}
     profile = {"name": "My existing service", "config": config, "models": ["custom", NANO]}
-    custom = {**ASTRA_BUDGET, "threshold_tokens": 160000}
+    custom = {**OLD_BUDGET, "threshold_tokens": 160000}
     session.write_settings({"connections": {"office": profile}, "compaction": {"enabled": True, **custom}})
     install()
     data = session.read_settings()
@@ -281,3 +286,48 @@ def test_cli_does_not_guess_a_key_or_inherit_an_ambiguous_override(isolated_home
     session.write_settings(data)
     cfg = session.new_config(tmp_path, interactive=True, overrides=route)
     assert cfg["connection_id"] == "current" and cfg["reasoning_effort"] == "high"
+
+
+def test_upgrade_to_extended_astra_and_fast_is_scoped_and_reversible(isolated_home, tmp_path):
+    session.write_settings({"service_tier": "auto"})
+    install()
+    previous = session.read_settings()
+    # Plan discovery reports the short default, not the profile's explicit extended window.
+    cache = {"models": {MODEL: {"context_window": 272000}}}
+    (isolated_home / "models.json").write_text(json.dumps(cache))
+    previous["model_options"][MODEL] = {"reasoning_effort": "max", "context_window": 272000}
+    previous["compaction"]["model_overrides"]["openai-responses/" + MODEL] = OLD_BUDGET
+    session.sync_connection(previous)
+    session.write_settings(previous)
+    original = session.settings_path().read_bytes()
+    saved = session.create(tmp_path, interactive=True)
+    preview = install("--dry-run")
+    assert f"model_options.{MODEL}.service_tier = priority" in preview
+    assert "872000" in preview and "784800" in preview
+    assert session.settings_path().read_bytes() == original
+    install()
+    data = session.read_settings()
+    assert data["connections"][data["active_connection"]]["config"] == connections.config_of(data)
+    assert data["service_tier"] == "auto" and data["model_options"][MODEL]["service_tier"] == "priority"
+    prior = json.loads((saved / "config.json").read_text())
+    assert prior["service_tier"] == "auto" and prior["context_window"] == 272000
+    assert compaction.settings(prior) == {"enabled": True, **OLD_BUDGET}
+    assert any((p / "config.json").read_bytes() == original for p in isolated_home.glob("astra-backup-*"))
+    assert "up to date" in install("--fast") and "up to date" in install()
+    for interactive in (True, False):
+        cfg = session.new_config(tmp_path, interactive=interactive)
+        assert cfg["service_tier"] == "priority" and cfg["reasoning_effort"] == "max"
+        assert session.context_window(MODEL) == 272000 and cfg["context_window"] == 872000
+        assert compaction.threshold(cfg, compaction.settings(cfg)) == 784800
+        session.apply_run_overrides(cfg, {"model": "gpt-6.1-sol"})
+        assert cfg["service_tier"] == "auto"
+        session.apply_run_overrides(cfg, {"model": MODEL})
+        assert cfg["service_tier"] == "priority"
+    options = {"provider": providers.CHAT, **session.service_settings("mistral", model=FLASH)}
+    chat = session.new_config(tmp_path, interactive=False, overrides=options)
+    assert chat["model"] == FLASH and not chat.get("service_tier")
+    install("--no-fast")
+    assert session.new_config(tmp_path, interactive=True)["service_tier"] == "default"
+    assert "up to date" in install("--no-fast")
+    install()
+    assert session.new_config(tmp_path, interactive=True)["service_tier"] == "priority"

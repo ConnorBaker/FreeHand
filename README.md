@@ -65,9 +65,12 @@ uses `uv2nix` and `uv.lock` to keep the Anthropic SDK version this branch needs.
 install upstream Freehand, not these changes.
 
 - **[Optional Astra and Mistral setup](docs/astra.md).** Preview `nix run .#install-astra-profile -- --dry-run`.
-  Keep Astra as the default and add Flash and Nano at `max`. Rolling summaries start above 220k tokens for
-  Astra and 400k for Mistral 5. Omit `--dry-run` to install the settings, global instructions and four agent
-  roles. The installer leaves existing sessions and sign-ins alone.
+  The preset requests **Fast** for Astra at `max` with an [872k local window](docs/astra.md#why-872k)
+  and summaries above 784,800 tokens. Flash and Nano keep their 400k triggers. Omit `--dry-run` to install
+  settings, global instructions and four roles. Existing sessions and sign-ins are unchanged.
+- **[Astra Fast mode](docs/astra.md#fast-mode).** `freehand --fast` requests Fast without lowering effort.
+  Use `--no-fast` for Standard (also available on the installer) or `/fast status` to see the last reported tier.
+  Fast normally uses twice the Astra allowance. A service can return Standard instead.
 - **[Session goals](docs/usage.md#session-goals).** Start a goal with `/goal OBJECTIVE` in the terminal or browser.
   Set optional step and token limits, or use `/goal --derive OBJECTIVE` to let the model add completion criteria.
   A paused goal stays paused until `/goal resume`. The model reports its own evidence for completion.
