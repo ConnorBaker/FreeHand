@@ -77,6 +77,7 @@ install upstream Freehand, not these changes.
 - **[Named agents](docs/usage.md#named-agents) and usage.** Run a Markdown role as a headless child session.
   JSON output distinguishes one invocation from lifetime usage. `/goal` shows lead, direct worker and combined
   usage separately. The goal's token limit covers the lead, **not** its workers.
+  See [supervising workers](docs/worker-supervision.md) for exit codes, refusals and safe follow-up.
 - **[Managed Bash jobs](docs/usage.md#interruptions-and-handoff).** A completion wakes a waiting session without
   polling the model. Inspect live jobs and recent exits with `/ps` or request a stop with `/stop ID`. This does
   not track arbitrary detached commands.
