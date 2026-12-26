@@ -75,6 +75,10 @@
   using its latest cumulative result, or sum `run_usage` per invocation, not both. Don't add worker totals twice.
   A lead-only goal budget excludes workers; consider their usage before delegating further.
   A missing result is unresolved. Inspect partial effects before retrying.
+- A worker can report a blocker even on exit 0. On `stopped_refusal` or a reported policy flag, hold that
+  assignment and any work that depends on it. Check `supervision/<invocation>.json` in the Freehand home and
+  verify any partial effects. Briefly report the authorized scope, what ran and what remains unverified without
+  guessing why it was flagged. Don't retry or reroute the refused work. Continue independent, permitted work.
 
 ## NixOS shell: Bash 5.3
 
