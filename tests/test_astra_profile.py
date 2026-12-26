@@ -47,6 +47,8 @@ def test_preset_requires_no_cache_or_sign_in(isolated_home, tmp_path):
         assert compaction.threshold(other, compaction.settings(other)) == 500000 - 16384
     assert not (home / "models.json").exists() and not (home / "auth.json").exists()
     assert (home / "AGENTS.md").read_bytes() == (ROOT / "docs/AGENTS.global.md").read_bytes()
+    guidance = (home / "AGENTS.md").read_text(encoding="utf-8").strip()
+    assert session.context_block(tmp_path, project=False).count(guidance) == 1
     roles = session.agents(tmp_path, project=False)
     assert {role["name"] for role in roles} == {"component", "reviewer", "reproducer", "investigator"}
     assert all(role["body"] and role["description"] for role in roles)

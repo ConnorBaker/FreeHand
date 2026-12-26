@@ -70,15 +70,20 @@
   lock held. Honor the applicable resource locks, release promptly and report completion or failure.
 - For longer jobs, track outcome, owner/session ID, evidence and gaps. Keep stderr for warnings. With `set -o pipefail`,
   use `freehand --json -p "$brief" | jq --unbuffered -c 'select(.type=="session" or .type=="result")'`.
-  Save the first event's `.id`; check exit status, final `.status` and actual evidence. Resume a specific worker with
-  `freehand --resume "$id" -p 'WORKER: ...'` (repeat its original role), not `-c`. Count usage once per session,
-  using its latest cumulative result, or sum `run_usage` per invocation, not both. Don't add worker totals twice.
+  Save the first event's `.id` and `.invocation` when present. Check the exit, final `.status` and actual evidence.
+  Resume a specific worker with `freehand --resume "$id" -p 'WORKER: ...'` (repeat its original role), not `-c`.
+  Count usage once per session using its latest cumulative result, or sum `run_usage` per invocation, not both.
   A lead-only goal budget excludes workers; consider their usage before delegating further.
-  A missing result is unresolved. Inspect partial effects before retrying.
-- A worker can report a blocker even on exit 0. On `stopped_refusal` or a reported policy flag, hold that
-  assignment and any work that depends on it. Check `supervision/<invocation>.json` in the Freehand home and
-  verify any partial effects. Briefly report the authorized scope, what ran and what remains unverified without
-  guessing why it was flagged. Don't retry or reroute the refused work. Continue independent, permitted work.
+- Exit 0 can still mean the worker reported a blocker. A missing result is unresolved. For a hold, inspect
+  `supervision/<invocation>.json` in the Freehand home and check the worker's actual effects. A hold applies to
+  the affected assignment and its dependencies unless the cause has wider scope.
+- Resolve operational failures within existing authorization and budget. Check receipts and actual state before
+  repeating an interrupted operation: a lost response doesn't mean it didn't run. Continue from the last verified
+  result. Don't wrap Freehand in a retry loop.
+- On `stopped_refusal` or a policy flag, respect the affected request, conversation or account boundary. Preserve
+  evidence. Briefly report the authorized scope, what ran and what remains unverified without guessing why it was
+  flagged. Don't retry or reroute refused work. Continue independent, permitted work. Escalate only when further
+  progress needs review, authorization or an unavailable resource.
 
 ## NixOS shell: Bash 5.3
 
