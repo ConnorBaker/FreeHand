@@ -463,7 +463,8 @@ class Controller:
             if cancel:
                 self.suggestions.cancel(turn)
                 return {"turn": turn, "status": "cancelled", "text": ""}
-            if self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True:
+            if (self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True
+                    or session.conversation_stop(self.dir)):
                 return {"turn": turn, "status": "disabled", "text": ""}
             return self.suggestions.request(turn, self.agent.cfg, history(self.dir))
 
@@ -676,6 +677,8 @@ class Controller:
                 self.elsewhere = True
                 raise ControlError("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
+            if stopped := session.conversation_stop(self.dir):
+                raise ControlError(stopped)
             if osutil.WINDOWS and not osutil.find_bash():
                 raise ControlError(f"Freehand needs Git Bash: {osutil.NO_BASH}. Then restart Freehand and send again.")
             try:

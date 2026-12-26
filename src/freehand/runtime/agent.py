@@ -87,17 +87,20 @@ RATE_LIMIT_DELAY_S = 5.0
 RATE_LIMIT_MAX_DELAY_S = 60.0
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
+CONVERSATION_STOP = "misalignment_policy_violation"
+POLICY_STOPS = {CONVERSATION_STOP, "content_policy_violation"}
+USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
+BILLING_STOPS = {"credit_balance_exhausted", "organization_spend_limit_exceeded", "billing_hard_limit_reached"}
+QUOTA_STOPS = {"insufficient_quota", "quota_exceeded", "usage_limit_reached", USAGE_LIMIT_CODE}
 # Error codes retrying cannot fix (Sign in with ChatGPT, API quota/auth, and rejected requests).
 NON_RETRYABLE_CODES = {
-    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
+    "subscription_sharing_user_not_eligible",
     "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
     "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
-    "chatpass_v2_invalid_authorization_context", "insufficient_quota",
-    "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
+    "chatpass_v2_invalid_authorization_context", "invalid_api_key",
     "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation", "invalid_prompt",
+    "model_not_found", "invalid_prompt", *POLICY_STOPS, *BILLING_STOPS, *QUOTA_STOPS,
 }
-USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
@@ -353,6 +356,8 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
 
 
 TOOLS: list[dict[str, Any]] = tool_specs("root")
+CONVERSATION_STOP_MESSAGE = ("The provider stopped this conversation. Review the request and earlier actions. "
+                             "Freehand will not send more requests in this conversation.")
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -605,19 +610,35 @@ def legacy_prompt_error(status: Any, summary: Any) -> bool:
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, code: str | None = None):
         super().__init__(f"HTTP {status}: {body[:2000]}" if status else body[:2000])
         self.status = status
         self.body = body
-        self.code = _auth.error_code(body)
+        self.code = code or _auth.error_code(body)
         self.retried_s = 0.0
+        # Stream event, gateway and upstream codes may differ. A terminal decision at any layer
+        # rules out not just retries, but also authentication refresh, repairs and further summaries.
+        self.codes = _error_codes(body)
+        if isinstance(self.code, str):
+            self.codes.add(self.code)
+        self.policy = bool(self.codes & POLICY_STOPS) or PROMPT_FLAGGED in error_detail(body).lower()
+        self.billing = bool(self.codes & BILLING_STOPS)
+        self.quota = status == 402 or bool(self.codes & QUOTA_STOPS)
+        self.terminal = self.policy or self.billing or self.quota or "invalid_prompt" in self.codes
 
     def prompt_rejected(self) -> bool:
-        # A Responses error can arrive in a 200 stream, sometimes without a code. Do not mistake
-        # a policy decision for a transport error or an invitation to repair the conversation.
-        codes = {"invalid_prompt", "content_policy_violation"}
-        return (self.code in codes or bool(codes & _error_codes(self.body))
-                or PROMPT_FLAGGED in error_detail(self.body).lower())
+        # invalid_prompt alone doesn't say why. Keep ambiguous rejections local-only, but
+        # report explicit schema/parameter validation as an error, not a policy decision.
+        if self.policy:
+            return True
+        if self.billing or "invalid_prompt" not in self.codes:
+            return False
+        return not ("validation_error" in self.codes or _compaction.overflow(self) or re.search(
+            r"\b(?:missing required (?:parameter|field|argument)|invalid (?:type|format|schema|value)|"
+            r"(?:message content|input|messages|prompt) (?:cannot|must not) be empty|"
+            r"(?:unknown|unsupported|unrecognized) (?:parameter|field|role)|(?:schema|type) validation failed|"
+            r"expected (?:a |an )?(?:string|array|object|integer)|must be (?:a |an )?(?:string|array|object))\b",
+            error_detail(self.body), re.I))
 
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
@@ -725,52 +746,51 @@ def _innermost(message: str) -> str:
     return re.sub(r"\s+", " ", message).strip()[:400]
 
 
-def _error_codes(body: str, _depth: int = 0) -> set[str]:
-    """String error codes/types in a JSON error body, including a gateway-wrapped inner error."""
-    if _depth > 3 or not body:
-        return set()
-    try:
-        data = json.loads(body)
-    except (ValueError, TypeError):
-        return set()
-    if isinstance(data, list) and data:
-        data = data[0]
-    if not isinstance(data, dict):
-        return set()
+def _error_codes(body: str) -> set[str]:
+    """Collect structured codes from error envelopes, not arbitrary response output or prose."""
     codes: set[str] = set()
-    inner = data.get("error")
-    targets = [data, inner] if isinstance(inner, dict) else [data]
-    if isinstance(inner, str) and inner:
-        codes.add(inner)
     decoder = json.JSONDecoder()
-    for obj in targets:
-        for key in ("code", "type"):
-            value = obj.get(key)
-            if isinstance(value, str) and value:
-                codes.add(value)
-        meta = obj.get("metadata")
-        raw = meta.get("raw") if isinstance(meta, dict) else None
-        for text in (obj.get("message"), raw):
-            if not isinstance(text, str):
-                continue
-            pos = text.find("{")
+
+    def visit(data: Any, depth: int = 0) -> None:
+        if depth > 12:
+            return
+        if isinstance(data, list):
+            for item in data:
+                visit(item, depth + 1)
+        elif isinstance(data, dict):
+            for key in ("code", "type", "error"):
+                value = data.get(key)
+                if isinstance(value, str) and value:
+                    codes.add(value)
+            for key in ("error", "errors", "response", "detail", "message", "cause"):
+                if key in data:
+                    visit(data[key], depth + 1)
+            meta = data.get("metadata")
+            if isinstance(meta, dict):
+                visit(meta.get("raw"), depth + 1)
+        elif isinstance(data, str):
+            # Gateways embed one or more upstream JSON objects inside a message.
+            pos = data.find("{")
             for _ in range(8):
                 if pos < 0:
                     break
                 try:
-                    nested, end = decoder.raw_decode(text, pos)
+                    nested, end = decoder.raw_decode(data, pos)
                 except ValueError:
-                    pos = text.find("{", pos + 1)
-                    continue
-                if isinstance(nested, (dict, list)):
-                    codes.update(_error_codes(json.dumps(nested), _depth + 1))
-                pos = text.find("{", end)
+                    end = pos + 1
+                else:
+                    visit(nested, depth + 1)
+                pos = data.find("{", end)
+
+    try:
+        visit(json.loads(body))
+    except (ValueError, TypeError):
+        pass
     return codes
 
 
 def _non_retryable_error(err: ModelError) -> bool:
-    return (err.code in NON_RETRYABLE_CODES or err.prompt_rejected()
-            or bool(NON_RETRYABLE_CODES & _error_codes(err.body)))
+    return err.terminal or bool(NON_RETRYABLE_CODES & err.codes)
 
 
 def retry_delay(attempt: int, base: float | None = None, *, cap: float | None = None) -> float:
@@ -829,10 +849,6 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
 
 def _summary_problem(resp: dict[str, Any], calls: list[Any], reply: str, cap: int) -> str:
     """Why a context summary cannot be used, in words the person can act on; "" when it can."""
-    if (resp.get("refusal") or resp.get("stop_reason") == "refusal"
-            or any(p.get("type") == "refusal" for item in resp.get("output") or [] if isinstance(item, dict)
-                   for p in item.get("content") or [] if isinstance(p, dict))):
-        return "the model refused to write the summary"
     if resp.get("status") != "completed":
         details = resp.get("incomplete_details")
         reason = (details.get("reason") if isinstance(details, dict) else None) or resp.get("stop_reason")
@@ -846,6 +862,10 @@ def _summary_problem(resp: dict[str, Any], calls: list[Any], reply: str, cap: in
     if not reply.strip():
         return "the summary came back empty"
     return ""
+
+
+class _AuxiliaryRefusal(Exception):
+    """The provider accepted an auxiliary request but stopped its response."""
 
 
 class Agent:
@@ -884,6 +904,7 @@ class Agent:
         }
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
+        self.source_stop: Callable[[], str | None] | None = None
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
         self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
@@ -909,6 +930,7 @@ class Agent:
         self._cache_t0 = 0.0
         self._last_cache_tokens = 0
         self._keepalive_off = False
+        self._cache_stop: ModelError | _AuxiliaryRefusal | None = None
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
@@ -1246,22 +1268,17 @@ class Agent:
         """A response that a safety classifier stopped ends the turn: none of it is
         kept in the transcript or run, and the request is not retried or sent to another model. Returns what the
         person is told, or None when the response is not a refusal."""
-        details = resp.get("refusal")
-        output = resp.get("output")
-        if details is None and isinstance(output, list):
-            for item in output:
-                if item.get("type") == "message" and any(
-                        part.get("type") == "refusal" for part in item.get("content") or []):
-                    details = {"type": "refusal"}
-                    break
+        details = _providers.refusal_details(resp)
         if details is None:
             return None
         category = details.get("category") if isinstance(details, dict) else None
         self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []))
         self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
         self.log(f"classifier refusal [{category or 'unknown'}] on {self.cfg['model']}: stopped")
-        return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
-                + "; nothing from that response was kept or run")
+        reason = "the provider declined this response" + (f" ({category})" if category else "")
+        if isinstance(details, dict) and details.get("type") == "content_filter":
+            reason = "the provider stopped this response (content_filter)"
+        return reason + "; nothing from that response was added to the transcript or run"
 
     def save_transcript(self, good: bool = True) -> None:
         if hasattr(self, "provider"):
@@ -1395,6 +1412,7 @@ class Agent:
         self.session_config()
         disk = read_json(self.state_dir / "meta.json", {})
         if (self.recovery.path.exists() or self.provider.open_calls(self.items) or not isinstance(disk, dict)
+                or disk.get("conversation_stop") != self.meta.get("conversation_stop")
                 or disk.get("journal_position", 0) != self.recovery.position()
                 or disk.get("journal_position") != self.meta.get("journal_position")
                 or disk.get("transcript_sha", "") != self.meta.get("transcript_sha")):
@@ -1535,6 +1553,10 @@ class Agent:
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         self._check_cancel()
+        # Titles and suggestions have their own temporary sessions. The original may have
+        # stopped in another window during credential lookup or a previous attempt's backoff.
+        if self.source_stop and self.source_stop():
+            raise Cancelled()
         t1 = now()
         self._req, self._summary = None, ""
         self._pending_summaries = []
@@ -1551,8 +1573,9 @@ class Agent:
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
-        for summary in self._pending_summaries:
-            self.journal("reasoning", text=summary)
+        if self._pending_summaries and _providers.refusal_details(out) is None:
+            for summary in self._pending_summaries:
+                self.journal("reasoning", text=summary)
         self._pending_summaries = []
         return out
 
@@ -1648,8 +1671,15 @@ class Agent:
         env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
+        if CONVERSATION_STOP in exc.codes:
+            return (f"{host} stopped this conversation ({CONVERSATION_STOP}). "
+                    "Review the conversation and any earlier actions.")
         if exc.prompt_rejected():
             return f"{host} declined this request: {detail}"
+        if exc.billing:
+            return f"{host} reported a billing limit: {detail}"
+        if "invalid_prompt" in exc.codes:
+            return f"{host} rejected the prompt as invalid: {detail}"
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
@@ -1662,7 +1692,7 @@ class Agent:
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
             return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
-        if status == 402 or exc.code == "insufficient_quota":
+        if exc.quota:
             return f"{host} says the account has no credit or quota left (HTTP {status}): {detail}"
         if status == 403:
             return f"{host} refused the request (HTTP 403): {detail}"
@@ -1678,6 +1708,25 @@ class Agent:
         if status == 200:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
+
+    def _stop_conversation(self) -> None:
+        if self.meta.get("conversation_stop") != CONVERSATION_STOP:
+            self.meta["conversation_stop"] = CONVERSATION_STOP
+            self.save_meta()
+
+    def check_provider_error(self, exc: _providers.HTTPStatusError | StreamFailure) -> ModelError:
+        if isinstance(exc, StreamFailure):
+            err = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.code)
+        else:
+            err = ModelError(exc.status, exc.body)
+        if CONVERSATION_STOP in err.codes:
+            # Record the stop before cancellation, rollback or any subsequent metadata writes.
+            self._stop_conversation()
+        else:
+            self._check_cancel()
+        if err.terminal:
+            raise err from None
+        return err
 
     def call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
@@ -1711,10 +1760,7 @@ class Agent:
                     raise last from None
                 reason, status = "the response could not be read", 200
             except _providers.HTTPStatusError as exc:
-                self._check_cancel()
-                last = ModelError(exc.status, exc.body)
-                if last.prompt_rejected():
-                    raise last from None
+                last = self.check_provider_error(exc)
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
@@ -1734,11 +1780,8 @@ class Agent:
                 raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
                                     "received it and charged for it. Freehand did not resend it.") from None
             except StreamFailure as exc:
-                self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if exc.code in ("invalid_prompt", "content_policy_violation"):
-                    last.code = exc.code
-                if (exc.code in NON_RETRYABLE_CODES or last.prompt_rejected()
+                last = self.check_provider_error(exc)
+                if (exc.code in NON_RETRYABLE_CODES
                         or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
@@ -1950,6 +1993,10 @@ class Agent:
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
+                if refused := self.handle_refusal(resp):
+                    reason = "While summarizing history, " + refused
+                    self.compaction_event("compaction_failed", error=reason)
+                    raise _AuxiliaryRefusal(reason)
                 _, calls, reply = self.provider.digest(resp, False)
                 problem = _summary_problem(resp, calls, reply, cap)
                 if problem:
@@ -1959,8 +2006,8 @@ class Agent:
         except Cancelled:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
-            if isinstance(exc, ModelError) and exc.prompt_rejected():
-                raise  # Do not fall through to another request after a declined summary.
+            if isinstance(exc, ModelError) and exc.terminal:
+                raise  # Do not fall through to another request after a terminal error.
             # Keep the error out of model context; the person's original history remains authoritative.
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
             self.compaction_event("compaction_failed", error=error)
@@ -2233,17 +2280,20 @@ class Agent:
     def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
         wire, refresh = self._last_wire, self.provider.keepalive
-        usage, status = None, None
+        response, status, error = None, None, None
 
         def send() -> None:
-            nonlocal usage, status
+            nonlocal response, status, error
             try:
                 token, _ = self.credentials()
                 if token:
                     self._check_admission()
-                    usage = refresh(self, token, wire, tracker)
+                    response = refresh(self, token, wire, tracker)
             except Exception as exc:  # noqa: BLE001 -- don't log provider error bodies or fail the command
                 status = getattr(exc, "status_code", None)
+                if isinstance(status, int):
+                    body = getattr(exc, "body", None)
+                    error = ModelError(status, json.dumps(body) if isinstance(body, (dict, list)) else str(body or ""))
 
         self._cache_t0 = time.monotonic()
         with _providers._SocketTracker(self) as tracker:
@@ -2258,12 +2308,19 @@ class Agent:
                     worker.join(min(left, 0.05))
             finally:
                 tracker.abort()
-        if usage is None:
+        if response is None:
             self._last_wire = None
             self._keepalive_off = status in (400, 404, 422)
             self.journal("cache_keepalive", ok=False, status=status)
+            if error and error.terminal:
+                self._cache_stop = error
+                if CONVERSATION_STOP in error.codes:
+                    self._stop_conversation()
             return
-        self.account({"usage": usage}, keepalive=True)
+        self.account(response, keepalive=True)
+        if _providers.refusal_details(response) is not None:
+            self._last_wire = None
+            self._cache_stop = _AuxiliaryRefusal("The provider declined the prompt cache refresh.")
 
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
@@ -2330,6 +2387,12 @@ class Agent:
         or a stop condition is reached."""
         with self._session_lock():
             resumed = self.start()
+            # A bare runtime restart has no new user input, even after a request-only refusal.
+            if self.meta.get("conversation_stop") or self.meta["status"] == "stopped_refusal":
+                self.turn_start_meta = self.meta.copy()
+                if self.meta.get("conversation_stop"):
+                    self.meta.update(status="stopped_refusal", finish_summary=CONVERSATION_STOP_MESSAGE)
+                return 1
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
@@ -2533,6 +2596,11 @@ class Agent:
         with self._session_lock():
             try:
                 self._resume_locked()
+                # Check under ownership before appending user input or starting a goal. A blocked
+                # invocation has known zero usage, distinct from a failure before loading the session.
+                if self.meta.get("conversation_stop"):
+                    self.turn_start_meta = self.meta.copy()
+                    return "stopped_refusal", CONVERSATION_STOP_MESSAGE
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
@@ -2606,16 +2674,26 @@ class Agent:
         self.save_meta()
         start_turn = self.meta["turn"]
         self._admission = _workers.Admission(self.h, self.meta)
+        self._cache_stop = None
         waiting = False
         unaccepted = [submitted] if submitted is not None else []
         try:
             while True:
                 try:
                     return self._run_turn(interactive, start_turn, waiting, unaccepted)
+                except _AuxiliaryRefusal as exc:
+                    self.journal("turn_end", status="stopped_refusal", summary=str(exc))
+                    self.save_state()
+                    return "stopped_refusal", str(exc)
                 except ModelError as exc:
-                    if not exc.prompt_rejected():
-                        raise
-                    return self._declined_prompt(exc, unaccepted)
+                    if exc.policy or "invalid_prompt" in exc.codes:
+                        return self._declined_prompt(exc, unaccepted)
+                    if USAGE_LIMIT_CODE in exc.codes:
+                        return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's "
+                                                       f"share of it). Manage usage: {_auth.USAGE_URL}")
+                    if exc.terminal:
+                        return "error", self.failure_text(exc)
+                    raise
                 except Cancelled:
                     with self._cancel_lock:
                         if self.active_goal or not (interactive and self._keep_background and self._background):
@@ -2642,6 +2720,8 @@ class Agent:
             self._finished.clear()
 
     def _declined_prompt(self, exc: ModelError, unaccepted: list[dict[str, Any]]) -> tuple[str, str]:
+        if CONVERSATION_STOP in exc.codes:
+            self._stop_conversation()
         # Keep local history and the trace, not the unaccepted input in every future model request.
         # Never match by text: an earlier, accepted message may have exactly the same words.
         remaining = [item for item in self.items if not any(item is new for new in unaccepted)]
@@ -2652,7 +2732,10 @@ class Agent:
         note = self.failure_text(exc)
         if removed:
             note += " Unaccepted input stays in local history only."
-        note += " Earlier work is preserved. You can send a different request here."
+        if not exc.prompt_rejected():
+            return "error", note
+        if CONVERSATION_STOP not in exc.codes:
+            note += " Earlier work is preserved. You can send a different request here."
         self.journal("turn_end", status="stopped_refusal", summary=note, local_only=removed)
         return "stopped_refusal", note
 
@@ -2773,7 +2856,7 @@ class Agent:
                     self.request_note = ""
                     self.initial_meter = False
             except ModelError as exc:
-                if exc.prompt_rejected():
+                if exc.terminal:
                     if rollback is not None:
                         self.items, self.edited_pending, self.edit_boundary = rollback
                         self.context_est = _compaction.context_tokens(self)
@@ -2822,9 +2905,6 @@ class Agent:
                     continue
                 if self.repair_rejected_input(exc):
                     continue
-                if exc.code == USAGE_LIMIT_CODE:
-                    return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
-                                                   f"of it). Manage usage: {_auth.USAGE_URL}")
                 if exc.code == "context_length_exceeded" or re.search(
                         r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
                         r"exceeded the model's context size",
@@ -2850,6 +2930,7 @@ class Agent:
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
+                self.journal("turn_end", status="stopped_refusal", summary=refused)
                 self.commit_batch(receipts)
                 return "stopped_refusal", refused
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
@@ -2940,6 +3021,10 @@ class Agent:
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.recovery.reply(key, result)
                 self.observe("tool_end", name=name, args=args, result=result)
+                if self._cache_stop:
+                    # A refresh stops new actions, not collection of the running command's receipt.
+                    self.recovery.pair_remaining(self, response_start)
+                    break
                 if goal:
                     command = args.get("command", name) if isinstance(args, dict) else name
                     outcomes.append((str(command), result))
@@ -2960,6 +3045,8 @@ class Agent:
                 self.journal("status_line", text=meter)
             self.commit_batch(receipts)
             delivering.clear()
+            if self._cache_stop:
+                raise self._cache_stop
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             if goal:
                 self._check_cancel()

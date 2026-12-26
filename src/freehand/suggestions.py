@@ -112,6 +112,7 @@ class Suggestions:
                 (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
                 (root / "prompt.md").write_text(PROMPT, encoding="utf-8", newline="\n")
                 agent = Agent(root)
+                agent.source_stop = lambda: session.conversation_stop(self.path.parent.parent)
                 agent.log_to_stderr = False
                 agent.start()
                 request = SummaryRequest(agent)

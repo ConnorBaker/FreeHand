@@ -94,6 +94,17 @@ For example, a worker might return `status: error` and a message that the reques
 it as a network outage just because the CLI says it could not read the reply. Conversely, a genuine network
 failure does not show that a request was declined. A flag alone does not establish a violation or a false positive.
 
+A hold describes one invocation, not the whole project. Identify what is actually affected:
+
+- **Operational failure:** inspect receipts and the resulting state. Fix the cause and continue from the last
+  verified result within the existing authorization and budget. A lost response does not undo a completed write.
+- **Request refusal:** hold the affected assignment and dependent work. A different permitted question may still
+  be possible. Don't automatically restart the worker or transfer the refused work to another worker.
+- **Conversation stop:** `misalignment_policy_violation` prevents further dispatch in the affected conversation,
+  including on resume. Inspect `.state/meta.json` for `conversation_stop` and check earlier effects locally.
+  If the lead itself is stopped, its instructions cannot authorize a restart. The hold does not give a worker
+  permission to take over the stopped workflow.
+
 An account-wide restriction applies to all affected workers. Do not continue them on another account.
 A `retry` event is not a terminal result. Let Freehand handle transient transport failures within its configured
 limits. Do not add a retry loop around the CLI. A policy decision is not a transient failure, even if wrapped in

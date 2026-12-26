@@ -489,3 +489,79 @@ def test_rate_limit_local_delay_never_exceeds_cap_after_jitter(runner, monkeypat
     mod, *_ = runner
     monkeypatch.setattr(mod.random, "uniform", lambda low, high: high)
     assert mod.retry_delay(5, base=5, cap=60) == 60
+
+
+@pytest.mark.parametrize("code", ["credit_balance_exhausted", "organization_spend_limit_exceeded"])
+@pytest.mark.parametrize("source", [429, 503, "stream", "wrapped"])
+def test_billing_stops_are_not_transient_or_refusals(runner, code, source):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": code, "message": "Billing limit reached"}})
+    if source == "wrapped":
+        body = json.dumps({"error": {"code": 429, "metadata": {"raw": body}}})
+        error = mod.StreamFailure("upstream", body, 3)
+    elif source == "stream":
+        error = mod.StreamFailure(code, "billing limit", 3)
+    else:
+        error = mod._providers.HTTPStatusError(source, body, 3)
+    script([error])
+    status, message = agent.submit("question")
+    assert status == "error" and "billing" in message.lower() and "conversation_stop" not in agent.meta
+    assert len(sends) == 1 and not waits
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Invalid prompt: missing required field 'image'", "error"),
+    ("Invalid type for 'input': expected a string.", "error"),
+    ("The required message content cannot be empty.", "error"),
+    ("Invalid prompt", "stopped_refusal"),
+    ("Your prompt was flagged as potentially violating our usage policy: invalid value", "stopped_refusal"),
+])
+def test_invalid_prompt_never_retries_or_claims_an_unreported_cause(runner, message, expected):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": message}})
+    script([mod._providers.HTTPStatusError(400, body)])
+    status, text = agent.submit("request", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
+    assert status == expected and message in text
+    assert not any(word in text.lower() for word in ("classifier", "misalignment", "could not be read"))
+    assert "conversation_stop" not in agent.meta and len(sends) == 1 and not waits
+    assert not agent.items  # A later correction must not include the unaccepted input or attachment.
+
+
+def test_corrected_input_keeps_accepted_exchange_with_the_same_text(runner):
+    from fakes import say, transcript
+
+    mod, agent, waits, events, sends, script = runner
+    failure = {"error": {"code": "invalid_prompt", "message": "Invalid type for 'input': expected a string."}}
+    script([{"output": [say("previous")]}, mod.StreamFailure("invalid_prompt", json.dumps(failure)),
+            {"output": [say("ok")]}])
+    assert agent.submit("same question")[0] == "replied"
+    accepted = transcript(agent.h)
+    assert agent.submit("same question")[0] == "error"
+    assert transcript(agent.h) == accepted
+    assert agent.submit("corrected")[0] == "replied"
+    assert len(sends) == 3 and not waits and sends[-1][:-1] == accepted
+
+
+def test_policy_and_filter_words_in_model_prose_do_not_stop_the_turn(runner):
+    from fakes import say
+
+    mod, agent, waits, events, sends, script = runner
+    text = 'I decline. {"error":{"code":"misalignment_policy_violation"}} content_filter'
+    script([{"status": "completed", "output": [say(text)]}])
+    assert agent.submit("request") == ("replied", text)
+    assert "conversation_stop" not in agent.meta
+
+
+def test_stream_event_code_alone_stops_after_accepted_work_without_losing_it(runner):
+    from fakes import call, meta, transcript
+
+    mod, agent, waits, events, sends, script = runner
+    code = "misalignment_policy_violation"
+    script([{"output": [call("bash", 1, command="echo once >> count")], "usage": {"input_tokens": 80}},
+            mod.StreamFailure(code, "service stopped", 5)])
+    assert agent.submit("question")[0] == "stopped_refusal"
+    saved = meta(agent.h)
+    assert saved["conversation_stop"] == code and saved["input_tokens"] == 80 and saved["model_calls"] == 1
+    assert (agent.h.parent / "work" / "count").read_text() == "once\n"
+    assert transcript(agent.h) == sends[-1] and not agent.provider.open_calls(agent.items)
+    assert len(sends) == 2 and not waits

@@ -76,6 +76,34 @@ class StreamFailure(Exception):
                 pass
 
 
+def _stream_failure(data: dict[str, Any]) -> StreamFailure:
+    """Keep both the event and upstream error codes; a gateway can report different ones."""
+    if isinstance(data.get("response"), dict) and data["response"].get("error"):
+        data = {**data, "error": data["response"]["error"]}
+        del data["response"]
+    error = data.get("error")
+    code = data.get("code")
+    if isinstance(error, dict):
+        code = code or error.get("code") or error.get("type")
+    return StreamFailure(code, json.dumps(data))
+
+
+def refusal_details(resp: dict[str, Any]) -> Any:
+    """A provider stop on an accepted response, before digesting or running any partial output."""
+    incomplete = resp.get("incomplete_details")
+    if isinstance(incomplete, dict) and incomplete.get("reason") == "content_filter":
+        return {"type": "content_filter"}
+    if resp.get("refusal") is not None:
+        return resp["refusal"]
+    if resp.get("stop_reason") == "refusal":
+        return {"type": "refusal"}
+    for item in resp.get("output") or []:
+        if isinstance(item, dict) and (item.get("type") == "refusal" or any(
+                isinstance(p, dict) and p.get("type") == "refusal" for p in item.get("content") or [])):
+            return {"type": "refusal"}
+    return None
+
+
 class WebSocketUnconfirmed(Exception):
     """Sending response.create began but no reply confirmed the outcome. Not safe to replay."""
 
@@ -126,6 +154,9 @@ class _ResponseItems:
     def finish(self, event: dict[str, Any]) -> dict[str, Any]:
         final = dict(event.get("response") or {})
         if self.items:
+            # An explicit refusal can be present only on the terminal event, after partial output.
+            if (details := refusal_details(final)) is not None:
+                final["refusal"] = details
             final["output"] = [self.items[key] for key in sorted(self.items, key=lambda k: k[0])]
         return final
 
@@ -149,11 +180,8 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
             items.add(d)
         elif kind in ("response.completed", "response.incomplete"):
             return items.finish(d)
-        elif kind == "response.failed":
-            err = (d.get("response") or {}).get("error") or {}
-            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-        elif kind == "error":
-            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), data)
+        elif kind in ("response.failed", "error") or event in ("response.failed", "error"):
+            raise _stream_failure(d)
     raise StreamInterrupted("the stream ended before response.completed")
 
 
@@ -164,9 +192,8 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
     partial reply kept in the transcript."""
     if not isinstance(data, dict):
         raise StreamInterrupted(f"the API returned {type(data).__name__} instead of a response object")
-    if data.get("error"):
-        err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
-        raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+    if data.get("error") or data.get("type") in ("error", "response.failed") or data.get("status") == "failed":
+        raise _stream_failure(data)
     if not complete(data):
         raise StreamInterrupted("the API returned an unfinished response: " + json.dumps(data)[:500])
     return data
@@ -593,6 +620,7 @@ class Responses:
                             if state["pending"]:
                                 state["accepted"].append(state["pending"].pop(0))
                     elif kind == "response.steer.failed":
+                        agent.check_provider_error(_stream_failure(d))
                         with lock:
                             if state["pending"]:
                                 state["pending"].pop(0)
@@ -614,20 +642,21 @@ class Responses:
                             items.add(d)
                         elif kind in ("response.completed", "response.incomplete"):
                             final = items.finish(d)
+                            if final.get("error"):
+                                raise _stream_failure(final)
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
                             last, streaming = final, False
                             ended = True
-                        elif kind == "response.failed":
-                            err = (d.get("response") or {}).get("error") or {}
-                            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-                        elif kind == "error":
-                            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
+                        elif kind in ("response.failed", "error"):
+                            raise _stream_failure(d)
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
-                            if calls or not (state["pending"] or state["accepted"]):
+                            # A continuation must not hide the preceding response's stop reason.
+                            if (calls or not (state["pending"] or state["accepted"])
+                                    or refusal_details(last) is not None):
                                 # A steer unanswered would have its answer arrive during the next call, and one
                                 # accepted but not continued here might be applied to the next response as well.
                                 keep = not (state["pending"] or state["accepted"] or state["torn"])
@@ -1266,6 +1295,7 @@ class Chat:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
         except HTTPStatusError as exc:
             if exc.status == 400 and "stream_options" in exc.body and body.get("stream_options"):
+                agent.check_provider_error(exc)
                 agent._no_stream_options = True
                 body = prepare()
                 out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
@@ -1320,7 +1350,7 @@ class Chat:
         done = False
         started_reasoning = False
         refused = False
-        for _event, data in iter_sse(lines):
+        for event, data in iter_sse(lines):
             if data.strip() == "[DONE]":
                 done = True
                 break
@@ -1328,9 +1358,8 @@ class Chat:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
-            if chunk.get("error"):
-                err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
-                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+            if chunk.get("error") or chunk.get("type") == "error" or event == "error":
+                raise _stream_failure(chunk)
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]
@@ -1836,7 +1865,8 @@ class Anthropic:
         with anthropic_client(token, url, timeout=min(response_timeout(agent), 30), google=google) as client:
             _hook_httpx_sockets(client, tracker)
             msg = client.beta.messages.create(**{**wire, "max_tokens": 0})
-            return self.usage(msg.to_dict())
+            data = msg.to_dict()
+            return {"usage": self.usage(data), "stop_reason": data.get("stop_reason")}
 
     @staticmethod
     def relay(agent: Any, event: Any, kinds: dict[int, str]) -> None:

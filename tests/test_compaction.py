@@ -372,6 +372,9 @@ def test_failed_summary_keeps_original_context_and_settings(tmp_path, bad):
     if bad == "cancel":
         with pytest.raises(mod.Cancelled):
             a.compact_context()
+    elif bad == "refusal":
+        with pytest.raises(mod._AuxiliaryRefusal):
+            a.compact_context()
     else:
         assert not a.compact_context()
     assert a.items == original and transcript(a.h) == original
@@ -704,8 +707,6 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
     ({"status": "incomplete", "stop_reason": "model_context_window_exceeded", "output": []},
      "the request for the summary did not fit the model's window"),
     ({"status": "failed", "output": []}, "the summary did not finish (failed)"),
-    ({"status": "completed", "refusal": {"type": "refusal"}, "output": [say("no")]},
-     "the model refused to write the summary"),
     ({"status": "completed", "output": [call("bash", 9, command="false")]},
      "the model called a tool instead of writing the summary"),
     ({"status": "completed", "output": [say("  ")]}, "the summary came back empty"),
@@ -720,7 +721,8 @@ def test_a_skipped_summary_says_which_check_it_failed(tmp_path, resp, said):
 
 
 @pytest.mark.parametrize("summary", [True, False])
-def test_policy_rejection_during_or_after_compaction_never_resends(tmp_path, summary):
+@pytest.mark.parametrize("code", ["invalid_prompt", "misalignment_policy_violation"])
+def test_policy_rejection_during_or_after_compaction_never_resends(tmp_path, summary, code):
     a, mod = agent(tmp_path)
     seen = []
     original = copy.deepcopy(a.items)
@@ -729,9 +731,76 @@ def test_policy_rejection_during_or_after_compaction_never_resends(tmp_path, sum
         seen.append(a._compacting)
         if a._compacting and not summary:
             return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
-        raise mod.ModelError(400, '{"error":{"code":"invalid_prompt"}}')
+        raise mod.ModelError(400, json.dumps({"error": {"code": code}}))
 
     a.call_model = respond
     assert a.submit("unaccepted")[0] == "stopped_refusal"
     assert seen == ([True] if summary else [True, False])
     assert transcript(a.h) == original and not a.edited_pending
+    assert a.meta.get("conversation_stop") == (code if code == "misalignment_policy_violation" else None)
+
+
+@pytest.mark.parametrize("forced", [False, True])
+@pytest.mark.parametrize("signal", ["refusal", "part", "stop_reason", "content_filter"])
+def test_refused_summary_ends_the_turn_and_accounts_without_replacing_history(tmp_path, signal, forced):
+    a, mod = agent(tmp_path, compaction={"enabled": not forced})
+    original = copy.deepcopy(a.items)
+    a.meta["last_context_tokens"] = 5000
+    a.save_meta()
+    seen, events = [], []
+    a.observer = lambda kind, data: events.append((kind, data))
+
+    def respond():
+        seen.append(a._compacting)
+        if forced and len(seen) == 1:
+            raise mod.ModelError(400, "prompt is too long")
+        output = [say("discard"), call("bash", 1, command="touch bad")]
+        response = {"status": "completed", "output": output, "usage": {"input_tokens": 100, "output_tokens": 20}}
+        if signal == "part":
+            output[0]["content"].append({"type": "refusal", "refusal": "Declined"})
+        elif signal == "content_filter":
+            response.update(status="incomplete", incomplete_details={"reason": signal})
+        elif signal == "stop_reason":
+            response[signal] = "refusal"
+        else:
+            response[signal] = {"type": "refusal"}
+        return response
+
+    a.call_model = respond
+    status, note = a.submit("current request")
+    assert status == "stopped_refusal" and "summarizing" in note
+    assert seen == ([False, True] if forced else [True])
+    assert transcript(a.h) == [*original, user("current request")]
+    assert not a._compacting and not list(a.out_dir.glob("compaction-*.json"))
+    assert not a.meta["tool_calls"] and a.meta["model_calls"] == 1 and "conversation_stop" not in a.meta
+    assert a.meta["last_context_tokens"] == 5000 and a.meta["input_tokens"] == 100 and a.meta["output_tokens"] == 20
+    assert [data["error"] for kind, data in events if kind == "compaction_failed"] == [note]
+
+
+@pytest.mark.parametrize("signal,status", [
+    ("max_output_tokens", "replied"), ("transient", "replied"), ("credit_balance_exhausted", "error"),
+    ("insufficient_quota", "error"), ("quota_exceeded", "error"), ("usage_limit_reached", "error"),
+    ("billing_hard_limit_reached", "error"), ("subscription_sharing_usage_limit_exceeded", "stopped_usage_limit"),
+    ("payment_required", "error"),
+])
+def test_only_terminal_summary_errors_prevent_the_normal_request(tmp_path, signal, status):
+    a, mod = agent(tmp_path)
+    seen = []
+
+    def respond():
+        seen.append(a._compacting)
+        if not a._compacting:
+            return {"status": "completed", "output": [say("done")]}
+        if signal == "transient":
+            raise mod.ModelError(503, "busy")
+        if signal != "max_output_tokens":
+            code = 402 if signal == "payment_required" else 429
+            raise mod.ModelError(code, json.dumps({"error": {"code": signal}}))
+        return {"status": "incomplete", "incomplete_details": {"reason": signal}, "output": [say("partial")]}
+
+    a.call_model = respond
+    result = a.submit("next")
+    if status != "replied":
+        assert result[0] == status and seen == [True]
+    else:
+        assert result == ("replied", "done") and seen == [True, False]

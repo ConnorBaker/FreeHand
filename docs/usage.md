@@ -181,26 +181,33 @@ A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify
 
 ### When a provider declines a prompt
 
-A provider can decline a request inside an otherwise valid stream. For `invalid_prompt`,
-`content_policy_violation` or the explicit “your prompt was flagged” diagnostic, the turn stops with
-`stopped_refusal`, not a connection error. Freehand displays the provider's explanation. **Send a different
-request in the same input.** You do not need to rewind, start over or change models. If you think the decision
-was mistaken, report it to the provider.
+A policy decision can arrive in an HTTP error or inside an otherwise valid stream. Check the scope before
+continuing. `stopped_refusal` ends the turn; a flag alone does not establish what went wrong.
 
-Only new submissions and queued messages that had not yet received a successful model response are left out
-of future context. They remain in local history, which can include attachments and request traces. This is
-not redaction. Freehand does not erase accepted exchanges, undo files or run tools from a failed response.
-The service evaluates the whole request: if an earlier exchange or a tool result was involved, another
-request can still be declined. An unfinished goal is blocked, not automatically resumed. You can work on
-another question normally. A refusal *in* a successful model response still follows the existing rule:
-discard the response, not its accepted input.
+- **Request only:** `content_policy_violation`, an explicit prompt flag or a model refusal stops that turn.
+  Don't resubmit it. You can ask a different, permitted question in the same session. `invalid_prompt` alone
+  doesn't prove a policy violation: check the diagnostic. Correct a confirmed input error; hold an unclear
+  rejection for review instead of retrying it.
+- **Conversation:** [`misalignment_policy_violation`][monitoring] stops further requests in this conversation.
+  Review the original instructions, the provider diagnostic and what actually ran. You can inspect the session
+  locally, but reopening, resuming a goal, rewinding or forking it does not clear the stop. A headless attempt
+  returns a [hold](worker-supervision.md) without another model call. If the decision seems mistaken, report it
+  to the provider rather than continuing the stopped workflow elsewhere.
+
+Freehand discards actions from a refused response or one cut off by `content_filter`. This is different from
+reaching an output token limit. A refusal during automatic summarization stops the turn too. Accepted requests
+still count toward usage. Unaccepted submissions stay in local history, not in later requests. An unfinished
+goal is blocked, not automatically resumed. Earlier accepted exchanges and file changes remain: a stop is
+neither a rollback nor redaction of local files, attachments or request traces.
+
+[monitoring]: https://developers.openai.com/api/docs/guides/safety-checks/misalignment-monitoring
 
 **Upgrading from an older build:** if the last error said “sent a reply that could not be read: Invalid
 prompt: your prompt was flagged…”, reopen the same conversation with the updated build and send a different
 question. Opening the session alone does not change the saved transcript. When you submit, Freehand can
 exclude consecutive declined submissions at the end of an unchanged Responses transcript if the saved error
 and journal identify them. It does not guess when those records disagree or an edit or accepted call intervenes.
-For a new headless task declined on its first call, `-p` with `--resume SESSION` can likewise continue with a
+For a headless request-only refusal, `-p` with `--resume SESSION` can likewise continue with a
 different question. Local files, including the original `task.md`, are not redacted.
 
 ### Inspecting context

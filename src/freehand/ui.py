@@ -2191,6 +2191,9 @@ class Interactive:
         except SessionChanged as exc:
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
+        if reason := session.conversation_stop(self.dir):
+            self.renderer.close_turn(Text(reason, style="warn"))
+            return False
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, self.agent.submission_boundary(), time.time()
 
@@ -3885,22 +3888,23 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
-            try:
-                if refresh_config:
-                    session.refresh_config(agent, overrides)
-                    console.print(Text(refresh_summary(agent.cfg)))
-                else:
-                    session.apply_run_overrides(agent.cfg, overrides or {})
-                problem = session.credentials_problem(agent.cfg)
-            except session.SettingsError as exc:
-                problem = str(exc)
-            if problem:
-                console.print(Text(problem))
-                result("error", problem)
-                return 2, ""
-            # a slash command that is a message is sent as the text it stands for, as the terminal sends it
-            trusted = agent.cfg.get("project_instructions", True) is not False
-            message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
+            if not agent.meta.get("conversation_stop"):
+                try:
+                    if refresh_config:
+                        session.refresh_config(agent, overrides)
+                        console.print(Text(refresh_summary(agent.cfg)))
+                    else:
+                        session.apply_run_overrides(agent.cfg, overrides or {})
+                    problem = session.credentials_problem(agent.cfg)
+                except session.SettingsError as exc:
+                    problem = str(exc)
+                if problem:
+                    console.print(Text(problem))
+                    result("error", problem)
+                    return 2, ""
+                # a slash command that is a message is sent as the text it stands for, as the terminal sends it
+                trusted = agent.cfg.get("project_instructions", True) is not False
+                message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
             status, summary = agent.submit(message, on_cancel=stopped, interactive=False, clear_cancel=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0

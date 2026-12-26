@@ -298,8 +298,14 @@ class Recovery:
                     return
                 start = len(agent.items)
                 agent.items.extend(delta)
+        self.pair_remaining(agent, start, interrupted=interrupted)
+        if not interrupted:
+            agent.commit_batch()
+
+    def pair_remaining(self, agent: Any, start: int, *, interrupted: bool = False) -> None:
+        """Pair unfinished calls from the saved batch without dispatching anything."""
         open_calls = set(agent.provider.open_calls(agent.items[start:]))
-        for key in batch["keys"]:
+        for key in self.batch["keys"]:
             op = self.operations[key]
             if op["call"] not in open_calls:
                 continue
@@ -318,8 +324,6 @@ class Recovery:
                     op["state"] = "unknown"
                     reply = "[outcome unknown; inspect partial effects before retrying]"
             agent.items.append(agent.provider.tool_result(op["call"], reply))
-        if not interrupted:
-            agent.commit_batch()
 
 
 def describe(key: str, op: dict[str, Any]) -> str:

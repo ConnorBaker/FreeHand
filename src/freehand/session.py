@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model
+from freehand.runtime.agent import CONVERSATION_STOP_MESSAGE, DEFAULT_CONFIG, Agent, base_model, read_json
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -938,7 +938,9 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
             messages = []
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
-    meta = {**meta, "status": "idle", "finish_summary": None}
+    # Copying a declined exchange isn't a new request. Only submit() supplies one.
+    if rewind_users is not None or meta.get("status") != "stopped_refusal":
+        meta = {**meta, "status": "idle", "finish_summary": None}
     meta.pop("parent_goal", None)
     meta.pop("parent_operation", None)
     meta.pop("worker_tokens_by_goal", None)
@@ -1039,6 +1041,12 @@ TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a ti
                 "call a tool.")
 
 
+def conversation_stop(d: Path) -> str | None:
+    # A stopped turn can leave the transcript unchanged and another window's cached metadata stale.
+    meta = read_json(d / ".state" / "meta.json", {})
+    return CONVERSATION_STOP_MESSAGE if isinstance(meta, dict) and meta.get("conversation_stop") else None
+
+
 def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
@@ -1050,7 +1058,7 @@ def auto_title(d: Path, *, register: Callable[[Agent], bool] | None = None) -> s
     import tempfile
 
     from freehand import export
-    if json.loads(osutil.read_text((d / "session.json"))).get("title"):
+    if conversation_stop(d) or json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None
     entries = list(export.timeline(d))
     if any(e.get("status") == "stopped_refusal" for e in entries):
@@ -1071,6 +1079,7 @@ def auto_title(d: Path, *, register: Callable[[Agent], bool] | None = None) -> s
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
         agent = Agent(h)
+        agent.source_stop = lambda: conversation_stop(d)
         if register and not register(agent):
             return None
         agent.log_to_stderr = False

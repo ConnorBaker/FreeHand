@@ -147,6 +147,34 @@ def test_a_failed_keepalive_never_fails_the_command(tmp_path, monkeypatch):
     assert "fine" in json.dumps(transcript(h)) and "cache_keepalives" not in meta(h)
 
 
+@pytest.mark.parametrize("signal, expected", [
+    ("misalignment_policy_violation", "stopped_refusal"), ("insufficient_quota", "error"),
+    ("refusal", "stopped_refusal"),
+])
+def test_terminal_refresh_preserves_the_running_receipt_but_stops_the_batch(tmp_path, monkeypatch, signal, expected):
+    srv = FakeAnthropic([[tool_use("bash", 1, command="printf first; sleep 1"),
+                          tool_use("bash", 2, command="touch unexpected")], [text("unexpected")]])
+    if signal == "refusal":
+        srv.keepalive_error = (200, {"id": "msg_k", "type": "message", "model": "claude-opus-4-5",
+                                     "role": "assistant", "content": [], "stop_reason": signal,
+                                     "usage": {**srv.keepalive_usage, "output_tokens": 0}})
+    else:
+        srv.keepalive_error = (403, {"type": "error", "error": {"type": signal, "message": "stopped"}})
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch)
+        a = load_runtime(h).Agent(h)
+        a.run()
+    finally:
+        srv.close()
+    assert len(srv.keepalives) == len(srv.requests) == 1
+    assert meta(h)["status"] == expected and meta(h)["tool_calls"] == 1
+    assert bool(meta(h).get("conversation_stop")) == (signal == "misalignment_policy_violation")
+    assert meta(h).get("cache_keepalives", 0) == int(signal == "refusal")
+    assert not (tmp_path / "work/unexpected").exists() and not a.provider.open_calls(transcript(h))
+    assert "first" in str(transcript(h)) and "not started" in str(transcript(h))
+    assert [e["exit_code"] for e in journal(h, "tool_result")] == [0]
+
+
 def test_the_timeout_still_kills_a_command_that_is_being_kept_warm(tmp_path, monkeypatch):
     srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="sleep 30", timeout_s=1)], [text("done")]],
                  cache_keepalive_max=1)
