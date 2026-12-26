@@ -38,7 +38,7 @@ def stopped(work):
 
 @pytest.mark.parametrize("wrapper,sig", [("timeout 15", signal.SIGTERM), ("setsid", signal.SIGTERM),
                                          ("setsid", signal.SIGINT)])
-def test_real_cli_reports_stop_and_contains_nested_bash(tmp_path, wrapper, sig):
+def test_real_cli_reports_stop_and_contains_nested_bash(tmp_path, isolated_home, wrapper, sig):
     if not shutil.which(wrapper.split()[0]):
         pytest.skip("requires " + wrapper)
     cmd = f"{wrapper} bash -c {shlex.quote(LEAF)}; echo done"
@@ -52,6 +52,11 @@ def test_real_cli_reports_stop_and_contains_nested_bash(tmp_path, wrapper, sig):
             assert p.returncode == 128 + sig
             events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
             assert [e["status"] for e in events if e["type"] == "result"] == ["interrupted"]
+            receipt = isolated_home / "supervision" / f"{events[0]['invocation']}.json"
+            record = json.loads(receipt.read_text(encoding="utf-8"))
+            assert record["status"] == "interrupted" and record["decision"] == "hold"
+            assert record["worker_exit"] == record["cli_exit"] == 128 + sig
+            assert record["run_usage"] == events[-1]["run_usage"] and record["run_usage"]["model_calls"] == 1
             stopped(tmp_path)
     finally:
         (tmp_path / "gate").touch()
@@ -264,3 +269,31 @@ def test_no_group_signal_after_losing_the_leader_during_enumeration(monkeypatch)
     monkeypatch.setattr(os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(os, "killpg", lambda *args: pytest.fail("signalled a group after leader exit"))
     assert not processes.terminate(proc, grace=0)
+
+
+@pytest.mark.parametrize("loss", ["launcher", "hangup"])
+def test_worker_cancels_after_launcher_loss_or_terminal_hangup(tmp_path, isolated_home, loss):
+    server = FakeResponses([[call("bash", 1, command=LEAF)], [say("must not continue")]])
+    try:
+        with subprocess.Popen(cli(server.url), stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp_path,
+                              env=dict(os.environ, PYTHONPATH=SRC), start_new_session=True) as p:
+            wait_until(lambda: (tmp_path / "ready").exists(), timeout=10, what="worker started")
+            if loss == "launcher":
+                p.kill()
+            else:
+                os.killpg(p.pid, signal.SIGHUP)
+            stdout, _ = p.communicate(timeout=8)
+            assert p.returncode != 0 and len(server.requests) == 1
+            stopped(tmp_path)
+            events = [json.loads(line) for line in stdout.splitlines()]
+            assert events[-1]["status"] == "interrupted"
+            receipt = isolated_home / "supervision" / f"{events[0]['invocation']}.json"
+            record = json.loads(receipt.read_text(encoding="utf-8"))
+            assert record["status"] == "interrupted" and record["run_usage"]["model_calls"] == 1
+            if loss == "launcher":
+                assert record["decision"] == "pending" and record["worker_exit"] is None
+            else:
+                assert record["decision"] == "hold" and record["cli_exit"] == p.returncode == 128 + signal.SIGHUP
+    finally:
+        (tmp_path / "gate").touch()
+        server.close()

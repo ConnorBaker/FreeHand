@@ -235,3 +235,18 @@ def test_windows_update_respects_installer_without_replacing_a_running_exe(tmp_p
         assert "upgrade" not in message and "file:///" not in message
     assert expected[installer] in message
     assert "--force-reinstall" not in message
+
+
+def test_the_bundled_cli_supervises_headless_workers(frozen_cli, tmp_path, isolated_home, monkeypatch):
+    from fakes import FakeResponses, say
+    from freehand import supervision
+
+    monkeypatch.chdir(tmp_path)
+    server = FakeResponses([[say("ok")]])
+    try:
+        assert supervision.launch(["--api-base", server.url, "-p", "test"], False) == 0
+    finally:
+        server.close()
+    path, = (isolated_home / "supervision").glob("*.json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["decision"] == "review" and record["run_usage"]["model_calls"] == len(server.requests) == 1

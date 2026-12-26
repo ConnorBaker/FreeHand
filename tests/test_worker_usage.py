@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fakes import FakeResponses, call, say
+from fakes import FakeResponses, call, completed_worker, say
 from freehand import cli, session
 from freehand.runtime import workers
 from freehand.runtime.agent import Agent, write_json
@@ -128,6 +128,7 @@ def test_plain_headless_has_parent_but_no_role(tmp_path, isolated_home, monkeypa
 
     def run(d, **kw):
         seen.append(session.info(d))
+        completed_worker(kw["invocation"])
         return 0, "done"
 
     monkeypatch.setattr(ui, "run_headless", run)

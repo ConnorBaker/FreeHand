@@ -469,9 +469,12 @@ after ten minutes with nothing running and no window open.
 
 ## Headless runs
 
-`freehand -p TASK` works on one task and prints the model's summary on stdout; what it does on the way goes to
-stderr. The exit status is 0 when the run ended normally, 1 on an error or a reached usage limit, 2 when it could
-not start (no credentials, no task) and 130 when interrupted.
+`freehand -p TASK` works on one task and prints the successful reply on stdout. Activity and diagnostics go to
+stderr. [Automatic supervision](worker-supervision.md) covers every headless worker, including `agent run` and
+resumes. Exit 0 means a `done` or `replied` result is ready to review, **not** that the task passed its checks.
+A refusal, error, limit or incomplete result holds the assignment (exit 1). Startup errors such as missing
+credentials or no task return 2. Interrupts return 129 (SIGHUP), 130 (SIGINT) or 143 (SIGTERM).
+Supervision never resubmits a worker.
 
 If the model starts a background Bash command, `freehand -p` waits for it even after the model replies. Freehand
 sends the result back to the model when the command finishes. It makes no model calls while waiting. If the run
@@ -492,7 +495,7 @@ With `--json`, stdout carries one JSON object per line instead:
 
 | `type` | Fields | When |
 |---|---|---|
-| `session` | `schema`, `id`, `path`, `version`, `resumed` | first |
+| `session` | `schema`, `id`, `invocation`, `path`, `version`, `resumed` | first |
 | `model_call` | `turn` | before each request to the model |
 | `text`, `reasoning` | `delta` | as the reply or a reasoning summary streams |
 | `tool_start` | `name`, `args` | before a tool runs |
@@ -500,8 +503,10 @@ With `--json`, stdout carries one JSON object per line instead:
 | `context_edit` | counts before and after, `when` | the model (or you) edited the transcript |
 | `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
-| `result` | `status`, `summary`, `session`, `model`, `usage`, `run_usage` | last |
+| `result` | `status`, `invocation`, `summary`, `session`, `model`, `usage`, `run_usage` | last |
 
+`invocation` identifies the private record in `~/.freehand/supervision/` (or `$FREEHAND_HOME/supervision/`).
+Startup failures may omit the session, usage or both. Check the process exit even if you receive a result.
 `usage` is cumulative for the session. To count each invocation once, sum `run_usage`, including on `--resume`.
 These counters do not include separate child sessions.
 

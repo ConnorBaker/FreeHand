@@ -7,7 +7,7 @@ import json
 import pytest
 
 from fake_providers import FakeChat
-from fakes import make_session, meta, transcript
+from fakes import completed_worker, make_session, meta, transcript
 from freehand import cli, session
 from freehand.runtime import agent as runtime, auth, providers
 from test_provider_conformance import _dummy_agent
@@ -30,7 +30,7 @@ def test_mistral_5_offline_choices_and_request_match(tmp_path, monkeypatch, mode
         a = _dummy_agent(model, BASE)
         a.cfg = cfg
         bodies.append(providers.Chat().body(a))
-        return 0
+        return completed_worker(kwargs["invocation"])
 
     monkeypatch.setattr(cli, "run_print", run)
     assert cli.main(["--provider", "openai-chat", "--api-base", BASE, "--api-key-env", "MISTRAL_API_KEY",

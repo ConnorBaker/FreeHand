@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import pytest
 
+from fakes import completed_worker
 from freehand import cli, modelmetadata, session, ui
 from freehand.runtime import auth, providers
 from test_provider_conformance import _dummy_agent
@@ -147,7 +148,7 @@ def test_mistral_medium_35_cli_accepts_documented_efforts(tmp_path, monkeypatch,
     def run_print(task, cwd, overrides, *args, **kwargs):
         cfg = session.new_config(cwd, interactive=False, overrides=overrides)
         captured.append(cfg)
-        return 0
+        return completed_worker(kwargs["invocation"])
 
     monkeypatch.setattr(cli, "run_print", run_print)
     assert cli.main(["--provider", "openai-chat", "--api-base", "https://api.mistral.ai/v1",

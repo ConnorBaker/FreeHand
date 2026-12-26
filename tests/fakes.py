@@ -130,6 +130,15 @@ def say(text):
             "content": [{"type": "output_text", "text": text, "annotations": []}]}
 
 
+def completed_worker(invocation):
+    """A run_print stand-in needs both a session and a terminal result, not just exit zero."""
+    from freehand import supervision
+    if not invocation.record["session_id"]:
+        invocation.session("20260601-100000-abc123", resumed=False)
+    invocation.result("done", {key: 0 for key in (*supervision.COUNTERS, "cost_usd")})
+    return 0
+
+
 def make_session(tmp_path: Path, url: str, **config) -> Path:
     """A session dir as container mode lays it out: src/ (the runtime), prompt.md, task.md, config.json."""
     h = tmp_path / "session"

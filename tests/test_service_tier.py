@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler
 import pytest
 
 from fake_ws import FakeResponsesWS
-from fakes import FakeResponses, load_runtime, make_session, meta, say, send_json
+from fakes import FakeResponses, completed_worker, load_runtime, make_session, meta, say, send_json
 from freehand import session
 from freehand.runtime import providers
 from test_connections import add, post, state
@@ -211,7 +211,12 @@ def test_named_agent_speed_flags(monkeypatch, flag, tier):
     from freehand import cli
 
     seen = []
-    monkeypatch.setattr(cli, "run_print", lambda task, cwd, options, *a, **kw: seen.append(options) or 0)
+
+    def run(task, cwd, options, *args, **kwargs):
+        seen.append(options)
+        return completed_worker(kwargs["invocation"])
+
+    monkeypatch.setattr(cli, "run_print", run)
     assert cli.main(["agent", "run", flag, "tester", "test"]) == 0
     assert cli.main([flag, "agent", "run", "tester", "test"]) == 0
     assert seen == [{"service_tier": tier}] * 2

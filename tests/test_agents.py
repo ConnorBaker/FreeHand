@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from fakes import completed_worker
 from freehand import cli, session, ui
 
 
@@ -40,6 +41,7 @@ def test_agent_run_makes_child_session(tmp_path, isolated_home, monkeypatch, cap
 
     def fake_headless(d, **kw):
         seen["d"] = d
+        completed_worker(kw["invocation"])
         return 0, "final answer"
     monkeypatch.setattr(ui, "run_headless", fake_headless)
     monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
@@ -82,6 +84,7 @@ def test_agent_json_both_forms_and_untrusted_override(tmp_path, isolated_home, m
         assert text.count("Use global rules.") == 1 and "Ignored local rules." not in text
         assert "bad name" not in text and session.info(d)["agent"] == "reviewer"
         seen.append(d)
+        completed_worker(kwargs["invocation"])
         return 0, ""
 
     monkeypatch.setattr(ui, "run_headless", headless)

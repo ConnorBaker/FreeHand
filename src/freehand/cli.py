@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, modelmetadata, safepath
+from freehand import __version__, modelmetadata, safepath, supervision
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, osutil, providers
 
@@ -628,7 +628,8 @@ def ask_trust(cwd: Path) -> bool | None:
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None, agent: str | None = None, refresh_config: bool = False) -> int:
+              resume: str | None = None, agent: str | None = None, refresh_config: bool = False,
+              invocation: supervision.Invocation) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
     from rich.console import Console
@@ -668,9 +669,10 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         if bound:                                    # a session keeps the API it was started with
             flags = ", ".join("--" + k.replace("_", "-") for k in bound)
             print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
+        invocation.session(d.name, resumed=True)
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
                                       overrides={k: v for k, v in overrides.items() if k not in bound},
-                                      refresh_config=refresh_config)
+                                      refresh_config=refresh_config, invocation=invocation)
     else:
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
@@ -686,8 +688,10 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             shutil.rmtree(d, ignore_errors=True)
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
             print(problem, file=sys.stderr)
+            invocation.result("error")
             if as_json:                              # a script reading the events still gets its result line
-                print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
+                print(json.dumps({"type": "result", "status": "error", "summary": problem,
+                                  "invocation": invocation.id}), flush=True)
             return 2
         # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
         # text it stands for, as the terminal sends it
@@ -696,10 +700,11 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             task = f'<agent_instructions name="{chosen["name"]}">\n{chosen["body"]}\n</agent_instructions>\n\n' + task
         (d / "task.md").write_text(session.context_block(cwd, project=trusted)
                                    + task + "\n", encoding="utf-8")
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out)
+        invocation.session(d.name, resumed=False)
+        rc, summary = ui.run_headless(d, console=console, json_out=json_out, invocation=invocation)
     if summary:
         # the answer is what stdout is for: `x=$(freehand -p ...)` must not take an error for one
-        print(summary, file=sys.stdout if rc == 0 else sys.stderr)
+        print(summary, file=sys.stdout if invocation.reviewable(rc) else sys.stderr)
     return rc
 
 
@@ -725,7 +730,8 @@ def cmd_agent(args: argparse.Namespace) -> int:
             return 2
         overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                        ("service_tier", args.session_tier)) if v}
-        return run_print(" ".join(args.task) or "-", cwd, overrides, args.json, agent=args.name)
+        return run_print(" ".join(args.task) or "-", cwd, overrides, args.json, agent=args.name,
+                         invocation=args.invocation)
     trusted = session.trust(cwd) is True
     found = session.agents(cwd, project=trusted)
     for a in found:
@@ -1400,7 +1406,9 @@ def speed_flags(parser: argparse.ArgumentParser, dest: str) -> None:
                        help="request Standard on OpenAI Responses")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation | None = None) -> int:
+    if argv is None and sys.argv[1:] == ["__supervision__"]:
+        return supervision.worker()
     parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
                                      "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
@@ -1570,7 +1578,24 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--agent NAME requires a new -p task; a resumed session keeps its original role")
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
+    if ((args.command is None and args.task is not None)
+            or (args.command == "agent" and args.action == "run")):
+        if _invocation is not None:
+            return _checked_dispatch(args, _invocation)
+        if argv is None:
+            if sys.platform == "win32":
+                utf8_when_redirected()
+            task = (" ".join(args.task) or "-") if args.command == "agent" else args.task
+            return supervision.launch(sys.argv[1:], task.strip() == "-")
+        return supervision.supervise(lambda invocation: _checked_dispatch(args, invocation))
+    if _invocation is not None:
+        return 2
+    return _checked_dispatch(args)
+
+
+def _checked_dispatch(args: argparse.Namespace, invocation: supervision.Invocation | None = None) -> int:
     from freehand import session
+    args.invocation = invocation
     try:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.
             session.read_settings()
@@ -1605,7 +1630,7 @@ def dispatch(args: argparse.Namespace) -> int:
             return 2
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume,
-                         agent=args.agent, refresh_config=args.refresh_config)
+                         agent=args.agent, refresh_config=args.refresh_config, invocation=args.invocation)
     return run_interactive(cwd, args, overrides)
 
 if __name__ == "__main__":

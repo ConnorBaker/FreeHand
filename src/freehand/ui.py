@@ -42,7 +42,7 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, contextlog, export, hooks, inputs, meter,
-                      questions, session, style, tui, usercommands)
+                      questions, session, style, supervision, tui, usercommands)
 from freehand.runtime import auth, compaction, goals, osutil, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, SessionChanged, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -3803,7 +3803,8 @@ def refresh_summary(cfg: dict[str, Any]) -> str:
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None, refresh_config: bool = False) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, refresh_config: bool = False,
+                 invocation: supervision.Invocation | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
@@ -3819,9 +3820,28 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                      Renderer(console, workdir=workdir,
                               theme=session.load_settings().get("theme")))
     agent.observer = renderer
+    identity = {"invocation": invocation.id} if invocation else {}
     if json_out is not None:
-        renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
-                       "version": __version__, "resumed": message is not None})
+        renderer.emit({"type": "session", **identity, "schema": JSON_SCHEMA, "id": session_dir.name,
+                       "path": str(session_dir), "version": __version__, "resumed": message is not None})
+
+    def result(status: str, summary: str | None) -> None:
+        # Read the invocation baseline from this worker, not the latest session file: another turn can
+        # already have the lock. A startup failure may have neither a baseline nor any usage.
+        before = getattr(agent, "turn_start_meta", None)
+        fields: dict[str, Any] = {}
+        run_usage = None
+        if before is not None:
+            usage = {k: agent.meta.get(k) for k in (*supervision.COUNTERS, "cost_usd")}
+            run_usage = {k: (value or 0) - (before.get(k) or 0) for k, value in usage.items()}
+            run_usage["cost_usd"] = round(run_usage["cost_usd"], 6)
+            fields.update(model=agent.cfg.get("model"), usage=usage, run_usage=run_usage)
+        if invocation:
+            invocation.result(status, run_usage)
+        if json_out is not None:
+            renderer.emit({"type": "result", **identity, "status": status, "summary": summary,
+                           "session": str(session_dir), **fields})
+
     signals: list[int] = []
     previous = {}
     wake = threading.Event()
@@ -3854,8 +3874,11 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         if threading.current_thread() is threading.main_thread():
             watcher = threading.Thread(target=cancel, daemon=True)
             watcher.start()
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            # A terminal hangup can reach the worker directly before the launcher forwards it.
+            for sig in supervision.STOP_SIGNALS:
                 previous[sig] = signal.signal(sig, request_stop)
+        if invocation:
+            invocation.watch_launcher(request_stop)
         if message is None:
             rc = agent.run(on_cancel=stopped)
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
@@ -3872,9 +3895,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 problem = str(exc)
             if problem:
                 console.print(Text(problem))
-                if json_out is not None:
-                    renderer.emit({"type": "result", "status": "error", "summary": problem,
-                                   "session": str(session_dir)})
+                result("error", problem)
                 return 2, ""
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
@@ -3882,10 +3903,13 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             # leaves the session idle, for the next message
             status, summary = agent.submit(message, on_cancel=stopped, interactive=False, clear_cancel=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
+    except (SessionBusy, SessionChanged) as exc:
+        # The other owner may already have spent tokens. Never attribute its work to this invocation.
+        console.print(Text(str(exc)))
+        result("error", str(exc))
+        return 1, ""
     except (Cancelled, KeyboardInterrupt):
-        if json_out is not None:
-            renderer.emit({"type": "result", "status": "interrupted", "summary": reason(),
-                           "session": str(session_dir)})
+        result("interrupted", reason())
         return 128 + (signals[0] if signals else signal.SIGINT), ""
     finally:
         for sig, handler in previous.items():
@@ -3895,16 +3919,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             watcher.join(timeout=2)
     renderer.settle()
     renderer.close_line()
-    meta = agent.meta
+    result(status, summary)
     if json_out is not None:
-        usage = {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
-                                          "cache_write_tokens", "output_tokens", "cost_usd")}
-        before = agent.turn_start_meta
-        run_usage = {k: (value or 0) - (before.get(k) or 0) for k, value in usage.items()}
-        run_usage["cost_usd"] = round(run_usage["cost_usd"], 6)
-        renderer.emit({"type": "result", "status": status, "summary": summary,
-                       "session": str(session_dir), "model": agent.cfg.get("model"),
-                       "usage": usage, "run_usage": run_usage})
         return rc, ""
     renderer.gap("done")
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end

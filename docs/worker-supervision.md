@@ -4,51 +4,55 @@
 independent, permitted work continue. Do not automatically resubmit a refusal. A lead can explain the intended
 work to a reviewer; it cannot grant an exception to a provider's rules.
 
-This is an operator workflow for the Freehand fork, not a built-in scheduler. It uses the existing
-[headless event stream](usage.md#headless-runs). A separate process can observe a worker even when the lead's
-own request stops. A stopped lead cannot call tools to recover itself. A `pre_bash` hook sees commands, not
-provider decisions.
+Freehand automatically supervises each `-p` and `agent run` invocation, including named, nested, plain-text,
+JSON and resumed workers. There is no wrapper to install or flag to enable. Interactive sessions and non-worker
+commands such as `agent list` do not create records. Supervision does not call a model, retry a worker, change
+accounts or schedule work. Provider transport retries still obey the existing retry settings.
 
-## What to record
+## What Freehand records
 
-Give each assignment an owner, a baseline revision, allowed files and actions, a budget, dependencies and a
-specific check for completion. Use a separate worktree per writer. [Named agents](usage.md#named-agents) and
-worktrees organize work; neither restricts what a process can do. Enforce permissions outside Freehand; see
-[the security model](security.md).
+The CLI launcher starts one worker process and keeps **one private JSON record per invocation** at
+`$FREEHAND_HOME/supervision/<invocation>.json` (default `~/.freehand/supervision/`). The worker saves its session
+ID before its first request and then its terminal result. The launcher waits for the actual worker process to
+exit before deciding whether the result is ready for review.
+A resume reuses the session ID but gets a new invocation ID. The `session` and `result` events in the
+[headless JSON stream](usage.md#headless-runs) carry that ID as `invocation`. A startup error may have only a
+result or neither event. Invalid CLI syntax rejected before worker dispatch does not start supervision.
 
-Keep one record per **invocation**, with the full `session.id`, start and end times, process exit, `result.status`,
-verified effects and next decision. A resume reuses the session ID. Sum `run_usage` once per invocation, not the
-cumulative `usage` from every result. A lead's goal budget does not cap its workers.
+| Field | Meaning |
+| --- | --- |
+| `schema`, `invocation` | Record format (1), unique invocation ID. |
+| `started_at`, `ended_at` | UTC times. A missing end time is not proof a worker is still running. |
+| `session_id`, `resumed`, `parent_session` | Full session ID, resume flag and invoking session when known. |
+| `status` | Terminal result, not the session's idle state. Unknown statuses are labeled `unknown`. |
+| `run_usage` | This invocation's usage only; sum once per invocation. `null` is unknown, not zero. |
+| `worker_exit`, `cli_exit` | Observed process exit (negative for a POSIX signal) and exit returned to the caller. |
+| `decision`, `reason` | `pending` while unresolved, `review` for a reply to check, or `hold` with a reason. |
 
-### Example: observe one worker
+Only `done` or `replied` with a session ID, valid `run_usage` and worker exit zero qualify for `review`.
+**Held invocations return nonzero**, even when the worker itself returned zero for a refusal or exhausted
+budget. Standard output contains the successful answer or the requested JSON events; diagnostics and the
+hold notice go to stderr. A worker killed before reporting a result leaves `missing_result`; a nonzero exit
+after reporting success leaves `worker_exit`. If the launcher dies, closing its pipe asks the worker to stop.
+The last checkpoint may still say `pending` with no exit information. Treat a missing, unreadable, incomplete
+or inconsistent record as unresolved. Failure to initialize supervision prevents the first model call.
 
-The [headless CLI](../src/freehand/ui.py) can exit **zero** with `stopped_refusal`. A startup failure can also
-produce an `error` result without a session. Check both the stream and the exit. This Bash example needs `jq`
-and a configured, authorized API connection. Run it in a private terminal from the Freehand checkout. The
-wrapper starts one real worker and adds no retries. It saves only selected metadata, not tool arguments,
-model text or summaries. Protect Freehand's own session files: they may contain all of these.
+The record excludes prompts, replies, provider explanations, paths, commands and tool output. Records are
+replaced atomically, with mode 0600 on POSIX. Keep session files, stdout and stderr private too: they can
+contain sensitive details absent from these records. The observer does not verify effects or redact session
+history. Remove old records only after reconciling usage and work.
+
+### Example: check a worker
+
+This example uses `jq` and an authorized API connection. It starts **one** real worker. Check the pipeline exit
+as well as the events. The last event alone cannot tell you whether the CLI subsequently failed.
 
 ```bash
-observe() (
-  umask 077
-  run=$(mktemp -d) || exit 1
-  printf 'Private run record: %s\n' "$run"
-  set +e  # Capture both process exits, including a failed launch or a broken pipe.
-  freehand --json "$@" | jq --unbuffered -c '
-    if .type == "session" then {type, schema, id, resumed}
-    elif .type == "result" then {type, status, run_usage}
-    else empty end' > "$run/events.jsonl"
-  codes=("${PIPESTATUS[@]}")
-  printf 'freehand=%s jq=%s\n' "${codes[@]}" > "$run/exit" || exit 1
-  cat "$run/events.jsonl"
-  (( codes[0] == 0 && codes[1] == 0 )) || exit 1
-  jq -es 'length == 2 and .[0].type == "session" and .[0].schema == 1 and
-          (.[0].id | type == "string" and length > 0) and .[1].type == "result" and
-          (.[1].status == "done" or .[1].status == "replied")' "$run/events.jsonl" >/dev/null
-)
-
 (
-  if observe -p 'WORKER: Read docs/usage.md only. List the headless result fields. Do not edit or delegate.'; then
+  set -o pipefail
+  if freehand --json -p 'WORKER: Read docs/usage.md only. List the headless result fields. Do not edit or delegate.' |
+    jq --unbuffered -c 'select(.type=="session" or .type=="result") | {type, invocation, id, status, run_usage}'
+  then
     echo 'Review the answer against the documentation.'
   else
     echo 'Hold this assignment. Inspect the local record before deciding what to do.' >&2
@@ -57,9 +61,18 @@ observe() (
 )
 ```
 
-Use a different record for every worker. The event file gets the ID as soon as the session starts. A monitor can
-notify the operator on the final result or unexpected process exit. Keep stderr private too. Inspect the answer or
-error in local session history when available. Do not treat text from a worker or provider as a shell command.
+To read a record, use its `invocation` value, not the reusable session ID:
+
+```bash
+jq . "${FREEHAND_HOME:-$HOME/.freehand}/supervision/${invocation:?choose a worker invocation}.json"
+```
+
+Give each assignment an owner, baseline revision, allowed files and actions, budget, dependencies and completion
+check. Record verified effects and your next decision separately. Use a separate worktree per writer.
+[Named agents](usage.md#named-agents) and worktrees organize work; neither restricts what a process can do.
+Enforce permissions outside Freehand; see [the security model](security.md). A lead's goal budget does not cap its
+workers. A hold never cancels an independent worker. Normal cleanup of managed background jobs when their parent
+turn ends still applies. A stopped lead cannot call tools to recover itself.
 
 ## Decide what can continue
 
@@ -72,7 +85,7 @@ error in local session history when available. Do not treat text from a worker o
 | `interrupted`, missing result, invalid stream or unknown state | Preserve partial work and reconcile before acting. |
 
 For example, a worker might return `status: error` and a message that the request was flagged. Do not classify
-it as a network outage just because the wrapper says it could not read the reply. Conversely, a genuine network
+it as a network outage just because the CLI says it could not read the reply. Conversely, a genuine network
 failure does not show that a request was declined. A flag alone does not establish a violation or a false positive.
 
 An account-wide restriction applies to all affected workers. Do not continue them on another account.
@@ -104,11 +117,11 @@ unclear or the refusal recurs, leave that work on hold.
 ### Example: follow up on a completed review
 
 After checking a **successful** documentation review, use its exact `session.id` rather than `-c` (another worker
-may be the most recent one). The role file applies only at creation. With `observe` defined above:
+may be the most recent one). The role file applies only at creation.
 
 ```bash
 # Set session_id to the reviewed session's ID, not the result.session directory or an API request ID.
-observe --resume "${session_id:?choose a reviewed session}" -p \
+freehand --json --resume "${session_id:?choose a reviewed session}" -p \
   'WORKER: From the documentation you read, distinguish per-run from cumulative usage. No tools or edits.'
 ```
 
