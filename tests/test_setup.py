@@ -38,6 +38,17 @@ def test_settings_must_be_a_json_object(isolated_home, capsys):
     assert "must hold a JSON object" in capsys.readouterr().err
 
 
+def test_model_options_must_be_an_object_of_objects(isolated_home, capsys):
+    isolated_home.mkdir(parents=True)
+    (isolated_home / "config.json").write_text('{"model_options": "none"}\n')
+    assert cli.main(["status"]) == 2
+    assert "model_options must be a JSON object" in capsys.readouterr().err
+
+    (isolated_home / "config.json").write_text('{"model_options": {"gpt-6-astra": "high"}}\n')
+    assert cli.main(["status"]) == 2
+    assert "model_options['gpt-6-astra'] must be a JSON object" in capsys.readouterr().err
+
+
 def test_settings_read_retries_a_windows_sharing_violation(isolated_home, monkeypatch):
     session.write_settings({"theme": "dark"})
     path = session.settings_path()

@@ -46,7 +46,7 @@ from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
-from freehand.runtime import auth, osutil, providers
+from freehand.runtime import auth, compaction, osutil, providers
 from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, SessionChanged, base_model,
                                     catalog_pricing, image_part, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
@@ -67,6 +67,7 @@ COMMAND_GROUPS = [
     ("Session", {
         "/new": "start a new session in this directory",
         "/resume": "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)",
+        "/refresh": "save current model defaults and compaction settings to this session (may enable Fast)",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
         "/quit": "leave (Ctrl-D also works)",
@@ -74,7 +75,8 @@ COMMAND_GROUPS = [
     ("Model", {
         "/model": "switch the model",
         "/effort": "reasoning effort, among those the model takes",
-        "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
+        "/fast": "toggle Fast for this model (higher usage); on, off or status",
+        "/usage": "tokens, cost, refusal and retry counts, and your ChatGPT plan's page",
     }),
     ("Setup", {
         "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
@@ -2859,6 +2861,23 @@ class Interactive:
                              f"({arg} takes {efforts_text(offered)})", "dim")
             self.say(f"Model: {self.agent.cfg['model']}")
             self.status_cmd.trigger()
+        elif cmd == "/fast":
+            cfg = self.agent.cfg
+            if self.agent.provider.name != providers.RESPONSES:
+                self.say("Fast mode requires an OpenAI Responses connection.", "err")
+                return None
+            if arg not in ("", "on", "off", "status"):
+                self.say("Usage: /fast [on|off|status]", "err")
+                return None
+            if arg != "status":
+                # Run-local like a resume flag: never promote an expensive tier to the connection default.
+                fast = arg == "on" or (not arg and cfg.get("service_tier") not in providers.FAST_TIERS)
+                cfg["service_tier"] = "priority" if fast else "default"
+                self.run_overrides["service_tier"] = cfg["service_tier"]
+            tier = cfg.get("service_tier")
+            speed = "Fast (higher usage)" if tier in providers.FAST_TIERS else tier or "server default"
+            last = self.agent.last_service_tier or "unreported"
+            self.say(f"Processing tier requested: {speed} · last response this run: {last}")
         elif cmd == "/effort":
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")
@@ -2963,6 +2982,17 @@ class Interactive:
             self.say(f"New session {self.dir.name}", "dim")
         elif cmd == "/resume":
             self.resume()
+        elif cmd == "/refresh":
+            if arg:
+                self.say("Usage: /refresh (only the open session)", "err")
+                return None
+            try:
+                session.refresh_config(self.agent, self.run_overrides, saved_model=self.saved_model)
+            except (SessionBusy, SessionChanged, session.SettingsError) as exc:
+                self.say(str(exc), "err")
+                return None
+            self.status_cmd.trigger()
+            self.say(refresh_summary(self.agent.cfg))
         elif cmd == "/rename":
             if arg:
                 session.set_title(self.dir, arg)
@@ -3856,6 +3886,20 @@ class JsonEvents:
 JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an event changes its meaning or loses a field
 
 
+def refresh_summary(cfg: dict[str, Any]) -> str:
+    window = cfg.get("context_window")
+    opts = compaction.settings(cfg)
+    threshold = compaction.threshold(cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+    label = "compaction" if opts["enabled"] else "overflow fallback"
+    parts = [str(cfg["model"]), str(cfg["reasoning_effort"]),
+             f"context {window:,}" if window else "context unknown",
+             f"{label} {threshold:,}" if threshold else "no compaction threshold"]
+    if cfg.get("provider") == providers.RESPONSES:
+        tier = cfg.get("service_tier")
+        parts.append("Fast requested (higher usage)" if tier in providers.FAST_TIERS else tier or "server default")
+    return "Refreshed session settings. This run: " + " · ".join(parts)
+
+
 def _headless_record(snaps: Snapshots, text: str) -> str | None:
     """Checkpoint the files before a headless turn."""
     label = (export.user_text(text).strip().splitlines() or ["headless task"])[0][:80]
@@ -3884,7 +3928,7 @@ def _headless_finish(snaps: Snapshots, commit: str | None) -> None:
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, refresh_config: bool = False) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
@@ -3943,10 +3987,18 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             # is switching providers. submit() rechecks ownership and the route after credential lookup.
             with agent._session_lock():
                 agent.start()
-            session.apply_run_overrides(agent.cfg, overrides or {})
-            problem = session.credentials_problem(agent.cfg)
-            if problem:
-                return startup_error(problem, "credentials")
+            if not agent.meta.get("conversation_stop"):
+                try:
+                    if refresh_config:
+                        session.refresh_config(agent, overrides)
+                        console.print(Text(refresh_summary(agent.cfg)))
+                    else:
+                        session.apply_run_overrides(agent.cfg, overrides or {})
+                    problem = session.credentials_problem(agent.cfg)
+                except session.SettingsError as exc:
+                    return startup_error(str(exc), "invalid_settings")
+                if problem:
+                    return startup_error(problem, "credentials")
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message

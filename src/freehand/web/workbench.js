@@ -2341,10 +2341,12 @@
       const tier = tierSelect(values.service_tier);
       tier.setAttribute("aria-label", tr("Processing tier"));
       fields.service_tier = tier;
-      const tierCard = card(tr("Processing tier"), tr(
-        "Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on the service; "
-          + "Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new conversations only."),
-            tier);
+      const tierCard = card(tr("Processing tier", "处理档位"), tr(
+        "Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost more. "
+          + "With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+          + "Applies to new conversations only.",
+        "未指定时不发送档位，不改变模型和推理强度。快速模式可能消耗更多额度或费用。"
+          + "使用 ChatGPT 登录时，选择优先档位可请求快速模式，但服务仍可能按标准档位处理。保存后仅影响新会话。"), tier);
       const tierRows = [tierCard];
       const showTiers = () => {
         for (const row of tierRows) row.hidden = provider.value !== "openai-responses";

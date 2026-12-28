@@ -50,6 +50,18 @@ def identity(config: dict) -> tuple:
             config.get("gateway"))
 
 
+def matching_ids(profiles: dict, config: dict) -> list[str]:
+    """Match endpoint, credential variable, authentication and gateway, not the display name or model."""
+    target = identity(config)
+    matches = []
+    for cid, profile in profiles.items():
+        saved = profile.get("config") if isinstance(profile, dict) else None
+        if isinstance(saved, dict) and (saved.get("provider") or providers.RESPONSES) == target[0]:
+            if identity(saved) == target:
+                matches.append(cid)
+    return matches
+
+
 def materialize(settings: dict) -> dict:
     """Migration happens only on an explicit write; merely opening Settings changes no files."""
     data = deepcopy(settings)
@@ -383,8 +395,7 @@ def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[
     cfg["model"] = names[0]
     if cfg.get("gateway"):
         cfg.update(session.gateway_route(names[0], cfg["gateway"]))
-    cfg["model_defaults"] = {k: cfg.get(k) for k in ("reasoning_effort", "context_window", "max_output_tokens",
-                                                     "image_max_bytes", "request_extra", "service_tier")}
+    cfg["model_defaults"] = {k: cfg.get(k) for k in (*session.MODEL_DEFAULT_KEYS, "service_tier")}
     if effort and not cfg.get("model_options"):
         cfg["reasoning_effort"] = effort
     cfg.update(session.model_changes(cfg, names[0]))

@@ -8,7 +8,7 @@ import pytest
 
 from fake_ws import FakeResponsesWS
 from fakes import FakeResponses, load_runtime, make_session, meta, say, send_json
-from freehand import session
+from freehand import cli, session
 from freehand.runtime import providers
 from test_connections import add, post, state
 from test_provider_conformance import _dummy_agent
@@ -156,3 +156,103 @@ def test_invalid_tiers_fail_before_saving(client, tier, override):
 def test_future_tier_name_is_not_rewritten(client):
     assert wb.post(client, "advanced", values={"service_tier": "future-tier"})[0] == 200
     assert session.new_config(client.hub.cwd, interactive=False)["service_tier"] == "future-tier"
+
+
+def test_fast_cli_and_resume_reach_the_wire_without_changing_defaults(tmp_path, monkeypatch):
+    import fakes
+
+    astra = "gpt-6.3-astra"
+    stream = fakes.stream_events
+    monkeypatch.setattr(fakes, "stream_events", lambda r: stream({**r, "service_tier": "default"}))
+    monkeypatch.chdir(tmp_path)
+    srv = FakeResponses([[say("ok")]] * 4)
+    try:
+        session.write_settings({"api_base": srv.url, "model": astra,
+                                "model_options": {astra: {"reasoning_effort": "max", "service_tier": "flex"}}})
+        before = session.settings_path().read_bytes()
+        assert cli.main(["--fast", "-p", "first"]) == 0
+        d = session.for_cwd(tmp_path, interactive_only=False)[0]["path"]
+        saved = (d / "config.json").read_bytes()
+        assert cli.main(["--resume", d.name, "--no-fast", "-p", "second"]) == 0
+        assert cli.main(["--resume", d.name, "--model", "other", "-p", "third"]) == 0
+        assert cli.main(["--resume", d.name, "-p", "fourth"]) == 0
+    finally:
+        srv.close()
+    assert [r.get("service_tier") for r in srv.requests] == ["priority", "default", None, "priority"]
+    assert all(r["reasoning"]["effort"] == "max" for r in srv.requests if r["model"] == astra)
+    assert session.settings_path().read_bytes() == before and (d / "config.json").read_bytes() == saved
+    records = map(json.loads, (d / "log/journal.jsonl").read_text().splitlines())
+    calls = [r for r in records if r["kind"] == "model_call"]
+    assert [r.get("requested_service_tier") for r in calls] == ["priority", "default", None, "priority"]
+    assert [r["service_tier"] for r in calls] == ["default"] * 4
+
+
+def test_fast_is_not_a_connection_default_or_a_chat_option(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"service_tier": "priority"})
+    assert cfg["service_tier"] == "priority"
+    assert session.model_changes(cfg, "other")["service_tier"] is None
+    session.write_settings({"provider": providers.CHAT, "model": "other", "api_base": "https://example.invalid"})
+    assert cli.main(["--fast", "-p", "test"]) == 2
+    assert "requires an OpenAI Responses connection" in capsys.readouterr().err
+    assert not session.for_cwd(tmp_path, interactive_only=False)
+    d = session.create(tmp_path, interactive=False)
+    assert cli.main(["--resume", d.name, "--fast", "--json", "-p", "test"]) == 2
+    error = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert error["status"] == "error" and "OpenAI Responses" in error["summary"]
+    assert cli.main(["check", "--fast"]) == 2
+
+
+def test_model_change_drops_stale_saved_speed_after_temporary_switch(tmp_path):
+    from freehand.runtime.agent import Agent
+
+    d = session.create(tmp_path, interactive=True, overrides={"model": "a", "service_tier": "priority"})
+    agent = Agent(d)
+    agent.start()
+    session.apply_run_overrides(agent.cfg, {"model": "b"})
+    assert agent.cfg["service_tier"] is None
+    session.change_setting(agent, "model", "c")
+    reloaded = Agent(d)
+    reloaded.start()
+    assert reloaded.cfg["model"] == "c" and reloaded.cfg["service_tier"] is None
+
+
+def test_same_model_keeps_standard_without_persisting_a_run_override(tmp_path):
+    from freehand.runtime.agent import Agent
+
+    session.save_setting("model_options", {"a": {"service_tier": "priority"}})
+    d = session.create(tmp_path, interactive=True, overrides={"model": "a"})
+    agent = Agent(d)
+    agent.start()
+    session.apply_run_overrides(agent.cfg, {"service_tier": "default"})
+    session.change_setting(agent, "model", "a")
+    assert agent.cfg["service_tier"] == "default"
+    assert json.loads((d / "config.json").read_text())["service_tier"] == "priority"
+
+
+@pytest.mark.parametrize("served,plan", [("default", False), ("fast", True)])
+def test_check_fast_distinguishes_delivery_from_success(monkeypatch, capsys, served, plan):
+    import fakes
+
+    events = fakes.stream_events
+    monkeypatch.setattr(fakes, "stream_events", lambda r: events({**r, "service_tier": served}))
+    srv = FakeResponses([[fakes.call("bash", 1, command="echo freehand-check")], [say("ok")]])
+    try:
+        model = "gpt-6.3-astra"
+        session.write_settings({"api_base": srv.url, "model": model})
+        if plan:
+            # The two additional encrypted-reasoning requests must use the same local endpoint and options.
+            monkeypatch.setitem(cli.runtime.DEFAULT_CONFIG, "api_base", srv.url)
+            monkeypatch.setattr(cli.auth.Store, "active", lambda self: {"subject": "test", "refresh_token": True})
+            monkeypatch.setattr(cli.auth.Store, "access_token", lambda *a, **kw: "test")
+            monkeypatch.setattr(cli.auth, "list_models", lambda *a: [{"slug": model}])
+        assert cli.main(["check", "--fast", "--effort", "max"]) == 0
+    finally:
+        srv.close()
+    out = capsys.readouterr().out
+    assert f"processing tier requested: priority; agent responses: {served} × 2" in out
+    assert ("Fast not confirmed" in out) == (served == "default")
+    if plan:
+        assert "developer-role status messages accepted" in out and "encrypted reasoning round trip" in out
+    options = [(req["service_tier"], req["reasoning"]["effort"]) for req in srv.requests]
+    assert options == [("priority", "max")] * (4 if plan else 2)

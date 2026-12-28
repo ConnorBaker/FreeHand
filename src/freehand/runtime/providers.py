@@ -40,10 +40,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles, osutil as _osutil, progress
+    from . import auth as _auth, flash, imagefiles, osutil as _osutil, progress
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    import flash  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import progress  # noqa: E402
@@ -1007,6 +1008,11 @@ _INTERLEAVED_RE = re.compile(
     r"^(?:deepseek-(?:reasoner|r\d|v3\.2|v[4-9]|flash)|kimi-k[2-9]|glm-(?:4\.[5-9]|[5-9])|"
     r"minimax-m[2-9]|qwen[3-9]|qwq)", re.I)
 _MISTRAL_MODELS = ("mistral", "codestral", "devstral", "ministral", "pixtral")
+# Keep the public aliases exact. New models and third-party deployments can have different effort levels.
+MISTRAL_5_FLASH = ("mistral-5-flash", "mistral-5-0-flash")
+MISTRAL_5_NANO = ("mistral-5-nano", "mistral-5-0-nano")
+MISTRAL_5 = MISTRAL_5_FLASH + MISTRAL_5_NANO
+MISTRAL_5_EFFORTS = ("low", "high", "max")
 
 
 def _chat_target(api_base: Any, model: Any) -> tuple[str, str, str]:
@@ -1045,6 +1051,8 @@ def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     off = eff in ("none", "off")
     if "openrouter.ai" in host:
         return {"reasoning": {"effort": "none" if off else eff}}
+    if slug in MISTRAL_5:
+        return {"reasoning_effort": eff}
     if host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"):
         # Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
         return {"reasoning_effort": "none" if off else eff}
@@ -1453,14 +1461,26 @@ class Chat:
         return [{**m, "content": [part(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
                 for m in items]
 
+    @staticmethod
+    def replay(cfg: dict[str, Any], items: list[dict[str, Any]]) -> flash.Replay:
+        extra = cfg.get("request_extra") or {}
+        model = extra.get("model", deployment(cfg.get("model"), cfg.get("accounts")))
+        if "messages" not in extra and _chat_target(None, model)[2] in MISTRAL_5_FLASH:
+            return flash.project(items)
+        return flash.Replay(items)
+
     def body(self, agent: Any) -> dict[str, Any]:
+        return self._request(agent)[0]
+
+    def _request(self, agent: Any) -> tuple[dict[str, Any], flash.Replay]:
         cfg = agent.cfg
         host, raw, slug = _chat_target(cfg.get("api_base"), cfg.get("model"))
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(request_items(agent, self)):
+        replay = self.replay(cfg, imagefiles.outgoing(agent, self.name))
+        for it in self.normalize_parts(progress.for_request(agent, self, replay.items)):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1496,8 +1516,16 @@ class Chat:
             key = "max_completion_tokens" if slug.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")) else "max_tokens"
             body[key] = int(cfg["max_output_tokens"])
         body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
+        direct = host == "api.mistral.ai" and slug in MISTRAL_5
+        if direct and cfg.get("prompt_cache_key", True):
+            # Mistral supports the body hint, not the Responses session_id header. Hits are reported in usage.
+            if key := _session_uuid(getattr(agent, "meta", {}).get("session_id")):
+                body["prompt_cache_key"] = key
         body.update(cfg.get("request_extra") or {})            # explicit user fields always win
-        return body
+        if direct and body.get("reasoning_effort") not in (None, *MISTRAL_5_EFFORTS):
+            # A resumed or standalone session may have an old setting never sent by previous versions.
+            raise HTTPStatusError(400, f"{slug} takes reasoning_effort {', '.join(MISTRAL_5_EFFORTS)}.")
+        return body, replay
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         if not agent.cfg.get("api_base"):
@@ -1511,8 +1539,11 @@ class Chat:
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
 
         def prepare() -> dict[str, Any]:
-            body = self.body(agent)
+            body, replay = self._request(agent)
             agent.sending(body, "messages")
+            if replay.collapsed or replay.retained or replay.withheld:
+                _trace_note(agent, "flash_replay", collapsed=replay.collapsed, retained=replay.retained,
+                            withheld=replay.withheld)
             return body
 
         body = prepare()

@@ -39,6 +39,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -100,7 +101,12 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
 # output. A request with more than LONG_CONTEXT_ABOVE input tokens is billed entirely at its "long" rates.
 # Prices change: pricing_per_token in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
+# Both short and long Fast rates are twice Standard for these models (OpenAI API pricing, 2026-12-26).
+DOUBLE_FAST_RATES = {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+                     "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}
 PRICING: dict[str, dict[str, Any]] = {
+    # Standard, 30-minute cache writes (developers.openai.com/api/docs/models/gpt-6.3-astra, 2026-12-23).
+    "gpt-6.3-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
     "gpt-6.1-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
@@ -155,6 +161,9 @@ PRICING: dict[str, dict[str, Any]] = {
                    "long_above": 512_000},
     "minimax-m3.1-flash": _per_million(0.15, 0.015, 0.15, 0.60),
     "mistral-large-4": _per_million(0.70, 0.07, 0.70, 2.10),
+    # docs.mistral.ai/inference/pricing (2026-12-25): no published long-context tier; use model-specific cache rates.
+    **{name: _per_million(0.21, 0.025, 0.21, 0.60) for name in _providers.MISTRAL_5_FLASH},
+    **{name: _per_million(0.105, 0.0125, 0.105, 0.30) for name in _providers.MISTRAL_5_NANO},
     "gpt-oss-120b": _per_million(0.15, 0.075, 0.15, 0.60),
     "grok-4.7": {**_per_million(2.00, 0.50, 2.00, 6.00), "long": _per_million(4.00, 1.00, 4.00, 12.00),
                  "long_above": 200_000},
@@ -254,9 +263,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
                 "access token from the Google Cloud sign-in (Vertex AI)",
         "stream": "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it",
-        "prompt_cache_key": "send the session ID as prompt_cache_key and as the session_id header, so the provider routes "
-                            "every turn of the session to the same prompt cache",
-        "reasoning_effort": "reasoning effort or persistent on supported Responses models",
+        "prompt_cache_key": "send the session ID as a cache hint on Responses and direct Mistral 5 Flash/Nano; "
+                            "Responses also sends it in the session_id header",
+        "reasoning_effort": "reasoning effort for each call, among the levels supported by the model and service",
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
@@ -1782,14 +1791,29 @@ class Agent:
         responses = self.cfg.get("provider") == _providers.RESPONSES
         served = resp.get("service_tier") if responses else None
         m = self.meta
+        mistral_5 = base_model(priced) in _providers.MISTRAL_5
+        mistral_rates = mistral_5 and not self.cfg.get("pricing_per_token")
         if counters.incomplete or u.get("_incomplete") or cached > inp:
             # Don't bill partial totals as a complete request or let a bad cache count refund earlier work.
             cached = min(cached, inp)
             rate, reported_cost = {}, None
+        if mistral_5 and not inp and not out:
+            rate = {}  # A missing usage record is not evidence of a free call.
+        if mistral_rates and reported_cost is not None:
+            rate = {}  # A gateway may charge a different price for the same model ID.
         if rate:
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * rate.get("input", 0) + cached * rate.get("cached_input", 0)
                     + written * rate.get("cache_write", rate.get("input", 0)) + out * rate.get("output", 0))
+            # Responses can downgrade Fast to Standard, or serve Fast via a project default.
+            if (served in _providers.FAST_TIERS and priced in DOUBLE_FAST_RATES
+                    and not self.cfg.get("pricing_per_token")
+                    and str(self.cfg.get("api_base")).rstrip("/") == _auth.RESOURCE):
+                cost *= 2
+            # Mistral's enterprise priority tier is billed only when served, never just because it was requested.
+            if (mistral_rates and u.get("service_tier") == "priority"
+                    and urllib.parse.urlparse(str(self.cfg.get("api_base"))).hostname == "api.mistral.ai"):
+                cost *= 1.75
             has_cost = True
         elif reported_cost is not None:
             cost = reported_cost

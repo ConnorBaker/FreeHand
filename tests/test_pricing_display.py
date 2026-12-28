@@ -43,6 +43,35 @@ def test_a_flat_price_without_cache_write_bills_writes_as_plain_input(tmp_path):
     assert m["cost_usd"] == pytest.approx(4_000 * 1e-5 + 6_000 * 1e-6 + 100 * 5e-5)
 
 
+@pytest.mark.parametrize("inp,requested,served,multiplier", [
+    (272_000, None, None, 1), (272_001, None, None, 1),
+    (272_000, "priority", "fast", 2), (272_001, "fast", "priority", 2), (272_000, None, "fast", 2),
+    (272_001, "priority", "default", 1), (272_000, "priority", None, 1), (272_001, None, "ultrafast", 1),
+])
+def test_astra_63_bills_the_whole_request_at_the_served_tier(tmp_path, inp, requested, served, multiplier):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    rates = (8, .4, 10, 40) if inp == 272_000 else (16, .8, 20, 60)
+    counts = (inp - 120_000, 90_000, 30_000, 4_000)
+    standard = sum(n * rate for n, rate in zip(counts, rates)) / 1_000_000
+    agent.cfg.update(model="gpt-6.3-astra", service_tier=requested, max_cost_usd=1.5 * standard)
+    agent.account({"usage": usage(inp, *counts[1:]), "service_tier": served})
+    assert agent.meta["cost_known"] and agent.meta["cost_usd"] == pytest.approx(multiplier * standard)
+    assert bool(agent._budget_stop()) == (multiplier == 2)
+    assert agent.last_service_tier == served
+
+
+@pytest.mark.parametrize("cfg,expected", [({"pricing_per_token": {"input": .0001}}, .1),
+                                           ({"api_base": "https://other.example/v1"}, .008),
+                                           ({"provider": "openai-chat"}, .008)])
+def test_openai_fast_does_not_multiply_custom_or_unrelated_prices(tmp_path, cfg, expected):
+    mod = load_runtime(tmp_path / "s")
+    agent = mod.Agent(tmp_path / "s")
+    agent.cfg.update(model="gpt-6.3-astra", **cfg)
+    agent.account({"usage": usage(1000), "service_tier": "fast"})
+    assert agent.meta["cost_usd"] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("cost_details", [None, {"upstream_inference_cost": "unavailable"}])
 def test_dotted_claude_slug_uses_list_price_without_reported_upstream_cost(tmp_path, cost_details):
     u = providers.Chat.usage({"prompt_tokens": 10, "completion_tokens": 2, "cost": 0, "is_byok": True,

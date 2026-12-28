@@ -237,3 +237,24 @@ def test_real_bundled_metadata_in_chinese_desktop_and_mobile(client, chrome_page
                          ".forEach(a => a.finish())")
         review_screenshots(chrome_page, f"model-metadata-{size}")
     assert not chrome_page.exceptions
+
+
+def test_mistral_5_choices_and_limits_without_catalog_sync(client, chrome_page, monkeypatch):
+    models = ["mistral-5-flash", "mistral-5-nano"]
+    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: models)
+    session.write_settings({**session.read_settings(), "provider": "openai-chat", "auth": "none",
+                            "api_base": "https://api.mistral.ai/v1", "model": models[0]})
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("$('model').click()")
+    buttons = "[...document.querySelectorAll('.pop.models .seg button')].map(b => b.textContent)"
+    chrome_page.wait_for(f"{buttons}.length > 0")
+    assert chrome_page.eval(buttons) == ["Low", "High", "Max"]
+    chrome_page.eval("document.querySelectorAll('.pop.models .seg button')[2].click()")
+    chrome_page.wait_for("view.state.reasoning_effort === 'max'")
+    e2e._press(chrome_page, "Escape", 27)
+    settings.open_models(chrome_page)
+    limits(chrome_page, 1048576, 256000)
+    settings.edit(chrome_page, "Default model", models[1])
+    limits(chrome_page, 1048576, 256000)
+    assert client.hub.controller(sid).agent.meta["model_calls"] == 0

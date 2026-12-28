@@ -133,6 +133,8 @@ def fingerprint(value: Any) -> str:
 
 
 def request_history(agent: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if agent.provider.name == "openai-chat":
+        return agent.provider.replay(agent.cfg, items).items
     return items
 
 
@@ -143,6 +145,7 @@ def usage_checkpoint(agent: Any) -> dict[str, Any]:
 
 
 def context_tokens(agent: Any) -> int:
+    # Reported usage covers what went out, not redundant Flash exchanges kept only on disk.
     items = request_history(agent, agent.items)
     baseline = agent.meta.get("compaction_usage") or {}
     count = baseline.get("count", 0)
@@ -210,6 +213,15 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int, *, agent: Any = None)
     if not candidates:
         return None
     cut = candidates[-1]
+    if agent is not None and agent.provider.name == "openai-chat" and items[cut].get("tool_calls"):
+        # Leaving just the second half of a Flash echo restores its copied reasoning on the next request.
+        # Keep at most one extra exchange; a long loop must not pin the entire transcript.
+        prior = candidates[-2] if len(candidates) > 1 else start
+        end = cut + 1 + len(items[cut]["tool_calls"])
+        if agent.provider.replay(agent.cfg, items[prior:end]).withheld:
+            if prior == start:
+                return None
+            cut = prior
     turn_start = max((i for i in range(start, cut + 1) if user_start(items[i])), default=start)
     split = not user_start(items[cut]) and turn_start < cut
     return {"cut": cut, "previous": previous, "history": items[start:turn_start if split else cut],

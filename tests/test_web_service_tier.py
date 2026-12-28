@@ -111,7 +111,8 @@ def test_chatgpt_hint_and_mobile_layout(client, chrome_page):
     loaded(chrome_page)
     assert session.read_settings()["auth"] == "chatgpt" and selected(chrome_page) == "priority"
     hint = chrome_page.eval(f"document.querySelector({json.dumps(TIER)}).closest('.card').textContent")
-    assert "ChatGPT plan support is not confirmed" in hint and "new conversations only" in hint
+    assert "choose Priority to request Fast" in hint and "may still return Standard" in hint
+    assert "new conversations only" in hint
     chrome_page.set_viewport(390, 844)
     assert chrome_page.eval("document.querySelector('.settings-page').scrollWidth "
                             "<= document.querySelector('.settings-page').clientWidth")
@@ -126,7 +127,7 @@ def test_tier_control_is_translated_and_can_save_in_chinese(client, chrome_page)
     chrome_page.eval("void openSettings('account', 'advanced')")
     chrome_page.wait_for("Boolean(document.querySelector('[data-section=models] select[aria-label=处理档位]'))")
     hint = chrome_page.eval("document.querySelector('[aria-label=处理档位]').closest('.card').textContent")
-    assert "未指定（跟随服务端）" in hint and "ChatGPT 订阅支持情况尚未确认" in hint
+    assert "未指定（跟随服务端）" in hint and "选择优先档位可请求快速模式" in hint
     chrome_page.eval("(() => {const node = document.querySelector('[aria-label=处理档位]'); "
                      "node.value='priority'; node.dispatchEvent(new Event('change', {bubbles:true}));})()")
     click(chrome_page, "保存")

@@ -7,7 +7,7 @@ import pytest
 from rich.console import Console
 
 from fakes import FakeResponses, call, make_session, meta, say, transcript
-from freehand import connections, control, session, ui
+from freehand import cli, connections, control, session, ui
 from freehand.runtime.agent import Agent, SessionBusy, SessionChanged
 from freehand.snapshots import SnapshotConflict
 from test_recovery import start
@@ -377,6 +377,40 @@ def test_busy_fork_requires_a_stable_billed_checkpoint(tmp_path, monkeypatch):
     assert meta(d)["cost_usd"] == 2.0 and meta(d)["model_calls"] == 5
 
 
+@pytest.mark.skipif(not session.osutil.can_lock(), reason="requires session locking")
+def test_busy_fork_cannot_capture_a_half_converted_tool_exchange(tmp_path, monkeypatch, capsys):
+    d = session.create(tmp_path, interactive=True, overrides={"auth": "none"})
+    a = start(d)
+    tool = call("bash", 1, command="true")
+    a.items = [tool, a.provider.tool_result(tool["call_id"], "ok")]
+    a.journal("user", text="original")
+    a.save_state()
+    replace, attempts = os.replace, []
+
+    def interleave(src, dst):
+        if dst == d / "config.json":
+            attempts.append(json.loads((d / "config.json").read_bytes())["provider"])
+            with pytest.raises(SessionBusy):
+                session.fork(d)
+            assert list(session.sessions_dir().iterdir()) == [d]
+            args = ["--resume", d.name, "--refresh-config"]
+            assert cli.main([*args, "--json", "-p", "must not be sent"]) == 2
+            result = json.loads(capsys.readouterr().out.splitlines()[-1])
+            assert result["error_code"] == "session_busy" and "usage" not in result
+            assert cli.main(args) == 2 and "working" in capsys.readouterr().err
+        return replace(src, dst)
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(os, "replace", interleave)
+    connections.move_session(a, {"model": "other", "provider": "openai-chat", "connection_id": "work"}, [])
+    assert transcript(d)[-1]["role"] == "tool"
+    a.switch_api("original", "openai-responses")
+    assert attempts == ["openai-responses", "openai-chat"]
+    with a._session_lock():
+        branch = start(session.fork(d))
+    assert branch.provider.name == a.provider.name and branch.items == a.items
+
+
 def tool_history(tmp_path):
     d = session.create(tmp_path, interactive=True, overrides={"auth": "none"})
     a = start(d)
@@ -466,7 +500,16 @@ a.switch_api("other", "openai-chat")
     assert subprocess.run([sys.executable, "-c", script, str(d), cut], timeout=15).returncode == 72
     provider = json.loads((d / "config.json").read_bytes())["provider"]
     assert provider == ("openai-responses" if cut == "transcript.json" else "openai-chat")
-    branch, original = start(session.fork(d)), start(d)
+    # Both startup and a full fork may be the first reader after the interrupted conversion.
+    if cut == "config.json":
+        session.write_settings(json.loads((d / "config.json").read_bytes()))
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+        monkeypatch.setattr(ui.Interactive, "run", lambda self: 0)
+        assert cli.main(["--resume", d.name, "--refresh-config"]) == 0
+        assert not (d / ".state/api-switch.json").exists()
+        original, branch = start(d), start(session.fork(d))
+    else:
+        branch, original = start(session.fork(d)), start(d)
     for b in (original, branch):
         h = b.h
         assert b.provider.name == provider and not b.edited_pending and not b.provider.open_calls(b.items)
