@@ -158,6 +158,7 @@ def after_rewinds(entries: Iterable[dict[str, Any]], first: int = 0) -> Iterator
 
 def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
+    background: dict[str, dict[str, Any]] = {}
     # Only old, clipped entries need a (potentially large) transcript to recover the missing text.
     known = None
     for ev in events:
@@ -194,8 +195,17 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
                        "ts": ev.get("ts")}
             else:
                 pending = {"kind": str(ev.get("tool")), "args": args, "result": None, "called": ev.get("ts")}
+                if ev.get("background_id"):
+                    # timeline() collects all entries before yielding them, so a later exit can fill its own row.
+                    background[ev["background_id"]] = pending
+                    yield pending
+                    pending = None
         elif kind == "tool_result":
-            if pending and pending["kind"] == ev.get("tool"):
+            if ev.get("background_id"):
+                entry = background.pop(ev["background_id"], None)
+                if entry is not None:
+                    entry["result"] = ev
+            elif pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
                 yield pending
                 pending = None
@@ -203,7 +213,9 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
                    "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
-                   "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
+                   "images_after": ev.get("images_after"), "viewed": ev.get("viewed"), "ts": ev.get("ts")}
+        elif kind == "goal":
+            yield {"kind": "goal", "status": ev.get("status"), "note": str(ev.get("note", "")), "ts": ev.get("ts")}
         elif kind in ("compaction", "compaction_failed"):
             yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
         elif kind == "interrupt":

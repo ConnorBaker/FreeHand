@@ -46,7 +46,7 @@ from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
-from freehand.runtime import auth, compaction, osutil, providers
+from freehand.runtime import auth, compaction, goals, osutil, providers
 from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, SessionChanged, base_model,
                                     catalog_pricing, image_part, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
@@ -59,6 +59,7 @@ COMMAND_GROUPS = [
         "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
+        "/goal": "set or view an ongoing objective (--derive, edit, pause, resume, clear, help)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
         "/context": "open the model's editable transcript in $EDITOR",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
@@ -70,6 +71,8 @@ COMMAND_GROUPS = [
         "/refresh": "save current model defaults and compaction settings to this session (may enable Fast)",
         "/rename": "give this session a title",
         "/status": "model, credentials, context and cost of this session",
+        "/ps": "list running, unreported and recent commands",
+        "/stop": "stop a background command by ID (/stop t001_c1)",
         "/quit": "leave (Ctrl-D also works)",
     }),
     ("Model", {
@@ -743,7 +746,7 @@ class Renderer:
         self.printed = False                 # anything on screen yet (items are separated by a line)
         self.in_turn = False                 # inside a turn: items hang off the thread, gaps are " │"
         self.last_kind: str | None = None
-        self.phase: str | None = None        # thinking | writing | tool, for the live activity line
+        self.phase: str | None = None        # thinking | writing | tool | background, for the live activity line
         self.phase_t0 = 0.0
         self.tool: tuple[str, dict[str, Any]] | None = None
         self.title: str | None = None        # the reasoning step under way, shown in the activity line until it ends
@@ -778,6 +781,8 @@ class Renderer:
             return "Waiting for your answer" if self.tool[1].get("wait") is True else "Asking a question"
         if self.tool and self.tool[0] == "bash":
             return "Running"
+        if self.phase == "background":
+            return "Waiting for background commands"
         if self.retrying:
             left = math.ceil(self.retry_until - time.time())
             return f"Retrying in {left}s · {self.retrying}" if left > 0 else f"Retrying now · {self.retrying}"
@@ -982,6 +987,10 @@ class Renderer:
             self.call_state = (self.logc.mark() if self.logc is not None else 0, self.printed, self.last_kind,
                                self.in_reply, self.stream_chars)
             self.spinner.start("thinking")
+        elif kind in ("background_wait", "job_hold"):
+            self.phase = "background"
+            if kind == "job_hold":
+                self.notice(data["note"], "warn")
         elif kind == "retry":
             self.retry(data)
         elif kind == "transport_fallback":
@@ -1013,6 +1022,9 @@ class Renderer:
             self.tool_start(data["name"], data["args"])
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]))
+        elif kind == "goal":
+            self.settle()
+            self.notice(data["note"], "warn" if data["status"] in ("blocked", "paused") else "dim")
         elif kind == "compaction_start":
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
@@ -1138,10 +1150,17 @@ class Renderer:
         first, rest = Text(BRANCH, style="rule") if self.in_turn else self.lead(), self.lead()
         self.c.print(Deferred(lambda: gutter(self.c, first, body, rest)))
 
-    def interrupted(self) -> None:
+    def interrupted(self, *, goal: bool = False, background: bool = False) -> None:
         if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
             self.group.calls[-1]["result"] = STOPPED      # its run reads "Ran …", not "Running …", from here on
         self.settle(finished=False)
+        if goal:
+            self.close_turn(Text("Goal paused · /goal resume to continue", style="warn"))
+            return
+        if background:
+            self.tool, self.tool_file, self.retrying, self.phase = None, None, None, "background"
+            self.notice("Interrupted · background commands continue (/ps to list, /stop ID to stop)")
+            return
         t = Text("Interrupted", style="err")
         t.append(" · tell the model what to do instead", style="dim")
         self.close_turn(t)
@@ -1410,6 +1429,11 @@ class Renderer:
                     "images_before": entry.get("images_before"), "images_after": entry.get("images_after"),
                     "viewed": entry.get("viewed")}
             self.images_viewed(data) if data["viewed"] else self.context_edit(data)
+        elif k == "goal":
+            if entry["status"] in ("paused", "blocked", "budget_limited", "usage_limited") and self.in_turn:
+                self.close_turn(Text(clean(entry["note"]), style="warn"))
+            else:
+                self("goal", entry)
         elif k in ("compaction", "compaction_failed"):
             self.notice(compaction_note(entry), "warn" if entry.get("error") else "dim")
         elif k == "interrupt":
@@ -1464,9 +1488,8 @@ class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
 
-    BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
-               "/mouse"}
-
+    BUSY_OK = {"/ps", "/stop", "/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy",
+               "/quit", "/vim", "/mouse"}
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -1567,6 +1590,13 @@ class Interactive:
         self.status_cmd.trigger()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "background_interrupt":
+            self.stopping = False
+            self._said = ""
+            self.wait_stage(cut=True)
+            self.renderer.interrupted(background=True)
+            self.refresh()
+            return
         if kind == "delivered":
             with self.queue_lock:
                 if self.queued:
@@ -1700,6 +1730,11 @@ class Interactive:
 
     def footer_parts(self) -> tuple[str, float | None, str]:
         head, tail = footer_parts(self.agent)
+        run = self.agent.active_goal
+        if run:
+            tokens = run.snapshot()["tokens_used"]
+            budget = run.state.get("token_budget")
+            head += f" · goal {kfmt(tokens)}" + (f"/{kfmt(budget)}" if budget else "")
         return head, self.context_level(), tail
 
     def status_payload(self) -> dict[str, Any]:
@@ -1730,9 +1765,9 @@ class Interactive:
     def interrupt(self) -> None:
         if self.busy:
             self.stopping = True
-            self.agent.cancel()
-            self.questions.clear()
             self.refresh()
+            self.agent.cancel(keep_background=True)
+            self.questions.clear()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -2037,7 +2072,8 @@ class Interactive:
                 except KeyboardInterrupt:
                     continue
             if self.busy:
-                self.interrupt()
+                self.agent.cancel()              # unlike Esc, quitting also ends the background jobs
+                self.questions.clear()
                 if self.worker:
                     self.worker.join(30)
             self.wait_stage(cut=True)
@@ -2084,7 +2120,22 @@ class Interactive:
         if cmd in ALIASES:
             stripped = ALIASES[cmd] + stripped[len(cmd):]
             cmd = ALIASES[cmd]
-        if stripped.startswith("/") and cmd in COMMANDS:
+        # Do not treat pasted instructions or an expanded macro as authorization.
+        goal = goals.argument(stripped) if cmd else None
+        if goal is not None:
+            goal = self.expand_pastes(goal)
+            try:
+                if goal == "edit" and not self.busy and (saved := self.agent.read_goal()):
+                    self.prefill = "/goal edit " + saved["objective"]
+                    return None
+                response = self.agent.goal_command(goal, self.busy, self.interrupt)
+            except OSError as exc:
+                response = f"/goal failed: {exc}"
+            if response is not None:
+                self.renderer.command(stripped)
+                self.say(response)
+                return None
+        elif stripped.startswith("/") and cmd in COMMANDS:
             self.renderer.command(stripped)
             if self.busy and cmd not in self.BUSY_OK:
                 # it cannot run mid-turn; back in the input, Enter runs it once the model is done
@@ -2101,8 +2152,8 @@ class Interactive:
                 where = f": {exc.filename}" if exc.filename else ""
                 self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
                 return None
-        model_text: str | None = None
-        if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
+        model_text: str | None = stripped if goal is not None else None
+        if model_text is None and re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
             # a command of your own, a skill by name, /init or /review: its text is the message
             model_text = usercommands.expand(self.cwd, stripped, project=self.trusted(), taken=COMMANDS)
         if model_text is None and re.fullmatch(r"/[a-z0-9_-]+", cmd):
@@ -2135,7 +2186,7 @@ class Interactive:
         self.renderer.user(stripped, labels)
         for note in problems:
             self.renderer.info(Text(note, style="warn"))
-        self.start_turn(model_text, images)
+        self.start_turn(model_text, images, goal=goal)
         return None
 
     def shell(self, text: str) -> None:
@@ -2208,7 +2259,8 @@ class Interactive:
             self.renderer.user(text)
             self.start_turn(text)
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *,
+                   goal: str | None = None) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
@@ -2225,11 +2277,11 @@ class Interactive:
             finished = False
             try:
                 message: str | None = text
-                attached = images or []
+                attached, objective = images or [], goal
                 while message:
-                    if not self.send(message, attached):
+                    if not self.send(message, attached, goal=objective):
                         break
-                    attached = []
+                    attached, objective = [], None
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if not leftovers:
@@ -2312,7 +2364,7 @@ class Interactive:
             app.invalidate()
         tui.redraw_questions()                    # a picker open over the log draws it too, as it grows
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, *, goal: str | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         try:
             self.agent.session_config()
@@ -2347,12 +2399,13 @@ class Interactive:
 
         status = ""
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
+                                                on_cancel=stopped, goal=goal)
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
-            self.renderer.interrupted()
+            self.renderer.interrupted(goal=bool(goal) and self.agent.read_goal().get("status") == "paused")
             self.return_pending()
             return False
         except (SessionBusy, SessionChanged) as exc:
@@ -2389,6 +2442,8 @@ class Interactive:
             self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
                                           "you can cut it down (the model's own edits work the same way), /new starts a "
                                           "fresh session, /model can switch to a model with a larger window.", style="err"))
+        elif goal and status.startswith("stopped_"):
+            self.renderer.close_turn(Text(clean(summary), style="warn"))
         elif status not in ("replied", "done"):
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
@@ -2748,6 +2803,8 @@ class Interactive:
         skills = len(session.skills(self.cwd, cfg.get("project_instructions", True) is not False))
         grid.add_row("Extras", f"{servers} MCP server{'s' * (servers != 1)} (/mcp) · "
                                f"{skills} skill{'s' * (skills != 1)} (/skills)")
+        if self.agent.read_goal():
+            grid.add_row("Goal", Text(clean(self.agent.goal_status())))
         grid.add_row("Session", short_path(self.dir))
         self.renderer.info(grid)
 
@@ -2952,6 +3009,8 @@ class Interactive:
                      "dim")
         elif cmd == "/fork":
             self.fork()
+        elif cmd in ("/ps", "/stop"):
+            self.say(self.agent.job_command(cmd, arg))
         elif cmd == "/status":
             self.status()
         elif cmd == "/context":
@@ -3013,6 +3072,7 @@ class Interactive:
             calls = m["model_calls"]
             self.say(f"This session: {calls} model call{'s' * (calls != 1)} · in {m['input_tokens']:,}{cached} · "
                      f"out {m['output_tokens']:,}{cost}")
+            self.say(self.agent.worker_summary())
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":

@@ -97,6 +97,8 @@ sharing.
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
+| `/goal` | inspect, start, edit, pause, resume or clear an [objective](#session-goals) |
+| `/ps`, `/stop` ID | inspect managed jobs or stop one by its displayed ID |
 | `/fast` [on/off/status] | toggle, set or inspect the [Responses tier](config.md#responses-processing-tier) |
 | `/refresh` | [refresh this session's model and compaction settings](config.md#refresh-a-session) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
@@ -134,6 +136,94 @@ A word after `/` that is no command is not sent to the model: Freehand says so a
 
 A turn longer than 30 seconds rings the terminal bell when it ends; set `"notify": "system"` (macOS notification) or
 `"off"` in `~/.freehand/config.json`.
+
+## Session goals
+
+In the terminal or browser, try `/goal Fix the failing tests and run the suite to verify the fix`. A new objective
+starts immediately, with the same permissions as a normal turn. Clear or edit an unfinished goal before replacing it.
+
+- `/goal` or `/goal status` shows the objective, progress, and the latest check or blocker. `/goal help` lists the
+  controls. None of these calls the model.
+- `/goal edit` puts the current objective in the input. Revise it and press Enter to save without starting work.
+- `/goal pause` or Esc stops the current goal. `/goal resume` continues a paused or blocked goal, including after
+  you reopen the session with `freehand -c`. Opening a session or sending an ordinary message never restarts it.
+- `/goal clear` removes the saved goal when idle. It does not roll back files or delete conversation history.
+  New sessions and forks do not inherit the goal.
+
+You can delegate defining completion instead of writing the checks yourself. Type a direct message beginning
+`Create a goal:` (including the colon) or use `/goal --derive` with optional user-set limits:
+
+```text
+Create a goal: Investigate what the migration still needs, implement it and verify affected dependents.
+/goal --derive --steps 80 --tokens 250000 Finish the local recovery tests. Do not provision cloud resources.
+```
+
+These are alternative ways to start one run. Discovery already counts against the same limits. The model can
+investigate, then call `create_goal` once to add concrete criteria to the original request. `/goal` shows both.
+The model cannot replace the request, grant itself permission, set a budget or mark completion before defining
+criteria and providing a reason. Evidence is self-reported, not independently checked. A manual `/goal edit`
+replaces the objective and clears derived criteria without resetting usage. Neither macros, quoted examples,
+ordinary tasks nor headless `-p` workers authorize creation. Start a message with a space to send it literally.
+
+Only while pursuing a goal, the lead has `get_goal` and `update_goal`. A plain reply leaves the goal active and
+starts another turn unless Freehand is waiting for managed jobs. The lead checks evidence against the objective.
+There is no separate reviewer. The lead is instructed to mark a blocker only after the same impasse for three
+consecutive goal turns. Resuming starts a fresh audit. Freehand also pauses on three identical non-actions or
+unchanged failed tool results; successful polling can continue. A terminal refusal or usage limit stops new work.
+The lead must review pending managed results before completion. Completion is saved before the optional final
+report. Interrupting that report does not restart the goal or refund tokens from a billed response, even
+if the response contained no text.
+
+**There is no default goal step, continuation or token cap.** Continuing uses additional model calls. Existing
+session cost and turn limits still apply. Optional budgets can be combined:
+
+```text
+/goal --tokens 50000 --steps 300 Fix the failing tests and verify the fix
+/goal resume --tokens 80000
+/goal resume --steps unlimited
+```
+
+`--tokens` sets a total for this goal across runs, counting uncached input plus output. It is checked between
+model calls, so the last response can exceed it. `--steps` caps lead iterations per start or resume. Omitted
+options retain the previous budgets on resume; `unlimited` explicitly removes a budget. `/goal` shows usage and
+active time, excluding idle time and unrelated turns. With [Persistent](config.md#persistent), resuming the
+same goal reuses its original hosted deadline, even after an independent task received a later one. This also
+applies if you reopen a completed goal with `/goal edit` after compaction. Editing or removing the deadline
+in the transcript, even during a summary, prevents continuation; restore the original to resume.
+
+`/goal` and `get_goal` report uncached input plus output separately for the lead, direct workers, and nested
+workers. Combined usage includes each once. The budget only limits the lead. `/usage` reports session totals.
+Counts use saved metadata on demand, not a live invoice. Only workers in this Freehand home with links back
+to this session count. Resuming a worker does not reassign its parent. Deleted sessions or an incomplete
+chain of parents can make totals incomplete. A new goal starts a new accounting and recovery scope.
+Older experimental goals without a worker scope are not migrated or resumed. Keep the original session and
+use its matching checkout if you need those records.
+
+### Managed jobs and recovery
+
+The model can set `background: true` on Bash in ordinary turns, goals and headless runs. It can continue other
+work immediately. A reply without tool calls waits while jobs are outstanding; a completion or new message wakes
+the model without polling. The model receives output and exit status. Managed jobs have **no default timeout**.
+An explicit `timeout_s` is 1–86,400 seconds. Detached commands launched outside this mechanism are not tracked.
+
+- `/ps` shows live jobs in this client, unreported work and up to five recent Bash exits. `/stop ID` stops one
+  live job. `/goal` shows unreported work for that goal, not the list of live job IDs.
+- In the **terminal**, Esc or Ctrl-C outside a goal leaves managed jobs running. A completion can trigger another
+  model call even if you type nothing. Quitting the terminal requests cleanup of its jobs.
+- **Web Stop** cancels managed jobs. Closing a tab or quitting the desktop app is not Stop: the service can
+  continue working. Pausing or interrupting a **goal** requests cleanup and prevents later job wakeups.
+- Hitting a lead budget stops remaining managed jobs. Step and token budgets are not wall-clock deadlines.
+
+After a restart, uncertain commands are **not** automatically retried, killed by saved PID or reattached. Inspect
+`log/outputs/` in the session directory and check the actual files or external service before repeating work.
+A stopped process may have produced useful results; a successful exit does not verify those results.
+If the output file disappears, Freehand still reports the recorded exit status and marks the output unavailable.
+
+`/goal resume` supplies a compact, request-local summary of the goal's unreported operations. An unrelated question
+won't consume it or restart the goal. Session-only interruptions go to the next ordinary request. A crash before
+the next response is committed can repeat a notice, not execute the command. Edits are validated before adoption.
+A rejected edit restores the last accepted history plus subsequent messages and completed exchanges.
+The usage meter and silence reminders are request-local, not part of the editable history.
 
 ## What the model is given
 

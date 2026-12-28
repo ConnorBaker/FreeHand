@@ -243,6 +243,65 @@ def test_rejected_compaction_restores_history_and_stops_before_paying_again(tmp_
     assert resumed.start() and resumed.items == expected and not resumed.edited_pending
 
 
+def test_rejected_forced_summary_preserves_a_background_result(tmp_path):
+    a, mod = agent(tmp_path, max_turns=3, compaction={"enabled": False})
+    original = copy.deepcopy(a.items)
+    delivered = []
+
+    def respond():
+        if a._compacting:
+            a.tool_bash({"command": "echo finished", "background": True}, 1)
+            with a._inbox_lock:
+                assert a._inbox_lock.wait_for(lambda: a._finished, timeout=5)
+                delivered.append(user(a._finished[0][1]))
+            return {"status": "completed", "output": [say("checkpoint")]}
+        if not delivered:
+            raise mod.ModelError(400, "prompt is too long")
+        assert a.items[-1] == delivered[0]
+        raise mod.ModelError(422, "messages.1.content: invalid type")
+
+    a.call_model = respond
+    assert a.run_turn()[0] == "error"
+    assert len(delivered) == 1 and "finished" in delivered[0]["content"][0]["text"]
+    assert transcript(a.h) == a.items == original + delivered
+
+
+def test_rollback_after_unverified_summary_and_pause_keeps_the_completed_exchange(tmp_path):
+    from test_runtime import edit_transcript
+
+    a, mod = agent(tmp_path, max_turns=8, compaction={"enabled": False, "keep_recent_tokens": 1100})
+    edit = edit_transcript("t['items'].append({'type':'message','role':'user','content':'provisional'})")
+    tool = call("bash", 1, command=edit + "\necho once >> effects; echo evidence")
+
+    def summarize():
+        if a._compacting:
+            return {"status": "completed", "output": [say("summary")]}
+        if a.edited_pending:
+            raise mod.ModelError(400, "prompt is too long")
+        return {"status": "completed", "output": [tool]}
+
+    a.call_model = summarize
+    assert a.submit("check", goal="--steps 2 check")[0] == "stopped_goal_limit"
+    b = mod.Agent(a.h)
+    assert b.start() and b.edited_pending and c.text(b.items[0]["content"]).startswith(c.PREFIX)
+    inputs = []
+
+    def reject_once():
+        inputs.append(b.items.copy())
+        if len(inputs) == 1:
+            raise mod.ModelError(400, "invalid history")
+        return {"status": "completed", "output": [call("update_goal", 2, status="complete"), say("done")]}
+
+    b.call_model = reject_once
+    assert b.submit("/goal resume", goal="resume --steps 3")[0] == "replied"
+    assert len(inputs) == 2 and (tmp_path / "work/effects").read_text().splitlines() == ["once"]
+    for items in [*inputs, transcript(b.h)]:
+        assert items.count(tool) == 1
+        result = items[items.index(tool) + 1]
+        assert result["call_id"] == tool["call_id"] and result["output"].startswith("evidence")
+    assert all(i.get("content") != "provisional" for i in inputs[-1]) and inputs[-1] != inputs[0]
+
+
 def test_rejected_compaction_does_not_promote_a_pending_manual_edit(tmp_path):
     a, mod = agent(tmp_path, max_turns=3)
     accepted = copy.deepcopy(a.items)
@@ -344,21 +403,28 @@ def test_split_keeps_tool_pairs_and_native_reasoning(provider):
     assert "truncated" in summary_input
 
 
-@pytest.mark.parametrize("capped", [False, True])
-def test_split_and_rolling_summary(tmp_path, capped):
+@pytest.mark.parametrize("budget", [None, "cost", "goal"])
+def test_split_and_rolling_summary(tmp_path, budget):
     srv = FakeResponses([[say("updated history")], [say("task checkpoint")]])
     try:
-        a, _ = agent(tmp_path, srv.url, max_cost_usd=0.00001 if capped else None)
+        a, _ = agent(tmp_path, srv.url, max_cost_usd=0.00001 if budget == "cost" else None,
+                     compaction={"keep_recent_tokens": 600})
         a.items = [user(c.PREFIX + "previous checkpoint" + c.SUFFIX), user("old request"),
                    say("old answer"), user("current request"), call("bash", 1, command="cat log"),
                    {"type": "function_call_output", "call_id": "call_bash_1", "output": "a" * 14000},
                    call("bash", 2, command="tail log"),
-                   {"type": "function_call_output", "call_id": "call_bash_2", "output": "b" * 1200}]
-        a.save_transcript()
-        if capped:
+                   {"type": "function_call_output", "call_id": "call_bash_2", "output": "b" * 3200}]
+        a.save_state()
+        if budget:
             original = copy.deepcopy(a.items)
-            assert a.run_turn()[0] == "stopped_max_cost"
-            assert len(srv.requests) == 1 and a.items == original
+            if budget == "goal":
+                assert a.submit("/goal task", goal="--tokens 100 task")[0] == "stopped_goal_budget"
+                assert a.read_goal()["tokens_used"] == 150
+            else:
+                assert a.run_turn()[0] == "stopped_max_cost" and a.items == original
+            assert len(srv.requests) == 1 and not srv.requests[0]["tools"]
+            assert "old answer" in str(srv.requests[0]) and "cat log" not in str(srv.requests[0]["input"])
+            assert transcript(a.h)[:len(original)] == original and not list(a.out_dir.glob("compaction-*.json"))
             return
         assert a.compact_context()
         assert len(srv.requests) == 2

@@ -159,7 +159,7 @@ class Recovery:
             # Include any queued inputs since the last save, not the entire editable history.
             self.batch = {"provider": agent.provider.name, "keys": keys, "delta": agent.items[agent.saved_len:],
                           "start": agent.saved_len}
-            scope = None
+            scope = agent.active_goal.scope if agent.active_goal else None
             for key, call in zip(keys, calls):
                 self.operations[key] = {"id": uuid.uuid4().hex, "call": call["call_id"], "state": "pending",
                                         "tool": call.get("name"), "scope": scope}

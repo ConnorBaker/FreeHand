@@ -10,7 +10,7 @@ from fakes import FakeResponses, call, make_session, meta, say, transcript
 from freehand import cli, connections, control, session, ui
 from freehand.runtime.agent import Agent, SessionBusy, SessionChanged
 from freehand.snapshots import SnapshotConflict
-from test_recovery import start
+from test_recovery import crash, start
 
 
 @pytest.fixture
@@ -67,6 +67,25 @@ def test_busy_rewind_cannot_write_or_restore_files(conversation, monkeypatch):
         app.rewind()
     assert (transcript(h), meta(h), c.messages()) == before
     assert "Cannot rewind" in app.c.file.getvalue()
+
+
+def test_rewind_reconciles_before_cut_without_replaying_or_forgetting_receipt(conversation):
+    writer, server = conversation
+    h = writer.h
+    server.script[1] = [call("bash", 1, command="echo once >> effects; echo private-output; exit 19")]
+    crash(h, "journal")
+    c = control.Controller(h, h.parent / "work")
+    assert c.rewind(1, "conversation")["conversation"]
+    assert len(server.requests) == 2 and meta(h)["model_calls"] == 2
+    receipt = json.loads((h / ".state/recovery.json").read_text())
+    assert not receipt["batch"] and receipt["operations"]["t002_c1"]["exit_code"] == 19
+    a = start(h)
+    assert a.read_goal()["tokens_used"] == 151
+    a.cfg["max_cost_usd"] = None
+    assert a.submit("ordinary")[0] == "replied"
+    assert "private-output" not in str(server.requests[-1]) and "call_bash_1" not in str(transcript(h))
+    assert "t002_c1: exit 19" in start(h).goal_status()
+    assert (h.parent / "work/effects").read_text() == "once\n"
 
 
 def test_rewind_revalidates_after_unlocked_confirmation(conversation, monkeypatch):
@@ -159,6 +178,23 @@ def test_cross_api_switch_keeps_newer_usage_and_history(conversation, monkeypatc
     assert fresh.provider.name == "openai-chat" and fresh.cfg["model"] == "gemini-example"
     assert fresh.submit("over budget")[0] == "stopped_max_cost"
     assert len(server.requests) == 2
+
+
+def test_switch_recovers_native_batch_before_conversion(conversation):
+    writer, server = conversation
+    h = writer.h
+    server.script[1] = [call("bash", 1, command="echo once >> effects; echo proof; exit 19")]
+    crash(h, "journal")
+    target = {"model": "gemini-example", "provider": "openai-chat", "connection_id": "other"}
+    assert connections.move_session(writer, target, ["gateway"])
+    a = start(h)
+    assert a.cfg["connection_id"] == "other" and not a.cfg.get("gateway")
+    a.add_user_context("local note")
+    assert a.provider.name == "openai-chat" and not a.provider.open_calls(a.items)
+    output, = [item for item in a.items if item.get("role") == "tool"]
+    assert "proof" in output["content"] and "exit 19" in output["content"]
+    assert a.read_goal()["tokens_used"] == 151 and "t002_c1: exit 19" in a.goal_status()
+    assert len(server.requests) == 2 and (h.parent / "work/effects").read_text() == "once\n"
 
 
 def history_files(h):

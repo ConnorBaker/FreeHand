@@ -164,6 +164,22 @@ def test_progress_module_parses_on_python_39():
     ast.parse(Path(progress.__file__).read_text(), feature_version=(3, 9))
 
 
+def test_active_goals_use_a_configurable_silence_interval_not_the_number_of_calls():
+    clock = Clock()
+    regular, off = progress.Reminder(clock, interval=300), progress.Reminder(clock, interval=0)
+    for n in range(1, 31):
+        clock.now = n * 10
+        regular.observe("")
+        off.observe("")
+        assert regular.note() == (progress.REMINDER if n == 30 else None)
+        assert off.note() is None
+    clock.now += 299
+    regular.observe("")
+    assert regular.note() is None
+    clock.now += 1
+    assert regular.note() == progress.REMINDER
+
+
 def test_only_current_meter_is_sent_and_new_user_input_stays_last():
     provider = providers.Responses()
     meter = ("[harness] turn 4 | context 10 / 100,000 tokens | total in 1,000 (cached 40) out 35 | "

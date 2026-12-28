@@ -552,14 +552,41 @@ class Responses:
         return [it for it in items if not (isinstance(it, dict) and it.get("type") == "reasoning"
                                            and not it.get("encrypted_content"))]
 
+    def _resume_clock(self, items: list[dict[str, Any]], deadline: dict[str, Any],
+                      submission: dict[str, Any]) -> list[dict[str, Any]]:
+        # A final answer can start a new clock on the next user turn. Rebind the original cutoff
+        # after the intervening task, on the wire only. Keep the resumed task's own clock calls.
+        last = next((i for i in range(len(items) - 1, -1, -1) if items[i].get("type") == "reasoning_deadline"), None)
+        if last is None or items[last] == deadline:
+            return items
+        # Earlier user items can be steers or queued input to the other task. The submitted text
+        # block survives image expansion and shallow copies; a transcript reload can copy it too.
+        first = submission["content"][0]
+        boundary = len(items)
+        for i in range(last + 1, len(items)):
+            item = items[i]
+            if item.get("role") == "user" and item.get("content"):
+                part = item["content"][0]
+                if part is first:
+                    boundary = i
+                    break
+                if part == first:
+                    boundary = i
+        history = [it for it in items[:boundary] if it.get("type") not in self.TIMING]
+        return [*history, deadline, *items[boundary:]]
+
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
         effort = cfg.get("reasoning_effort") or "medium"
-        clock = effort == "persistent" and not (plan or getattr(agent, "_compacting", False))
+        goal = getattr(agent, "active_goal", None)
+        # Neither the summary nor a completed goal's tool-free final report may start another clock.
+        clock = effort == "persistent" and not (plan or getattr(agent, "_compacting", False) or (goal and goal.outcome))
         # ChatGPT sign-in rejects replayed reasoning. Keep it locally but don't request encrypted copies.
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(request_items(agent, self))
                  if (clock or it.get("type") not in self.TIMING) and not (plan and it.get("type") == "reasoning")]
+        if clock and getattr(goal, "resumed", False) and (deadline := goal.state.get("persistent_deadline")):
+            items = self._resume_clock(items, deadline, goal.submission)
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt,
             "input": items, "tools": agent.tools, "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),

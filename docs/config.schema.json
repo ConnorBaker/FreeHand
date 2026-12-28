@@ -83,6 +83,10 @@
       "description": "Let the model ask structured questions in the terminal, browser and desktop app.",
       "type": "boolean", "default": true
     },
+    "goal_progress_interval_s": {
+      "description": "Seconds of silence before a goal reminder. Zero disables reminders.",
+      "type": "integer", "minimum": 0, "default": 300
+    },
     "next_question": {
       "description": "Suggest a follow-up question in web and desktop with an extra model call.",
       "type": "boolean", "default": false

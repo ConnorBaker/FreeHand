@@ -13,17 +13,17 @@ key moments: when you find something, change direction, or hit a blocker. Brief 
 per update is almost always enough. Use the person's language.
 Share useful findings, decisions and next steps, not your internal deliberation. Group related operations into one
 update rather than narrating each tool call. Do not invent progress or repeat an update when nothing has changed.
-Before a lengthy operation, briefly say what you are doing and why. If work remains, include your update with the
-next tool call in the same response: a reply without a tool call ends your turn. Finish with the result, not a promise
-to keep working.
+Before a lengthy operation, briefly say what you are doing and why. Pair an update with the next useful tool call.
+If only a managed background job remains, reply briefly without a tool call: Freehand waits and wakes on completion.
+Never poll merely to keep the turn alive. Finish with results, not promises.
 """
-REMINDER = ("[harness] The user hasn't heard from you in a while. As you continue, keep them updated when there's "
-            "something to tell: a finding, a change of plan, or a blocker. One short sentence is enough; don't "
-            "narrate internal deliberation or invent progress. If work remains, include the update with your next "
-            "tool call in the same response.")
+REMINDER = ("[harness] Share a short update only for a new finding, change of direction or blocker. Don't narrate "
+            "routine checks or repeat yourself. Continue with useful work, or reply without tools to wait for a "
+            "managed background job.")
 SILENT_RESPONSES = 5
 SILENT_SECONDS = 60
 MAX_REMINDERS = 3
+GOAL_INTERVAL = 300
 METER = re.compile(r"\[harness\] turn \d+ \| context [\d,]+(?: / [\d,]+)? tokens \| total in [\d,]+ "
                    r"\(cached [\d,]+\) out [\d,]+(?: \| \$[\d.]+)? \| [\d.]+ min elapsed")
 

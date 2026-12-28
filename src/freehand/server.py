@@ -45,7 +45,7 @@ from freehand import (__version__, attachments, connections, export, mcp, modeli
                       snapshots, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, osutil, providers
+from freehand.runtime import auth, goals, osutil, providers
 from freehand.runtime.agent import Resume, plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -82,8 +82,9 @@ FILES_MAX = 20000              # files looked through for an @ mention
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
+SESSION_COMMANDS = ("goal", "ps", "stop")
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
-                 "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir")
+                 "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir", *SESSION_COMMANDS)
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"),
             **dict.fromkeys(session.CONVERSATION_DEFAULTS, (None, False, True))}
@@ -1022,12 +1023,14 @@ class Hub:
         return [shown for shown, _ in hits[:30]]
 
     def commands(self, cwd: Path | None, c: Controller | None) -> list[dict[str, str]]:
-        """The slash commands that are messages (usercommands.py), for the page's `/` menu: the project's own only
+        """Server-side commands for the page's `/` menu: the project's own only
         where the session (or, before there is one, the folder) is trusted, as for its skills."""
         project = (c.agent.cfg.get("project_instructions", True) is not False if c
                    else cwd is not None and session.trust(cwd) is True)
-        return [{k: cmd[k] for k in ("name", "description", "kind")}
-                for cmd in usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS)]
+        commands = usercommands.available(c.cwd if c else cwd or auth.home(), project, PAGE_COMMANDS)
+        for name in SESSION_COMMANDS:
+            commands.append({"name": name, "description": ui.COMMANDS["/" + name], "kind": "builtin"})
+        return [{k: cmd[k] for k in ("name", "description", "kind")} for cmd in commands]
 
     def expand(self, c: Controller, text: str) -> str:
         """A message that starts with the name of a command (`/review this`): the text it stands for. Anything else
@@ -1664,8 +1667,20 @@ class Handler(BaseHTTPRequestHandler):
                 mode = data.get("mode", "steer")
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
-                return {"result": c.send(hub.expand(c, str(data.get("text") or "")),
-                                         images[:IMAGES_MAX], mode=mode)}
+                text = str(data.get("text") or "")
+                if not data.get("literal") and (job := re.fullmatch(r"(/ps|/stop)(?:\s+(.*))?", text, re.S)):
+                    return {"result": "notice", "note": c.agent.job_command(job[1], (job[2] or "").strip())}
+                goal = goals.argument(text) if not data.get("literal") else None
+                if goal is not None:
+                    if goal == "edit" and not c.busy and (saved := c.agent.read_goal()):
+                        return {"result": "edit_goal", "objective": saved["objective"]}
+                    response = c.agent.goal_command(goal, c.busy, c.interrupt)
+                    if response is not None:
+                        return {"result": "notice", "note": response}
+                else:
+                    text = hub.expand(c, text)
+                return {"result": c.send(text, images[:IMAGES_MAX], mode=mode, goal=goal,
+                                         submission=data.get("submission"))}
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

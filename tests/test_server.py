@@ -178,7 +178,9 @@ def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client
         assert status == 200
         sid, seen = made["id"], []
         client.events(sid, seen)
-        assert client.request(f"/api/sessions/{sid}/message", {"text": "make a file"}) == (200, {"result": "started"})
+        submission = "01234567-89ab-cdef-0123-456789abcdef"
+        message = {"text": "make a file", "submission": submission}
+        assert client.request(f"/api/sessions/{sid}/message", message) == (200, {"result": "started"})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn to end")
     finally:
         srv.close()
@@ -193,6 +195,8 @@ def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client
     assert (tmp_path / "made.txt").read_text() == "hi\n"
     first = srv.requests[0]["input"][0]["content"][0]["text"]
     assert first.startswith("<context>\n<environment>") and first.endswith("make a file")
+    assert seen[1]["submission"] == submission and submission not in str(srv.requests)
+    assert submission not in str(list(export.journal(session.sessions_dir() / sid)))
 
     status, data = client.request(f"/api/sessions/{sid}")
     assert [e["type"] for e in data["history"]] == ["user", "tool", "assistant", "changes"]

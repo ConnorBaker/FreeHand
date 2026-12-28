@@ -1041,6 +1041,27 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
     ]
 
 
+def test_persistent_clock_is_for_work_not_goal_reports_or_summaries():
+    from test_provider_conformance import _dummy_agent
+
+    provider = providers.Responses()
+    user = provider.user([{"type": "input_text", "text": "Verify"}])
+    history = [user, *({"type": kind} for kind in provider.TIMING)]
+    agent = _dummy_agent("gpt-6.3-astra", items=history.copy(), effort="persistent")
+    agent.cfg["reasoning_summary"] = "auto"
+    agent.active_goal = SimpleNamespace(outcome=None)
+    task = provider.body(agent, False)
+    assert task["input"] == history and task["tools"] == [*agent.tools, {"type": "clock"}]
+    assert task["reasoning"] == {"experimental": {"persistent": {"deadline": "24h"}}, "summary": "auto"}
+    agent.tools = []
+    for compacting, outcome in [(True, None), (False, ("complete", "verified"))]:
+        agent._compacting = compacting
+        agent.active_goal.outcome = outcome
+        body = provider.body(agent, False)
+        assert body["tools"] == [] and "reasoning" not in body and body["input"] == [user]
+    assert agent.items == history
+
+
 @pytest.mark.parametrize("saved,flags,expected", [
     ("none", ["check"], "none"),
     ("medium", ["check"], "high"),

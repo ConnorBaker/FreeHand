@@ -156,6 +156,36 @@ def test_opening_incomplete_history_is_read_only_and_a_stale_reader_reloads(tmp_
         server.close()
 
 
+def test_stale_counters_restore_usage_once_without_charging_output_numbers(tmp_path):
+    server = FakeResponses([[say("warm")], [call("bash", 1, command="echo saved")],
+                            [call("bash", 2, command="echo later")]])
+    try:
+        runtime = load_runtime(h := make_session(tmp_path, server.url, max_turns=1))
+        first = runtime.Agent(h)
+        first.start()
+        first.submit("warm")
+        counters = first.state_dir / "meta.json"
+        stale = counters.read_bytes()
+        first.submit("start", goal="test")
+        goal = first.read_goal()
+        first.save_goal(dict(goal, status="active", tokens_used=0, steps=0))
+        counters.write_bytes(stale)
+        (first.out_dir / "t999_c1.txt").write_text("keep")
+        current = runtime.Agent(h)
+        current.start()
+        assert current.meta["turn"] == 2 and current.meta["model_calls"] == 2
+        assert current.read_goal()["tokens_used"] == 151
+        current.submit("continue", goal="resume")
+        assert (first.out_dir / "t999_c1.txt").read_text() == "keep"
+        assert "later" in (first.out_dir / "t1000_c1.txt").read_text()
+        assert current.read_goal()["steps"] == 2 and current.read_goal()["tokens_used"] == 303
+        assert meta(h)["model_calls"] == 3 and meta(h)["input_tokens"] == 3003
+        with pytest.raises(FileExistsError):
+            current.tool_bash({"command": "echo overwrite"}, 1)
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("damage", ["shorten", "append_older", "torn_then_valid"])
 def test_older_journal_cannot_undo_usage_or_restore_unknown_cost(tmp_path, damage):
     server = FakeResponses([[say("one")], [say("two")], [say("unexpected")]])
@@ -204,6 +234,24 @@ def test_missing_usage_snapshot_is_a_gap_even_within_the_same_turn(tmp_path):
     assert not cost_known({"turn": 1, "kind": "cache_keepalive", "ok": True})
     assert not cost_known({"turn": 1, "kind": "model_call"})
     assert not cost_known([])
+
+
+def test_torn_record_keeps_later_receipts_but_blocks_capped_spending(tmp_path):
+    from freehand.runtime.agent import Agent
+
+    h = make_session(tmp_path, "http://127.0.0.1:1", max_cost_usd=1)
+    a = Agent(h)
+    a.start()
+    a.save_meta()
+    (h / "log/journal.jsonl").write_bytes(b'{"torn":\n')
+    a.meta.update(turn=2, model_calls=2, cost_usd=0.25)
+    a.journal("model_call", usage_checkpoint=a._usage_checkpoint())
+    a.journal("tool_result", tool="bash", exit_code=7, output="t002_c1.txt")
+    b = Agent(h)
+    b.start()
+    assert b.meta["model_calls"] == 2 and b.meta["cost_usd"] == 0.25 and not b.meta["cost_known"]
+    assert "t002_c1: exit 7" in b.job_command("/ps", "")
+    assert b.submit("continue")[0] == "stopped_max_cost"
 
 
 def test_fork_keeps_journal_and_billed_metadata_in_one_snapshot(tmp_path, monkeypatch):

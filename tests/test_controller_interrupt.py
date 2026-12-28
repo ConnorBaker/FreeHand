@@ -6,6 +6,8 @@ import pytest
 
 from fakes import FakeResponses, call, say
 from freehand import control, export, session
+from freehand.runtime.agent import Agent
+from repl_driver import wait_until
 
 
 @pytest.fixture
@@ -25,6 +27,27 @@ def setup(tmp_path):
 
 
 GATE = "touch active; until test -e release; do sleep .03; done; touch completed; echo success"
+
+
+def test_stop_keeps_a_provisional_transcript_edit(tmp_path, setup):
+    c, server = setup
+    replacement = [{"role": "user", "type": "message", "content": [{"type": "input_text", "text": "edited prefix"}]}]
+    (tmp_path / "replacement").write_text(json.dumps(replacement))
+    cmd = f'cp replacement "$FREEHAND_SESSION/transcript.json"; {GATE}'
+    server.script = [[call("bash", 1, command=cmd, timeout_s=10)],
+                     [say("done"), call("update_goal", 2, status="complete")]]
+    c.send("test", goal="check edits")
+    wait_until(lambda: (tmp_path / "active").exists(), what="command")
+    c.interrupt()
+    c.worker.join(8)
+    assert not c.busy and len(server.requests) == 1 and c.agent.read_goal()["status"] == "paused"
+    assert not (tmp_path / "completed").exists()
+    b = Agent(c.dir)
+    b.start()
+    assert b.edited_pending and b.items[0] == replacement[0]
+    assert "edited prefix" not in (b.state_dir / "transcript.last_good.json").read_text()
+    b.submit("/goal resume", goal="resume")
+    assert "edited prefix" in str(server.requests[1]["input"])
 
 
 def test_stop_at_turn_end_returns_steering_and_deferred_input_once(setup, monkeypatch):

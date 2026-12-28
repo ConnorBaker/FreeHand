@@ -239,6 +239,40 @@ def test_empty_reply_keeps_its_reasoning_when_the_api_reports_removed_input(tmp_
         server.close()
 
 
+@pytest.mark.parametrize("change", [False, True], ids=["resume", "edited-cutoff"])
+def test_goal_resume_keeps_deadline_across_retry_and_tool_free_report(tmp_path, monkeypatch, change):
+    server = FakeResponses([[DEADLINE, call("get_goal", 1)],
+                            [call("update_goal", 2, status="complete", reason="verified")], [say("done")]])
+    try:
+        h, mod = native(tmp_path, monkeypatch, server.url)
+        a = mod.Agent(h)
+        a.start()
+        assert a.submit("verify", goal="--steps 1 verify")[0] == "stopped_goal_limit"
+        if change:
+            (h / "transcript.json").write_text(json.dumps([i for i in transcript(h) if i != DEADLINE]))
+        a = mod.Agent(h)
+        a.start()
+        send, attempts = a.provider.send, []
+
+        def transient(agent, token, kind):
+            attempts.append(a.provider.body(agent, False))
+            if len(attempts) == 1:
+                raise mod._providers.HTTPStatusError(429, "busy", 0)
+            return send(agent, token, kind)
+
+        monkeypatch.setattr(a.provider, "send", transient)
+        status, text = a.submit("/goal resume", goal="resume --steps 3")
+        if change:
+            assert status == "error" and "deadline" in text and not attempts
+            return
+        assert (status, text) == ("replied", "done") and a.read_goal()["status"] == "complete"
+        assert len(attempts) == 3 and attempts[0] == attempts[1] and attempts[1]["input"].count(DEADLINE) == 1
+        assert attempts[-1]["tools"] == [] and "reasoning" not in attempts[-1]
+        assert a.meta["model_calls"] == 3 and a.read_goal()["steps"] == 3
+    finally:
+        server.close()
+
+
 SECOND = {**DEADLINE, "id": "rd_2", "deadline": "2026-12-09T14:00:00Z"}
 
 
@@ -272,5 +306,205 @@ def test_retry_uses_only_the_failed_tasks_deadline(tmp_path, monkeypatch, case):
         assert len(server.requests) == 2 and server.requests[1]["input"].count(DEADLINE) == 1
         if case != "new-task":
             assert (tmp_path / "work" / "ran").read_text().splitlines() == ["once"]
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def interleaved(tmp_path, monkeypatch):
+    other = {**TIMING[1], "id": "ctr_2", "current_time": "2026-12-08T14:00:00Z"}
+    server = FakeResponses([[DEADLINE, call("get_goal", 1)],
+                            [SECOND, other, {**say("Unrelated answer"), "phase": "final_answer"}]])
+    try:
+        h, mod = native(tmp_path, monkeypatch, server.url)
+        a = mod.Agent(h)
+        a.start()
+        assert a.submit("Check", goal="--steps 1 Check")[0] == "stopped_goal_limit"
+        assert a.submit("Independent question") == ("replied", "Unrelated answer")
+        assert a.read_goal()["persistent_deadline"] == DEADLINE
+        yield a, mod, server
+    finally:
+        server.close()
+
+
+def timing(body):
+    return [item for item in body["input"] if item["type"] in providers.Responses.TIMING]
+
+
+@pytest.mark.parametrize("case", ["idle", "restart", "edited-text"])
+def test_interleaved_goal_replays_only_its_own_clock(interleaved, case):
+    a, mod, server = interleaved
+    server.script.extend([[*TIMING[2:], call("get_goal", 2)],
+                          [call("update_goal", 3, status="complete", reason="verified")], [say("done")]])
+    if case == "edited-text":
+        items = transcript(a.h)
+        items.append(a.provider.user([{"type": "input_text", "text": "extra context"}]))
+        (a.h / "transcript.json").write_text(json.dumps(items))
+    if case != "idle":
+        a = mod.Agent(a.h)
+        a.start()
+    assert a.submit("/goal resume", goal="resume --steps 3") == ("replied", "done")
+    work, continuation, report = server.requests[2:]
+    assert timing(work) == [DEADLINE] and timing(continuation) == [DEADLINE, *TIMING[2:]]
+    assert work["tools"][-1] == continuation["tools"][-1] == {"type": "clock"}
+    assert not report["tools"] and "reasoning" not in report and not timing(report)
+    history = work["input"]
+    final = next(item for item in history if item.get("phase") == "final_answer")
+    assert final["content"][0]["text"] == "Unrelated answer" and history.index(DEADLINE) > history.index(final)
+    assert "Independent question" in str(history) and "call_get_goal_1" in str(history)
+    if case == "edited-text":
+        assert "extra context" in str(history)
+    assert a.read_goal()["status"] == "complete" and a.read_goal()["persistent_deadline"] == DEADLINE
+    assert [item for item in transcript(a.h) if item["type"] == "reasoning_deadline"] == [DEADLINE, SECOND]
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_interleaved_goal_survives_summary_and_another_restart(interleaved, paused):
+    a, mod, server = interleaved
+    a.add_user_context("long prefix" + "x" * 22000)
+    a.add_user_context("tail" + "x" * 1500)
+    a.cfg["compaction"] = {"enabled": True, "threshold_tokens": 1500, "keep_recent_tokens": 150}
+    server.script.extend([[say("summary")], [call("get_goal", 2)],
+                          [call("update_goal", 3, status="complete")], [say("done")]])
+    if paused:
+        assert a.compact_context(force=True)
+        a = mod.Agent(a.h)
+        a.start()
+    assert a.submit("/goal resume", goal="resume --steps 1")[0] == "stopped_goal_limit"
+    b = mod.Agent(a.h)
+    b.start()
+    assert b.submit("/goal resume", goal="resume --steps 2") == ("replied", "done")
+    assert list(map(timing, server.requests[2:])) == [[], [DEADLINE], [DEADLINE], []]
+    assert b.read_goal()["persistent_deadline"] == DEADLINE
+
+
+@pytest.mark.parametrize("case", ["deleted", "changed", "forged", "changed-other"])
+def test_interleaved_goal_rejects_changed_deadlines(interleaved, case):
+    a, mod, server = interleaved
+    items = transcript(a.h)
+    if case == "deleted":
+        items.remove(DEADLINE)
+    elif case == "forged":
+        items.append({**SECOND, "id": "rd_forged"})
+    else:
+        original = SECOND if case == "changed-other" else DEADLINE
+        items[items.index(original)]["deadline"] = "2026-12-11T14:00:00Z"
+    (a.h / "transcript.json").write_text(json.dumps(items))
+    a = mod.Agent(a.h)
+    a.start()
+    status, why = a.submit("/goal resume", goal="resume --steps 3")
+    assert status == "error" and "deadline" in why and len(server.requests) == 2
+    assert a.read_goal()["persistent_deadline"] == DEADLINE
+
+
+@pytest.mark.parametrize("case", ["refusal", "expired", "changed"])
+def test_interleaved_goal_cannot_restart_or_extend_its_clock(interleaved, monkeypatch, case):
+    a, _, server = interleaved
+    if case == "expired":
+        import fakes
+        error = {"code": "reasoning_deadline_exceeded", "message": "Deadline exceeded"}
+        event = {"type": "response.failed", "response": {"status": "failed", "error": error}}
+        monkeypatch.setattr(fakes, "stream_events", lambda resp: [event])
+    refusal = [{"type": "refusal"}] if case == "refusal" else []
+    server.script.append([SECOND, *refusal, call("update_goal", 3, status="complete")])
+    a._sleep = lambda *args: pytest.fail("must not retry")
+    status, why = a.submit("/goal resume", goal="resume --steps 3")
+    assert len(server.requests) == 3 and timing(server.requests[-1]) == [DEADLINE]
+    if case == "refusal":
+        assert status == "stopped_refusal" and a.read_goal()["status"] == "blocked"
+    else:
+        assert status == "error" and case in why and a.read_goal()["status"] == "paused"
+    assert a.meta["tool_calls"] == 1 and a.read_goal()["persistent_deadline"] == DEADLINE
+
+
+def test_edit_during_compaction_cannot_drop_goal_cutoff_before_dispatch(interleaved):
+    a, _, server = interleaved
+    a.add_user_context("old" + "x" * 22000)
+    a.add_user_context("recent" + "x" * 1500)
+    a.cfg["compaction"] = {"enabled": True, "threshold_tokens": 1500, "keep_recent_tokens": 150}
+
+    def edit(body):
+        assert not body["tools"]
+        items = [item for item in transcript(a.h) if item != DEADLINE]
+        (a.h / "transcript.json").write_text(json.dumps(items))
+        return [say("summary")]
+
+    server.script.extend([edit, [say("must not send")]])
+    status, why = a.submit("/goal resume", goal="resume --steps 2")
+    assert len(server.requests) == 3 and status == "error" and "deadline" in why
+    assert a.meta["transcript_edits"] == 1 and a.read_goal()["persistent_deadline"] == DEADLINE
+
+
+def test_resume_clock_follows_the_unrelated_task_including_its_queued_input(tmp_path, monkeypatch):
+    def queue(body):
+        a.queue_message("follow up")
+        return [SECOND, call("bash", 2, command="true")]
+
+    other = {**say("other final"), "phase": "final_answer"}
+    server = FakeResponses([[DEADLINE, call("get_goal", 1)], queue, [*TIMING[2:], other],
+                            [TIMING[1], call("get_goal", 3)], [call("update_goal", 4, status="complete")],
+                            [say("verified")]])
+    try:
+        h, mod = native(tmp_path, monkeypatch, server.url)
+        a = mod.Agent(h)
+        a.start()
+        assert a.submit("Check", goal="--steps 1 Check")[0] == "stopped_goal_limit"
+        assert a.submit("Other") == ("replied", "other final")
+        a = mod.Agent(h)
+        a.start()
+        assert a.submit("/goal resume", goal="resume --steps 3") == ("replied", "verified")
+        work, more, report = server.requests[3:]
+        assert timing(work) == [DEADLINE] and timing(more) == TIMING[:2] and not timing(report)
+        for body in (work, more):
+            history = body["input"]
+            pos = history.index(DEADLINE)
+            assert "follow up" in str(history[:pos]) and "other final" in str(history[:pos])
+            assert "/goal resume" in str(history[pos + 1:])
+    finally:
+        server.close()
+
+
+def test_split_summary_replays_the_resumed_clock_before_retained_goal_work(interleaved):
+    a, _, server = interleaved
+    a.add_user_context("long prefix" + "x" * 22000)
+
+    def work(body):
+        a.cfg["compaction"] = {"enabled": True, "threshold_tokens": 500, "keep_recent_tokens": 20}
+        return [call("get_goal", 2), *TIMING[1:]]
+
+    server.script.extend([work, [say("history")], [say("prefix")],
+                          [call("update_goal", 3, status="complete"), say("verified")]])
+    assert a.submit("/goal resume", goal="resume --steps 3") == ("replied", "verified")
+    first, history, prefix, continuation = server.requests[2:]
+    assert timing(first) == [DEADLINE] and not history["tools"] and not prefix["tools"]
+    items = continuation["input"]
+    assert "/goal resume" not in str(items)
+    assert timing(continuation) == TIMING
+    assert items.index(DEADLINE) < next(i for i, item in enumerate(items) if item.get("name") == "get_goal")
+
+
+def test_editing_completed_goal_keeps_its_clock_through_an_accepted_summary(tmp_path, monkeypatch):
+    def done(n):
+        return call("update_goal", n, status="complete", reason="verified")
+
+    third = {**SECOND, "id": "rd_3", "deadline": "2026-12-10T14:00:00Z"}
+    server = FakeResponses([[DEADLINE, done(1)], [say("report")], [SECOND, say("other")], [say("summary")],
+                            [third, say("accepted")], [done(2)], [say("revised")]])
+    try:
+        h, mod = native(tmp_path, monkeypatch, server.url, compaction={"enabled": False, "keep_recent_tokens": 150})
+        a = mod.Agent(h)
+        a.start()
+        assert a.submit("check", goal="check") == ("replied", "report")
+        assert a.submit("independent task") == ("replied", "other")
+        a.add_user_context("old" + "x" * 22000)
+        a.add_user_context("recent" + "x" * 1500)
+        assert a.compact_context(force=True)
+        assert a.submit("accept summary") == ("replied", "accepted")
+        a = mod.Agent(h)
+        a.start()
+        assert a.read_goal()["status"] == "complete" and not a.edited_pending
+        a.goal_command("edit review", False, a.cancel)
+        assert a.submit("/goal resume", goal="resume --steps 2") == ("replied", "revised")
+        assert timing(server.requests[-2]) == [DEADLINE] and not timing(server.requests[-1])
     finally:
         server.close()
