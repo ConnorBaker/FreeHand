@@ -1,5 +1,6 @@
 {
   "model": "gpt-6.3-astra",
+  "retry_unconfirmed_websocket": true,
   "model_options": {
     "gpt-6.3-astra": {
       "reasoning_effort": "max",

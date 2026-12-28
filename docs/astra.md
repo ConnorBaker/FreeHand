@@ -38,6 +38,12 @@ on provider, endpoint, authentication, key variable and gateway keeps its name, 
 options. The installer extends an existing saved list but leaves automatic discovery alone. It stops on
 ambiguous matches or a conflicting connection ID rather than changing where credentials are sent.
 
+The installer sets `retry_unconfirmed_websocket` to `true` on install and upgrade. If a WebSocket drops
+before the service confirms a request, Freehand uses the [normal stream retries](config.md#retries-and-recovery)
+without stopping background jobs. **The service may charge for both attempts.** Sessions with a spending cap
+still stop. For an existing session, set the key in its own `config.json` between runs; `/refresh` does not
+update retry settings.
+
 The installer sets `theme` to `dark`, replacing a previous theme. It copies the global instructions to
 `AGENTS.md` and four roles to `agents/` in that home. These files are replaced, not concatenated.
 Roles are instructions for headless sessions, not permission boundaries.
