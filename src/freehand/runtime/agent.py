@@ -864,6 +864,8 @@ class Agent:
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
         self.neutral_stop = False
+        self._admission: _workers.Admission | None = None
+        self.invocation_id: str | None = None
         self._journal_lock = threading.Lock()
         self._cleanup = threading.Condition()
         self._stopping: dict[subprocess.Popen, bool | None] = {}
@@ -949,6 +951,13 @@ class Agent:
 
     def _check_cancel(self) -> None:
         if self._cancel.is_set():
+            raise Cancelled()
+
+    def _check_admission(self) -> None:
+        self._check_cancel()
+        # Check at dispatch boundaries, not per stream token or while an admitted shell is draining.
+        if self._admission and self._admission.closed():
+            self.neutral_stop = True
             raise Cancelled()
 
     def _sleep(self, seconds: float) -> None:
@@ -1660,11 +1669,20 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
+    def _close_admission(self) -> None:
+        # A terminal decision can arrive during a foreground command's cache refresh. Don't let
+        # a linked worker dispatch new work while we wait for the command's exit receipt.
+        with self._cancel_lock:
+            if self._admission:
+                self._admission.close()
+
     def check_provider_error(self, exc: _providers.HTTPStatusError | StreamFailure) -> ModelError:
         if isinstance(exc, StreamFailure):
             err = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.code)
         else:
             err = ModelError(exc.status, exc.body)
+        if err.terminal:
+            self._close_admission()
         self._check_cancel()
         if err.terminal:
             raise err from None
@@ -1782,7 +1800,7 @@ class Agent:
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
-        self._check_cancel()
+        self._check_admission()
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
 
     def _outcome(self, ok: bool, *, failure: BaseException | None = None, **fields: Any) -> None:
@@ -1870,6 +1888,7 @@ class Agent:
         m["cached_tokens"] += cached
         m["cache_write_tokens"] = m.get("cache_write_tokens", 0) + written
         m["output_tokens"] += out
+        _workers.account(m, inp - cached + out)
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
         if keepalive:
@@ -2076,6 +2095,13 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        env.pop(_workers.INVOCATION_ENV, None)
+        if self.invocation_id:
+            env[_workers.INVOCATION_ENV] = self.invocation_id
+        env.pop(_workers.OPERATION_ENV, None)
+        env.pop(_workers.ADMISSION_ENV, None)
+        if op := self.recovery.operations.get(outfile.stem):
+            env[_workers.OPERATION_ENV] = op["id"]
         env.pop(_workers.GOAL_ENV, None)  # a worker must not pass its parent's scope to a further subprocess
         if self.active_goal and (scope := self.active_goal.state.get("worker_scope")):
             env[_workers.GOAL_ENV] = scope
@@ -2097,7 +2123,9 @@ class Agent:
                                  background=background, timeout=timeout, header=f.tell())
             env = _osutil.bash_env(env)
             with self._cancel_lock:
-                self._check_cancel()
+                self._check_admission()
+                if self._admission and op:
+                    self._admission.export(env, op["id"])
                 # Only clean up a command file created for this launch, never an inherited path.
                 script_key = _osutil.COMMAND_ENV + "_FILE"
                 env.pop(script_key, None)
@@ -2308,7 +2336,7 @@ class Agent:
             try:
                 token, _ = self.credentials()
                 if token:
-                    self._check_cancel()
+                    self._check_admission()
                     response = refresh(self, token, wire, tracker)
             except Exception as exc:  # noqa: BLE001 -- don't log provider error bodies or fail the command
                 status = getattr(exc, "status_code", None)
@@ -2698,10 +2726,12 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         self.turn_start_meta = self.meta.copy()
         self.run_cost_known = True  # A previous charge can be unknown without obscuring this invocation.
+        _workers.begin(self.h, self.meta, interactive)
         # Establish a trusted usage baseline even if the first call dies before the end of its batch.
         self.save_meta()
         self.turn_start_meta["journal_position"] = self.meta["journal_position"]
         start_turn = self.meta["turn"]
+        self._admission = _workers.Admission(self.h, self.meta)
         self._http_evidence = None
         waiting = False
         if unaccepted is None:
@@ -2734,6 +2764,10 @@ class Agent:
             self._finish_jobs()
 
     def _finish_jobs(self) -> None:
+        # Close admission before waiting. A nested worker does not own the caller's permit and
+        # cannot give itself extra time. Keep live handles available to /ps and /stop until joined.
+        self._close_admission()
+        self._admission = None
         with self._inbox_lock:
             if not self._background:
                 return
@@ -2807,7 +2841,7 @@ class Agent:
                 with self._inbox_lock:
                     self._inbox_lock.wait_for(lambda: self._finished or self._inbox or self._cancel.is_set())
                 waiting = False
-            self._check_cancel()
+            self._check_admission()
             self.load_transcript_if_edited()
             if deadline and not self._clock_intact(deadline):
                 return "error", DEADLINE_CHANGED
@@ -3061,7 +3095,7 @@ class Agent:
             outcomes: list[tuple[str, str]] = []
             reporting = bool(goal and goal.outcome)
             for k, call in enumerate(calls, 1):
-                self._check_cancel()
+                self._check_admission()
                 path = self.out_path(k)
                 key, name = path.stem, call.get("name")
                 try:

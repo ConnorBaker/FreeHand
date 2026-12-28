@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -45,7 +46,7 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
-                      session, style, tui, updates, usercommands)
+                      session, style, supervision, tui, updates, usercommands)
 from freehand.runtime import auth, compaction, goals, osutil, providers
 from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, SessionChanged, base_model,
                                     catalog_pricing, image_part, plan_signs)
@@ -3988,10 +3989,13 @@ def _headless_finish(snaps: Snapshots, commit: str | None) -> None:
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None, refresh_config: bool = False) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, refresh_config: bool = False,
+                 invocation: supervision.Invocation | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
+    agent.surface = "headless"
+    agent.invocation_id = invocation.id if invocation else None
     agent.log_to_stderr = False
     # Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
     try:
@@ -4003,27 +4007,72 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
                      Renderer(console, workdir=workdir,
                               theme=session.load_settings().get("theme")))
+
     agent.observer = renderer
+    identity = {"invocation": invocation.id} if invocation else {}
     if json_out is not None:
-        renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
-                       "version": __version__, "resumed": message is not None})
-    tidied: list[bool] = []
+        renderer.emit({"type": "session", **identity, "schema": JSON_SCHEMA, "id": session_dir.name,
+                       "path": str(session_dir), "version": __version__, "resumed": message is not None})
+
+    def result(status: str, summary: str | None, *, error_code: str | None = None) -> None:
+        # Read the invocation baseline from this worker, not the latest session file: another turn can
+        # already have the lock. A startup failure may have neither a baseline nor any usage.
+        before = getattr(agent, "turn_start_meta", None)
+        fields: dict[str, Any] = {}
+        run_usage = None
+        if error_code is not None:
+            fields["error_code"] = error_code
+        elif before is not None:
+            usage = {k: agent.meta.get(k) for k in supervision.COUNTERS}
+            run_usage = {k: (value or 0) - (before.get(k) or 0) for k, value in usage.items()}
+            # A resumed run can have a known cost even if the session total is only a subtotal.
+            cost, baseline = agent.meta.get("cost_usd"), before.get("cost_usd")
+            if not agent.run_cost_known:
+                run_usage.update(cost_usd=None, cost_known=False)
+            elif supervision.valid_cost(cost) and supervision.valid_cost(baseline):
+                run_usage["cost_usd"] = round(cost - baseline, 6)
+            if agent.meta.get("cost_known", True):
+                usage["cost_usd"] = cost
+            else:
+                usage.update(cost_usd=None, cost_known=False)
+            fields.update(model=agent.cfg.get("model"), usage=usage, run_usage=run_usage)
+        if invocation:
+            invocation.result(status, run_usage)
+        if json_out is not None:
+            renderer.emit({"type": "result", **identity, "status": status, "summary": summary,
+                           "session": str(session_dir), **fields})
 
     def startup_error(problem: str, code: str) -> tuple[int, str]:
         console.print(Text(problem), soft_wrap=True)
-        if json_out is not None:
-            renderer.emit({"type": "result", "status": "error", "summary": problem, "session": str(session_dir),
-                           "error_code": code})
+        result("error", problem, error_code=code)
         return 2, ""
+
+    signals: list[int] = []
+    previous = {}
+    wake = threading.Event()
+
+    def request_stop(sig, frame):
+        # Python handlers can interrupt Popen or code holding the agent's locks. Do cleanup off the signal stack.
+        if not signals:
+            signals.append(sig)
+            wake.set()
+
+    def cancel() -> None:
+        wake.wait()
+        if signals:
+            agent.cancel()
+
+    def reason() -> str:
+        return f"interrupted by {signal.Signals(signals[0]).name}" if signals else "interrupted by the user"
 
     def stopped() -> None:
         # For a message, submit() runs this while it holds the session lock, so the save cannot land in a turn
         # another process started on this session after the lock was let go.
-        tidied.append(True)
         renderer.settle(finished=False)
         renderer.close_line()
+        agent.neutral_stop = True
         agent.interrupted()
-        agent.finish("interrupted", "interrupted by the user")
+        agent.finish("interrupted", reason())
 
     @contextlib.contextmanager
     def checkpoint(text: str, at: int):
@@ -4037,10 +4086,21 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         finally:
             _headless_finish(snaps, commit)
 
-    agent.headless_checkpoint = checkpoint
+    # Workers share their caller's working tree. Do not open an overlapping undo boundary for each child.
+    if not invocation or not invocation.record.get("parent_session"):
+        agent.headless_checkpoint = checkpoint
+    watcher = None
     try:
+        if threading.current_thread() is threading.main_thread():
+            watcher = threading.Thread(target=cancel, daemon=True)
+            watcher.start()
+            # A terminal hangup can reach the worker directly before the launcher forwards it.
+            for sig in supervision.STOP_SIGNALS:
+                previous[sig] = signal.signal(sig, request_stop)
+        if invocation:
+            invocation.watch_launcher(request_stop)
         if message is None:
-            rc = agent.run()
+            rc = agent.run(on_cancel=stopped)
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             # A headless resume intends to write. Don't parse a half-converted transcript while its owner
@@ -4059,31 +4119,32 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                     return startup_error(str(exc), "invalid_settings")
                 if problem:
                     return startup_error(problem, "credentials")
-            # a slash command that is a message is sent as the text it stands for, as the terminal sends it
-            trusted = agent.cfg.get("project_instructions", True) is not False
-            message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
+                # a slash command that is a message is sent as the text it stands for, as the terminal sends it
+                trusted = agent.cfg.get("project_instructions", True) is not False
+                message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
+            status, summary = agent.submit(message, on_cancel=stopped, interactive=False, clear_cancel=False)
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except SessionBusy as exc:
         return startup_error(str(exc), "session_busy")
     except SessionChanged as exc:
         return startup_error(str(exc), "session_changed")
-    except KeyboardInterrupt:
-        if not tidied:
-            stopped()
-        if json_out is None:
-            return 130, ""
-        rc, status, summary = 130, "interrupted", agent.meta["finish_summary"]
-    else:
-        renderer.settle()
-        renderer.close_line()
-    meta = agent.meta
+    except (Cancelled, KeyboardInterrupt):
+        result("interrupted", reason())
+        return 128 + (signals[0] if signals else signal.SIGINT), ""
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        wake.set()
+        if watcher is not None:
+            watcher.join(timeout=2)
+    renderer.settle()
+    renderer.close_line()
+    # A signal can end a hold wait after the refusal has already been recorded. Keep both facts.
+    if signals and status == "stopped_refusal":
+        rc = 128 + signals[0]
+    result(status, summary)
     if json_out is not None:
-        renderer.emit({"type": "result", "status": status, "summary": summary,
-                       "session": str(session_dir), "model": agent.cfg.get("model"),
-                       "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
-                                                          "cache_write_tokens", "output_tokens", "cost_usd")}})
         return rc, ""
     renderer.gap("done")
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end

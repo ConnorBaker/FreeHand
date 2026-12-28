@@ -219,5 +219,6 @@ def test_a_headless_run_does_not_check(publish, isolated_home, tmp_path, monkeyp
     for name in ("check_later", "notice"):
         monkeypatch.setattr(updates, name, refuse)
     monkeypatch.setattr(ui, "run_headless", lambda *args, **kwargs: (0, "done"))
-    assert cli.run_print("hello", tmp_path, {"auth": "none"}, True) == 0
+    from freehand.supervision import Invocation
+    assert cli.run_print("hello", tmp_path, {"auth": "none"}, True, invocation=Invocation()) == 0
     assert not (isolated_home / "update.json").exists()

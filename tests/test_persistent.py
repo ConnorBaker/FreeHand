@@ -24,8 +24,13 @@ def test_picker_and_cli_limit_persistent_to_native_connections(tmp_path, monkeyp
     for other in ({"auth": "chatgpt"}, {"provider": providers.CHAT}, {"api_base": "https://gateway.example/v1"},
                   {"gateway": {"api_base": providers.Responses.api_base}}):
         assert "persistent" not in session.model_efforts({**cfg, **other})
-    monkeypatch.setattr(cli, "run_print", lambda task, cwd, overrides, *a, **kw:
-                        int(overrides["reasoning_effort"] != "persistent"))
+    from fakes import completed_worker
+
+    def check(task, cwd, overrides, *a, **kw):
+        assert overrides["reasoning_effort"] == "persistent"
+        return completed_worker(kw["invocation"])
+
+    monkeypatch.setattr(cli, "run_print", check)
     args = ["--model", MODEL, "--effort", "persistent", "-p", "verify"]
     assert cli.main(args) == 0
     monkeypatch.setattr(auth.Store, "has_login", lambda self: True)

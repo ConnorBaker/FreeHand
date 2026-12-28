@@ -4,8 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fakes import FakeResponses, call, say
-from freehand import session
+from fakes import FakeResponses, call, completed_worker, say
+from freehand import cli, session
 from freehand.runtime import workers
 from freehand.runtime.agent import Agent, write_json
 from repl_driver import Driver, wait_until
@@ -44,6 +44,52 @@ def test_direct_and_nested_sessions_count_once_and_only_live_workers_are_active(
         expected["active"] = expected["nested_active"] = 0
     assert workers.usage(lead.h, lead.meta) == expected
     assert not workers.usage(session.fork(lead.h), lead.meta)["sessions"]
+
+
+def test_resumed_worker_costs_are_scoped_and_do_not_recharge_prior_goals(tmp_path, isolated_home, monkeypatch):
+    # A real headless start and two resumes. Each invocation has different uncached input, 150, 151, 152.
+    srv = FakeResponses([[say("first")], [say("second")], [say("third")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        lead = Agent(session.create(tmp_path, interactive=True))
+        d = session.create(tmp_path, interactive=False)
+        monkeypatch.delenv(workers.ADMISSION_ENV, raising=False)
+        monkeypatch.setenv("FREEHAND_SESSION", str(lead.h))
+        cli._record_parent(d, "reviewer")
+        first = {"worker_scope": "1" * 32, "tokens_used": 5}
+        second = {"worker_scope": "2" * 32, "tokens_used": 13}
+        monkeypatch.setenv(workers.GOAL_ENV, first["worker_scope"])
+        a = Agent(d)
+        assert a.run() == 0
+        for goal in (first, second):
+            monkeypatch.setenv(workers.GOAL_ENV, goal["worker_scope"])
+            a = Agent(d)
+            a.start()
+            assert a.submit("verify", interactive=False)[0] == "replied"
+        nested = create(d, tmp_path, output_tokens=90, parent_goal=second["worker_scope"],
+                        worker_tokens_by_goal={first["worker_scope"]: 17, second["worker_scope"]: 23})
+        with nested._session_lock():
+            assert workers.usage(lead.h, lead.meta, first) == {
+                "scope": "goal", "lead_tokens": 5, "worker_tokens": 301, "combined_tokens": 323,
+                "sessions": 1, "active": 0, "unavailable": 0, "nested_tokens": 17,
+                "nested_sessions": 1, "nested_active": 0}
+            usage = workers.usage(lead.h, lead.meta, second)
+            assert usage["combined_tokens"] == 188 and usage["nested_active"] == 1
+        assert workers.usage(lead.h, lead.meta)["combined_tokens"] == 543
+        assert "parent_goal" not in json.loads((session.fork(d) / ".state/meta.json").read_text())
+        monkeypatch.setenv("FREEHAND_SESSION", str(lead.h.parent / "different-parent"))
+        workers.begin(d, a.meta, interactive=False)
+        assert "parent_goal" not in a.meta
+        env = {}
+        permit = workers.Admission(d, a.meta)
+        try:
+            permit.export(env, "a" * 32)
+            assert workers.GOAL_ENV not in env
+        finally:
+            permit.close()
+        assert len(srv.requests) == 3
+    finally:
+        srv.close()
 
 
 def test_goal_propagates_scope_and_reports_combined_usage_without_budgeting_it(tmp_path, isolated_home):
@@ -87,6 +133,24 @@ def test_terminal_usage_is_local_and_labels_scope(tmp_path, isolated_home):
         wait_until(lambda: "combined 201" in drv.out, what="session and worker totals")
     finally:
         drv.quit()
+
+
+def test_plain_headless_has_parent_but_no_role(tmp_path, isolated_home, monkeypatch):
+    from freehand import ui
+    monkeypatch.chdir(tmp_path)
+    parent = session.create(tmp_path, interactive=True)
+    monkeypatch.setenv("FREEHAND_SESSION", str(parent))
+    monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
+    seen = []
+
+    def run(d, **kw):
+        seen.append(session.info(d))
+        completed_worker(kw["invocation"])
+        return 0, "done"
+
+    monkeypatch.setattr(ui, "run_headless", run)
+    assert cli.main(["-p", "inspect"]) == 0
+    assert seen[0]["parent_session"] == parent.name and "agent" not in seen[0]
 
 
 def test_goal_resume_keeps_worker_scope_but_a_new_goal_is_separate(tmp_path, isolated_home):

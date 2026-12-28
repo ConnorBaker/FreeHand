@@ -40,6 +40,7 @@ DEBIAN_CA = "/etc/ssl/certs/ca-certificates.crt"
     ("linux", {"/etc/ssl/cert.pem"}, True, {}, None),
     ("linux", {"/etc/ssl/cert.pem"}, False, {"SSL_CERT_FILE": "/custom/roots.pem"}, "/custom/roots.pem"),
     ("linux", {"/etc/ssl/cert.pem"}, False, {"SSL_CERT_DIR": "/custom/roots"}, None),
+    ("linux", {"/etc/pki/tls/certs/ca-bundle.crt"}, False, {}, "/etc/pki/tls/certs/ca-bundle.crt"),
     ("linux", set(), False, {}, None),
     ("win32", {"/etc/ssl/cert.pem"}, False, {}, None),
 ])
@@ -47,7 +48,9 @@ def test_desktop_cli_ca_bundle(monkeypatch, platform, present, defaults_exist, o
     import ssl
     entry = Path(__file__).resolve().parents[1] / "desktop" / "bundle_entry.py"
     isfile = os.path.isfile
-    known = {"/etc/ssl/cert.pem", DEBIAN_CA}
+    # The host may also supply another distribution's fallback bundle (e.g. NixOS has the Fedora path).
+    known = {"/etc/ssl/cert.pem", DEBIAN_CA, "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+             "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"}
     monkeypatch.setattr(os.path, "isfile", lambda p: p in present if p in known else isfile(p))
     found = "/usr/lib/ssl/cert.pem" if defaults_exist else None
     monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: ssl.DefaultVerifyPaths(
@@ -121,6 +124,21 @@ def test_the_bundled_cli_tells_the_model_a_command_that_reaches_its_mcp_servers(
     done = subprocess.run(command + """ call fake echo '{"text": "hi"}' --timeout 10""", shell=True, cwd=tmp_path,
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 0 and done.stdout.startswith("hi | "), done.stderr
+
+
+def test_the_bundled_cli_supervises_headless_workers(frozen_cli, tmp_path, isolated_home, monkeypatch):
+    from fakes import FakeResponses, say
+    from freehand import supervision
+
+    monkeypatch.chdir(tmp_path)
+    server = FakeResponses([[say("ok")]])
+    try:
+        assert supervision.launch(["--api-base", server.url, "-p", "test"], False) == 0
+    finally:
+        server.close()
+    path, = (isolated_home / "supervision").glob("*.json")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["decision"] == "review" and record["run_usage"]["model_calls"] == len(server.requests) == 1
 
 
 def test_update_uses_the_installer(tmp_path):

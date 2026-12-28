@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 try:
     from . import osutil
@@ -12,6 +15,83 @@ except ImportError:
 
 
 GOAL_ENV = "FREEHAND_PARENT_GOAL"
+OPERATION_ENV = "FREEHAND_PARENT_OPERATION"
+INVOCATION_ENV = "FREEHAND_PARENT_INVOCATION"
+ADMISSION_ENV = "FREEHAND_WORKER_ADMISSION"
+
+
+class Admission:
+    """One live permit per Bash-bearing turn. Nested workers pass on the original owner's permit."""
+
+    def __init__(self, directory: Path, meta: dict[str, Any]) -> None:
+        self.directory = directory
+        self.scope = meta.get("parent_goal")
+        linked = directory.parent.name == "sessions" and meta.get("parent_operation")
+        self.link = os.environ.get(ADMISSION_ENV, "") if linked else ""
+        self.owner: BinaryIO | None = None
+
+    def export(self, env: dict[str, str], operation: str) -> None:
+        # begin() validated the current caller against the original parent. Forward only that
+        # scope, not the raw environment of a resumed worker, and never override a local goal.
+        if self.scope:
+            env.setdefault(GOAL_ENV, self.scope)
+        if not osutil.can_lock() or self.directory.parent.name != "sessions":
+            return
+        if not self.link:
+            state = self.directory / ".state"
+            # Publish an already locked file. Its contents alone never authorize a stale invocation.
+            # Windows cannot replace an open file. The per-turn name is published only via the child env.
+            path = state / (f"worker-{operation}.lock" if osutil.WINDOWS else "worker-admission")
+            if osutil.WINDOWS:
+                f = path.open("xb")
+                name = str(path)
+            else:
+                fd, name = tempfile.mkstemp(dir=state)
+                f = os.fdopen(fd, "wb")
+            try:
+                f.write(operation.encode("ascii"))
+                f.flush()
+                osutil.lock(f, blocking=False)
+                if not osutil.WINDOWS:
+                    os.replace(name, path)
+            except BaseException:
+                f.close()
+                Path(name).unlink(missing_ok=True)
+                raise
+            self.owner = f
+            self.link = f"{self.directory.name}:{operation}"
+        env[ADMISSION_ENV] = self.link
+
+    def closed(self) -> bool:
+        if self.owner is not None:
+            return self.owner.closed
+        if not self.link:
+            return False
+        if not osutil.can_lock() or not (match := re.fullmatch(r"([a-zA-Z0-9_-]+):([0-9a-f]{32})", self.link)):
+            return True
+        parent = self.directory.parent / match[1]
+        permit = f"worker-{match[2]}.lock" if osutil.WINDOWS else "worker-admission"
+        path = parent / ".state" / permit
+        try:
+            if any(osutil.is_link(p) for p in (parent, path.parent, path)) or not path.is_file():
+                return True
+            with path.open("rb") as f:
+                try:
+                    osutil.lock(f, exclusive=False, blocking=False)
+                except BlockingIOError:
+                    return f.read(33) != match[2].encode("ascii")
+        except OSError:
+            pass
+        return True  # unlocked, absent or unreadable: do not dispatch new work
+
+    def close(self) -> None:
+        if self.owner is not None and not self.owner.closed:
+            self.owner.close()
+            if osutil.WINDOWS:
+                try:
+                    Path(self.owner.name).unlink(missing_ok=True)
+                except OSError:
+                    pass  # unlocked files cannot authorize a worker
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -22,6 +102,36 @@ def _read(path: Path) -> dict[str, Any]:
         return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError, RecursionError):
         return {}
+
+
+def begin(directory: Path, meta: dict[str, Any], interactive: bool) -> None:
+    """A resumed child keeps its original parent, but each headless invocation may serve a different goal."""
+    meta.pop("parent_goal", None)
+    scope = os.environ.get(GOAL_ENV, "")
+    meta.pop("parent_operation", None)
+    if interactive:
+        return
+    parent = Path(os.environ.get("FREEHAND_SESSION", ""))
+    if parent.parent != directory.parent:
+        return
+    # A resumed worker must obey the current caller's admission cutoff, even when a different
+    # session created it. Only the original parent owns the lifetime and goal accounting.
+    operation = os.environ.get(OPERATION_ENV, "")
+    if re.fullmatch("[0-9a-f]{32}", operation):
+        meta["parent_operation"] = operation
+    if (not re.fullmatch("[0-9a-f]{32}", scope)
+            or _read(directory / "session.json").get("parent_session") != parent.name):
+        return
+    by_goal = meta.setdefault("worker_tokens_by_goal", {})
+    if isinstance(by_goal, dict):
+        meta["parent_goal"] = scope
+        by_goal.setdefault(scope, 0)
+
+
+def account(meta: dict[str, Any], tokens: int) -> None:
+    scope, counts = meta.get("parent_goal"), meta.get("worker_tokens_by_goal")
+    if isinstance(scope, str) and isinstance(counts, dict) and type(counts.get(scope)) is int:
+        counts[scope] += tokens
 
 
 def _holds_session_lock(state: Path) -> bool:
@@ -43,6 +153,18 @@ def tokens(meta: dict[str, Any]) -> int:
     if any(type(n) is not int or n < 0 for n in counts):
         raise ValueError("missing token counters")
     return counts[0] - counts[1] + counts[2]
+
+
+def fork_baseline(directory: Path) -> int:
+    # Use the copy after journal recovery. Its source may already have moved on.
+    meta = _read(directory / ".state" / "meta.json")
+    try:
+        amount = tokens(meta)
+    except ValueError as exc:
+        raise RuntimeError("missing token counters for worker fork") from exc
+    if meta["cached_tokens"] > meta["input_tokens"]:
+        raise RuntimeError("invalid cached token count for worker fork")
+    return amount
 
 
 def _descendants(parent: Path) -> Iterator[tuple[Path, bool, Any]]:

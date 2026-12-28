@@ -14,7 +14,7 @@ from rich.console import Console
 
 from fakes import FakeResponses, call, say, transcript
 from repl_driver import wait_until
-from freehand import server, session, ui
+from freehand import server, session, supervision, ui
 from freehand.runtime import auth, osutil
 from freehand.runtime.agent import Agent, SessionBusy
 
@@ -171,6 +171,8 @@ def test_a_message_run_without_the_interface_is_tidied_once_under_the_lock(tmp_p
 
 def test_headless_session_change_is_a_startup_error_without_usage(tmp_path, monkeypatch):
     d = session.create(tmp_path, interactive=True, overrides={"api_base": "http://127.0.0.1:1"})
+    invocation = supervision.Invocation()
+    invocation.session(d.name, resumed=True)
     out, err = io.StringIO(), io.StringIO()
 
     def switch_while_starting(cfg):
@@ -178,11 +180,12 @@ def test_headless_session_change_is_a_startup_error_without_usage(tmp_path, monk
         session._atomic_write_json(path, {**json.loads(path.read_text()), "provider": "openai-chat"})
 
     monkeypatch.setattr(session, "credentials_problem", switch_while_starting)
-    rc, text = ui.run_headless(d, console=Console(file=err), message="not sent", json_out=out)
+    rc, text = ui.run_headless(d, console=Console(file=err), message="not sent", json_out=out, invocation=invocation)
     start, result = map(json.loads, out.getvalue().splitlines())
     assert rc == 2 and not text and result["error_code"] == "session_changed"
-    assert result["status"] == "error" and result["summary"] == err.getvalue().strip()
-    assert start["id"] == d.name and "usage" not in result and "run_usage" not in result
+    assert result["status"] == invocation.record["status"] == "error" and result["summary"] == err.getvalue().strip()
+    assert start["invocation"] == result["invocation"] == invocation.id
+    assert "usage" not in result and "run_usage" not in result and invocation.record["run_usage"] is None
     assert not (d / "transcript.json").exists() and free(d)
 
 

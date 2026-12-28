@@ -181,7 +181,7 @@ def test_refresh_refuses_busy_and_failed_writes(old, monkeypatch, capsys):
         args = ["--resume", old.name, "--refresh-config"]
         assert cli.main([*args, "--json", "-p", "do not send"]) == 2
         start, end = map(json.loads, capsys.readouterr().out.splitlines())
-        assert end["error_code"] == "session_busy"
+        assert end["error_code"] == "session_busy" and end["invocation"] == start["invocation"]
         assert "usage" not in end and "run_usage" not in end and not (old / "transcript.json").exists()
         monkeypatch.setattr("sys.stdin.isatty", lambda: True)
         assert cli.main(args) == 2 and "working" in capsys.readouterr().err

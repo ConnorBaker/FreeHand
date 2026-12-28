@@ -25,6 +25,9 @@ def test_settings_that_are_not_valid_json_stop_the_command_line_and_are_never_wr
     assert cli.main(["sessions"]) == 2
     err = capsys.readouterr().err
     assert "config.json is not valid JSON (line 2, column " in err and "Fix it" in err
+    assert cli.main(["--json", "-p", "hi"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["error_code"] == "invalid_settings" and result["invocation"]
     with pytest.raises(session.SettingsError):
         session.save_setting("theme", "light")          # e.g. /theme in a session that was already open
     assert (isolated_home / "config.json").read_text() == broken
@@ -371,6 +374,7 @@ def test_print_mode_fork_json_names_the_copy(tmp_path, monkeypatch, capsys):
     finally:
         srv.close()
     assert events[0]["id"] != first[0]["id"] and events[0]["resumed"] is True
+    assert events[0]["invocation"] == events[-1]["invocation"] != first[0]["invocation"]
     assert events[-1]["status"] == "replied" and events[-1]["session"] == events[0]["path"]
     assert (original / "transcript.json").read_bytes() == before
 
@@ -445,6 +449,11 @@ def test_print_mode_resume_gets_a_full_max_turns_budget(tmp_path, monkeypatch, c
     assert second[0]["id"] == first[0]["id"] and second[0]["resumed"] is True
     assert second[-1]["status"] == "replied" and second[-1]["summary"] == "second done"
     assert second[-1]["usage"]["model_calls"] == previous_calls + 2
+    assert first[-1]["run_usage"] == first[-1]["usage"]
+    assert second[-1]["run_usage"]["model_calls"] == 2
+    assert second[-1]["run_usage"]["tool_calls"] == 1
+    for key, value in second[-1]["usage"].items():
+        assert second[-1]["run_usage"][key] == pytest.approx(value - first[-1]["usage"][key])
     assert meta(d)["turn"] == len(srv.requests) == previous_calls + 2
     assert meta(d)["status"] == "idle"
     users = [i["content"][0]["text"] for i in srv.requests[previous_calls]["input"] if i.get("role") == "user"]
@@ -507,16 +516,27 @@ def test_signing_in_over_ssh_says_how_the_browser_gets_back_and_opens_none(monke
     assert cli.remote_sign_in() is None or "container" in cli.remote_sign_in()
 
 
-@pytest.mark.parametrize("args", [["-p", "-"], ["--resume", "no-such-session", "-p", "hi"],
-                                  ["--fork", "--resume", "missing", "-p", "hi"]])
-def test_json_without_a_session_still_has_one_result(args, monkeypatch, capsys):
+@pytest.mark.parametrize("args,code", [
+    (["-p", "-"], "empty_task"),
+    (["--resume", "no-such-session", "-p", "hi"], "session_not_found"),
+    (["--fork", "--resume", "missing", "-p", "hi"], "session_not_found"),
+    (["--fork", "-p", "hi"], "invalid_request"),
+    (["-c", "--fork", "-p", "hi"], "session_not_found"),
+    (["--agent", "who", "-c", "-p", "hi"], "invalid_request"),
+    (["--agent", "who", "-p", "hi"], "agent_not_found"),
+    (["agent", "run", "who", "hi"], "agent_not_found"),
+])
+def test_json_without_a_session_still_has_one_result(args, code, tmp_path, isolated_home, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     assert cli.main([*args, "--json"]) == 2
     output = capsys.readouterr()
-    assert output.err.strip()
-    code = "session_not_found" if "--resume" in args else "empty_task"
-    assert json.loads(output.out) == {"type": "result", "status": "error", "summary": output.err.strip(),
-                                      "error_code": code}
+    result = json.loads(output.out)
+    invocation = result.pop("invocation")
+    assert result == {"type": "result", "status": "error", "summary": output.err.splitlines()[0], "error_code": code}
+    receipt = json.loads((isolated_home / "supervision" / f"{invocation}.json").read_text())
+    assert receipt["status"] == "error" and receipt["session_id"] is None and receipt["cli_exit"] == 2
+    assert not session.sessions_dir().exists()
 
 
 def test_ambiguous_resume_never_starts_a_new_session(capsys):
@@ -543,7 +563,7 @@ def test_headless_busy_resume_is_a_startup_error(tmp_path, capsys, as_json):
         assert start["type"] == "session"
         assert end["type"] == "result" and end["status"] == "error"
         assert end["session"] == str(d) and "already running" in end["summary"]
-        assert end["error_code"] == "session_busy"
+        assert end["error_code"] == "session_busy" and end["invocation"] == start["invocation"]
     else:
         assert output.out == ""
 

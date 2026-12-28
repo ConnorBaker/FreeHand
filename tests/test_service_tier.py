@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler
 import pytest
 
 from fake_ws import FakeResponsesWS
-from fakes import FakeResponses, load_runtime, make_session, meta, say, send_json
+from fakes import FakeResponses, completed_worker, load_runtime, make_session, meta, say, send_json
 from freehand import cli, session
 from freehand.runtime import providers
 from test_connections import add, post, state
@@ -201,6 +201,28 @@ def test_fast_is_not_a_connection_default_or_a_chat_option(tmp_path, monkeypatch
     error = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert error["status"] == "error" and "OpenAI Responses" in error["summary"]
     assert cli.main(["check", "--fast"]) == 2
+
+
+@pytest.mark.parametrize("flag,tier", [("--fast", "priority"), ("--no-fast", "default")])
+def test_named_agent_speed_flags(monkeypatch, flag, tier):
+    seen = []
+
+    def run(task, cwd, options, *args, **kwargs):
+        seen.append(options)
+        return completed_worker(kwargs["invocation"])
+
+    monkeypatch.setattr(cli, "run_print", run)
+    assert cli.main(["agent", "run", flag, "tester", "test"]) == 0
+    assert cli.main([flag, "agent", "run", "tester", "test"]) == 0
+    assert seen == [{"service_tier": tier}] * 2
+
+
+@pytest.mark.parametrize("flags", [["--no-fast", "check", "--fast"], ["--fast", "agent", "run", "--no-fast"],
+                                   ["--provider", "anthropic", "--fast", "agent", "run", "tester", "task"]])
+def test_speed_does_not_override_a_conflicting_flag_or_drop_a_named_agents_route(flags):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(flags)
+    assert exc.value.code == 2
 
 
 def test_model_change_drops_stale_saved_speed_after_temporary_switch(tmp_path):

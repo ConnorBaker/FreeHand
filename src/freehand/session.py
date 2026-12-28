@@ -1294,6 +1294,8 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
     # Copying a declined exchange isn't a new request. Only submit() supplies one.
     if rewind_users is not None or meta.get("status") != "stopped_refusal":
         meta = {**meta, "status": "idle", "finish_summary": None}
+    meta.pop("parent_goal", None)
+    meta.pop("parent_operation", None)
     _atomic_write_json(new / ".state" / "meta.json", meta)
     if checkpoint is not None:
         (new / "transcript.json").write_bytes(checkpoint.history)
@@ -1308,6 +1310,8 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
     copy = Agent(new)
     copy.log_to_stderr = False
     copy.start()
+    # A journal tail replayed by start() can also carry the source worker's totals.
+    copy.meta.pop("worker_tokens_by_goal", None)
     if items is not None and edit is None:
         copy.items = list(items)
     copy.save_state()
@@ -1731,6 +1735,43 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, Any]]:
     return list(found.values())
 
 
+def agent_dirs(cwd: Path, project: bool = True) -> list[Path]:
+    """Where agent files are looked for: the same layout as skills, and the same trust rule."""
+    dirs = [auth.home() / "agents"]
+    if project:
+        cwd = cwd.resolve()
+        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
+            if base != Path.home().resolve():
+                dirs += [base / ".agents" / "agents", base / ".freehand" / "agents"]
+    return dirs
+
+
+def agents(cwd: Path, project: bool = True) -> list[dict[str, str]]:
+    """Named subagents: `NAME.md` files whose front matter has `name` and `description` and whose body is the
+    instructions. One entry per name; a later directory (the project's) replaces an earlier one."""
+    found: dict[str, dict[str, str]] = {}
+    for root in agent_dirs(cwd, project):
+        for f in sorted(root.glob("*.md")) if root.is_dir() else []:
+            try:
+                if not f.is_file():
+                    continue
+                text = f.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            meta = front_matter(text[:8000])
+            body = text
+            lines = text.splitlines()
+            if lines and lines[0].strip() == "---":
+                end = next((i for i, ln in enumerate(lines[1:], 1) if ln.strip() == "---"), None)
+                body = "\n".join(lines[end + 1:]) if end else text
+            name = meta.get("name") or f.stem
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name) or not body.strip():
+                continue
+            found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
+                           "path": str(f), "body": body.strip()}
+    return list(found.values())
+
+
 def _model_invocation(value: str | None) -> bool:
     """Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
     frontmatter keeps it out of the model's context while leaving it available to the person as a slash command."""
@@ -1756,6 +1797,12 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
+    named = agents(cwd, project)
+    if named:
+        rows = "\n".join(f"- {a['name']}: {a['description']}" for a in named)
+        parts.append("<agents>\nNamed subagents the person keeps. To run one, use bash: "
+                     f"`{own_command()} agent run NAME \"TASK\"` (it prints the agent's final answer; start several "
+                     f"in the background to run them in parallel).\n{rows}\n</agents>")
     from freehand import mcp
     names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
