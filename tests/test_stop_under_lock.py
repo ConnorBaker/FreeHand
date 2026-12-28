@@ -63,7 +63,7 @@ def test_submit_tidies_a_stopped_turn_before_it_lets_the_lock_go(tmp_path):
     assert was_free == [False]
     assert [e["kind"] for e in journal(d)].count("interrupt") == 1
     outputs = [i["output"] for i in transcript(d) if i.get("type") == "function_call_output"]
-    assert outputs == ["[interrupted by the user before this finished]"]
+    assert outputs == ["[interrupted by the user; not started]"]
     assert json.loads((d / ".state" / "meta.json").read_text())["status"] == "idle" and free(d)
 
 
@@ -167,6 +167,23 @@ def test_a_message_run_without_the_interface_is_tidied_once_under_the_lock(tmp_p
     kinds = [e["kind"] for e in journal(d)]
     assert kinds.count("interrupt") == 1 and kinds[-1] == "finish"
     assert json.loads((d / ".state" / "meta.json").read_text())["status"] == "interrupted" and free(d)
+
+
+def test_headless_session_change_is_a_startup_error_without_usage(tmp_path, monkeypatch):
+    d = session.create(tmp_path, interactive=True, overrides={"api_base": "http://127.0.0.1:1"})
+    out, err = io.StringIO(), io.StringIO()
+
+    def switch_while_starting(cfg):
+        path = d / "config.json"
+        session._atomic_write_json(path, {**json.loads(path.read_text()), "provider": "openai-chat"})
+
+    monkeypatch.setattr(session, "credentials_problem", switch_while_starting)
+    rc, text = ui.run_headless(d, console=Console(file=err), message="not sent", json_out=out)
+    start, result = map(json.loads, out.getvalue().splitlines())
+    assert rc == 2 and not text and result["error_code"] == "session_changed"
+    assert result["status"] == "error" and result["summary"] == err.getvalue().strip()
+    assert start["id"] == d.name and "usage" not in result and "run_usage" not in result
+    assert not (d / "transcript.json").exists() and free(d)
 
 
 def test_only_one_of_two_windows_gets_to_run_a_turn_at_a_time(tmp_path):

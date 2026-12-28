@@ -1065,7 +1065,8 @@ function endTool(tool, data) {
     return;
   }
   tool.status.textContent = data.status || "";
-  tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
+  tool.box.classList.toggle("missing-output", !!data.output_missing);
+  tool.output.textContent = data.output || (data.done === false || data.output_missing ? "" : "(no output)");
   tool.box.open = data.ok === false;
 }
 
@@ -4886,7 +4887,14 @@ async function openSession(id, carry = false, onOpen) {
   const timeout = setTimeout(() => controller.abort(), 30000);
   let data;
   try {
-    data = await api(`/api/sessions/${id}?history=recent`, undefined, controller.signal);
+    const read = () => api(`/api/sessions/${id}?history=recent`, undefined, controller.signal);
+    try {
+      data = await read();
+    } catch (err) {
+      // Journal writes can invalidate just the opening snapshot. Never retry a cursor or a POST.
+      if (!current() || err.httpStatus !== 409 || err.code !== "history_changed") throw err;
+      data = await read();
+    }
     if (!data.asset_ticket) {
       throw new Error("This page is from a server that does not issue session tickets; reload it.");
     }

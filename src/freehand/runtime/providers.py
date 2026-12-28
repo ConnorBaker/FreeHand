@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import select
 import threading
 import time
 import urllib.error
@@ -39,22 +40,74 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles, osutil as _osutil
+    from . import auth as _auth, imagefiles, osutil as _osutil, progress
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
+    import progress  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
+FAST_TIERS = ("priority", "fast")  # Codex uses priority; OpenAI accepts both spellings.
+
+
+def request_items(agent: Any, provider: Any) -> list[dict[str, Any]]:
+    return progress.for_request(agent, provider, imagefiles.outgoing(agent, provider.name))
+
+
+_ID_TAIL = r"[a-zA-Z0-9]+(?:[_-][a-zA-Z0-9]+)*"
+_REQUEST_ID = re.compile(r"req[_-]" + _ID_TAIL + r"|[a-fA-F0-9]{32}|"
+                         r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+
+
+def request_id(headers: Any) -> str | None:
+    """Only a single recognized identifier is safe to copy out of the provider's response headers."""
+    if hasattr(headers, "get_all"):                       # HTTPMessage.get() hides duplicates
+        if getattr(headers, "defects", None):             # parsing may have stopped before a duplicate
+            return None
+        values = headers.get_all("X-Request-ID") or []
+    elif hasattr(headers, "items"):
+        values = []
+        for name, value in headers.items():
+            if isinstance(name, str) and name.strip().lower() == "x-request-id":
+                values.append(value if name == name.strip() else None)
+    else:
+        return None
+    if len(values) != 1:
+        return None
+    value = values[0]
+    return value if isinstance(value, str) and len(value) <= 128 and _REQUEST_ID.fullmatch(value) else None
+
+
+def response_id(data: Any) -> str | None:
+    """An event's own id does not identify its response. Don't guess between conflicting sources."""
+    if not isinstance(data, dict):
+        return None
+    candidates = [data.get("response_id")]
+    if isinstance(data.get("response"), dict):
+        candidates.append(data["response"].get("id"))
+    event = any(key in data for key in ("type", "event", "event_id"))
+    if not event and (data.get("object") == "response" or data.get("status") in ("completed", "incomplete", "failed")):
+        candidates.append(data.get("id"))
+    found = None
+    for value in candidates:
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > 128 or not re.fullmatch("resp_" + _ID_TAIL, value):
+            return None
+        if found is not None and found != value:
+            return None
+        found = value
+    return found
 
 
 def context_exhausted(resp: dict[str, Any]) -> bool:
     """A full input window cannot be fixed by continuing an answer as for max_tokens."""
-    reason = (resp.get("incomplete_details") or {}).get("reason")
-    return resp.get("status") == "incomplete" and reason in (
+    details = resp.get("incomplete_details")
+    return resp.get("status") == "incomplete" and isinstance(details, dict) and details.get("reason") in (
         "model_context_window_exceeded", "context_window_exceeded", "context_length_exceeded")
 
 
@@ -66,6 +119,7 @@ class StreamFailure(Exception):
         self.code = code
         self.body = body
         self.retry_after = retry_after
+        self.response_id: str | None = None
         if retry_after is None:
             try:
                 data = json.loads(body)
@@ -73,6 +127,76 @@ class StreamFailure(Exception):
                 self.retry_after = _retry_after({"Retry-After": float(error["retry_after_ms"]) / 1000})
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass
+
+
+def _stream_failure(data: dict[str, Any]) -> StreamFailure:
+    """Keep both the event and upstream error codes; a gateway can report different ones."""
+    rid = response_id(data)
+    if isinstance(data.get("response"), dict) and data["response"].get("error"):
+        data = {**data, "error": data["response"]["error"]}
+        del data["response"]
+    error = data.get("error")
+    code = data.get("code")
+    if isinstance(error, dict):
+        code = code or error.get("code") or error.get("type")
+    failure = StreamFailure(code, json.dumps(data))
+    failure.response_id = rid
+    return failure
+
+
+class UsageCounters:
+    """Keep valid counters even if a provider sends a malformed bill with a terminal decision."""
+
+    def __init__(self, usage: Any) -> None:
+        self.incomplete = False
+        self.data = self.mapping(usage)
+
+    def mapping(self, value: Any) -> dict[str, Any]:
+        if isinstance(value, dict):
+            return value
+        if value is not None:
+            self.incomplete = True
+        return {}
+
+    def cost(self, value: Any) -> float | None:
+        if value is None:
+            return None
+        if type(value) in (int, float) and 0 <= value < 2**63:
+            return float(value)
+        self.incomplete = True
+        return None
+
+    def count(self, value: Any) -> int:
+        if value is None:
+            return 0
+        try:
+            n = int(value)
+            if not isinstance(value, bool) and 0 <= n < 2**63 and (isinstance(value, str) or n == value):
+                return n
+        except (ValueError, TypeError, OverflowError):
+            pass
+        self.incomplete = True
+        return 0
+
+
+def refusal_details(resp: dict[str, Any]) -> Any:
+    """A provider stop on an accepted response, before digesting or running any partial output."""
+    incomplete = resp.get("incomplete_details")
+    if isinstance(incomplete, dict) and incomplete.get("reason") == "content_filter":
+        return {"type": "content_filter"}
+    if resp.get("refusal") is not None:
+        return resp["refusal"]
+    if resp.get("stop_reason") == "refusal":
+        return {"type": "refusal"}
+    for item in resp.get("output") or []:
+        if isinstance(item, dict) and (item.get("type") == "refusal" or any(
+                isinstance(p, dict) and p.get("type") == "refusal" for p in item.get("content") or [])):
+            return {"type": "refusal"}
+    return None
+
+
+class WebSocketUnconfirmed(Exception):
+    """Sending response.create began but no reply confirmed the outcome. Not safe to replay."""
 
 
 class StreamInterrupted(Exception):
@@ -121,6 +245,9 @@ class _ResponseItems:
     def finish(self, event: dict[str, Any]) -> dict[str, Any]:
         final = dict(event.get("response") or {})
         if self.items:
+            # An explicit refusal can be present only on the terminal event, after partial output.
+            if (details := refusal_details(final)) is not None:
+                final["refusal"] = details
             final["output"] = [self.items[key] for key in sorted(self.items, key=lambda k: k[0])]
         return final
 
@@ -144,11 +271,8 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
             items.add(d)
         elif kind in ("response.completed", "response.incomplete"):
             return items.finish(d)
-        elif kind == "response.failed":
-            err = (d.get("response") or {}).get("error") or {}
-            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-        elif kind == "error":
-            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), data)
+        elif kind in ("response.failed", "error") or event in ("response.failed", "error"):
+            raise _stream_failure(d)
     raise StreamInterrupted("the stream ended before response.completed")
 
 
@@ -159,9 +283,8 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
     partial reply kept in the transcript."""
     if not isinstance(data, dict):
         raise StreamInterrupted(f"the API returned {type(data).__name__} instead of a response object")
-    if data.get("error"):
-        err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
-        raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+    if data.get("error") or data.get("type") in ("error", "response.failed") or data.get("status") == "failed":
+        raise _stream_failure(data)
     if not complete(data):
         raise StreamInterrupted("the API returned an unfinished response: " + json.dumps(data)[:500])
     return data
@@ -173,9 +296,11 @@ _REDIRECT_ERROR = "The API returned a redirect. Configure the final API address 
 class HTTPStatusError(Exception):
     """An API answered with an error status. call_model turns it into a ModelError and decides on retries."""
 
-    def __init__(self, status: int, body: str, retry_after: float | None = None) -> None:
+    def __init__(self, status: int, body: str, retry_after: float | None = None,
+                 request_id: str | None = None) -> None:
         super().__init__(f"HTTP {status}")
         self.status, self.body, self.retry_after = status, body, retry_after
+        self.request_id = request_id
 
 
 def _retry_after(headers: Any) -> float | None:
@@ -210,6 +335,32 @@ def stall_timeout(agent: Any) -> float:
     return response_timeout(agent) * KEEPALIVE_GRACE
 
 
+# The WebSocket of one call is kept for the next one, saving its TCP, TLS and WebSocket handshakes. The service ends a
+# connection after 60 minutes; one older than this is not started on.
+WS_MAX_AGE_S = 55 * 60
+# Nobody reads a kept socket, so pings the service sends meanwhile go unanswered and it may drop the connection (and
+# a ping that did arrive makes the socket readable, so it is not reused anyway). Tool follow-ups come within seconds.
+WS_MAX_IDLE_S = 60.0
+
+
+def _ws_readable(ws: Any) -> bool:
+    """Whether a kept WebSocket has anything to read: the end of the connection or data nobody asked for. Either way
+    the next request does not go out on it."""
+    try:
+        pending = getattr(ws.sock, "pending", None)              # TLS data already decrypted is invisible to select
+        if ws._buf or (pending is not None and pending()):
+            return True
+        return bool(select.select([ws.sock], [], [], 0)[0])
+    except (OSError, ValueError):                                 # e.g. a socket cut by a cancel has no descriptor
+        return True
+
+
+def _trace_note(agent: Any, kind: str, **fields: Any) -> None:
+    trace = getattr(agent, "trace", None)
+    if trace is not None:
+        trace.note(getattr(agent, "_req", None), kind, **fields)
+
+
 image_mime = imagefiles.image_mime
 
 
@@ -227,6 +378,21 @@ def _text(parts: Any) -> str:
     return "".join(p.get("text", "") for p in parts or [] if isinstance(p, dict) and p.get("type") in ("text", "output_text"))
 
 
+def _session_uuid(value: Any) -> str:
+    """Canonical hyphenated UUID for the session affinity header and prompt_cache_key.
+
+    Relays that forward these fields as one conversation identity (for example sub2API, which sets both an upstream
+    session_id and conversation_id from them) treat a raw hex key and a hyphenated header as two different sessions,
+    which splits the prompt cache across domains. Sending both in the same canonical form keeps one identity per
+    session. Pass through custom values only when safe for both HTTP and the raw WebSocket handshake."""
+    text = str(value or "")
+    if not text.isascii() or not text.isprintable() or text != text.strip():
+        return ""
+    if not re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", text, re.I):
+        return text
+    return str(uuid.UUID(text))
+
+
 IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]"
 
 
@@ -240,6 +406,36 @@ class Responses:
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
+
+    def __init__(self) -> None:
+        # The WebSocket kept for the next call: (socket, handshake key, opened, idle since), times from monotonic().
+        self._idle: tuple[Any, tuple[Any, ...], float, float] | None = None
+        self._idle_lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._idle_lock:
+            idle, self._idle = self._idle, None
+        if idle is not None:
+            idle[0].close()
+
+    def _take_ws(self, key: tuple[Any, ...]) -> tuple[Any, float] | None:
+        """The kept WebSocket and when it was opened, if the next request can go out on it; otherwise it is closed."""
+        with self._idle_lock:
+            idle, self._idle = self._idle, None
+        if idle is None:
+            return None
+        ws, kept_key, opened, since = idle
+        t = time.monotonic()
+        if kept_key == key and t - opened < WS_MAX_AGE_S and t - since < WS_MAX_IDLE_S and not _ws_readable(ws):
+            return ws, opened
+        ws.close()
+        return None
+
+    def _keep_ws(self, ws: Any, key: tuple[Any, ...], opened: float) -> None:
+        with self._idle_lock:
+            old, self._idle = self._idle, (ws, key, opened, time.monotonic())
+        if old is not None:
+            old[0].close()
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -324,22 +520,23 @@ class Responses:
 
     @staticmethod
     def prune_transformations(items: list[dict[str, Any]], entries: list[Any],
-                              keep_ids: set[str] | None = None) -> int:
+                              input_end: int) -> int:
         """Drop reasoning items the API already removed from the request (prefix or organization mismatch)."""
         removed_ids = {
             e["id"] for e in entries
             if isinstance(e, dict) and e.get("type") == "reasoning" and e.get("action") == "removed"
             and isinstance(e.get("id"), str) and e["id"]
         }
-        if keep_ids:
-            removed_ids -= keep_ids
         if not removed_ids:
             return 0
-        kept = [it for it in items
-                if not (isinstance(it, dict) and it.get("type") == "reasoning" and it.get("id") in removed_ids)]
-        dropped = len(items) - len(kept)
+        # A response may reuse an input ID. Only its submitted prefix is subject to the transformations.
+        prefix = items[:input_end]
+        kept = [it for it in prefix
+                if not (isinstance(it, dict) and it.get("type") == "reasoning" and it.get("encrypted_content")
+                        and isinstance(it.get("id"), str) and it["id"] in removed_ids)]
+        dropped = len(prefix) - len(kept)
         if dropped:
-            items[:] = kept
+            items[:input_end] = kept
         return dropped
 
     # Output items go back without their IDs: with store=false nothing refers to them, and an
@@ -357,36 +554,36 @@ class Responses:
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
         effort = cfg.get("reasoning_effort") or "medium"
-        persistent = effort == "persistent"
+        clock = effort == "persistent" and not (plan or getattr(agent, "_compacting", False))
+        # ChatGPT sign-in rejects replayed reasoning. Keep it locally but don't request encrypted copies.
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(imagefiles.outgoing(agent, self.name))
-                 if persistent or it.get("type") not in self.TIMING]
+                 for it in self.sendable(request_items(agent, self))
+                 if (clock or it.get("type") not in self.TIMING) and not (plan and it.get("type") == "reasoning")]
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
-            "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
-            "reasoning": {"effort": effort},
-            "store": False, "include": ["reasoning.encrypted_content"],
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt,
+            "input": items, "tools": agent.tools, "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
+            "store": False,
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
         # Astra renders top-level instructions after the last cacheable message. Keep the prefix off the transcript.
         if (body["model"] == "gpt-6.3-astra" and agent.prompt and not cfg.get("gateway")
                 and str(cfg.get("api_base", self.api_base)).rstrip("/") == self.api_base
-                and not persistent and not getattr(agent, "_compacting", False)):
+                and effort != "persistent" and not getattr(agent, "_compacting", False)):
             items.insert(0, self.note(agent.prompt))
             body["instructions"] = ""
-        if persistent:
-            # A separate summary request must not start its own clock. The task replays its original cutoff.
-            if getattr(agent, "_compacting", False):
-                body.pop("reasoning")
-            else:
-                body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
-                body["tools"] = [*agent.tools, {"type": "clock"}]
+        if not plan:
+            body["include"] = ["reasoning.encrypted_content"]
+        if clock:
+            body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+            body["tools"] = [*body["tools"], {"type": "clock"}]
+        elif effort != "persistent":
+            body["reasoning"] = {"effort": effort}
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary") and "reasoning" in body:
             body["reasoning"]["summary"] = cfg["reasoning_summary"]
-        if cfg.get("prompt_cache_key", True):
-            body["prompt_cache_key"] = agent.meta["session_id"]
+        if cfg.get("prompt_cache_key", True) and (key := _session_uuid(agent.meta["session_id"])):
+            body["prompt_cache_key"] = key
         if cfg.get("max_output_tokens") and not plan:            # rejected with a ChatGPT sign-in
             body["max_output_tokens"] = int(cfg["max_output_tokens"])
         return body
@@ -397,10 +594,10 @@ class Responses:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if cfg.get("prompt_cache_key", True):
+        if "prompt_cache_key" in body:
             # Session affinity. Without this header the ChatGPT sign-in route sent each call to a different cache:
             # 0 of 4 calls hit it on a 8K-token prefix; with it, 98% of the prefix was cached (2026-10-11).
-            headers["session_id"] = str(uuid.UUID(agent.meta["session_id"]))
+            headers["session_id"] = body["prompt_cache_key"]
         url = str(cfg["api_base"]).rstrip("/") + "/responses"
         agent.sending(body, "input")
         if self.steerable(agent):
@@ -408,13 +605,19 @@ class Responses:
             try:
                 return self.send_ws(agent, url, headers, body)
             except ws.HandshakeError as exc:
-                if exc.status in (401, 429) or exc.status >= 500:
-                    raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
-                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
-            except (ws.Closed, OSError, TimeoutError) as exc:
+                # A missing upgrade route is not a refusal of a prompt. All other HTTP errors must pass
+                # through the same policy, authentication, rate-limit and retry checks as a regular POST.
+                if exc.status not in (404, 405, 426):
+                    raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers),
+                                          request_id(exc.headers)) from None
+                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", handshake=exc)
+            except (ws.Closed, OSError) as exc:
                 agent._check_cancel()
-                # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
+                if agent._response_started:
+                    raise WebSocketUnconfirmed() from None
+                # A proxy may block the upgrade before a response.create can be sent.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
+        self.close()                                          # a kept WebSocket has no use over HTTP
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -422,7 +625,6 @@ class Responses:
         # route) answers with one object, which must be one too.
         return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
                                 and isinstance(d.get("output", []), list))
-
 
     def steerable(self, agent: Any) -> bool:
         """Whether this call goes over the WebSocket mode, where a message typed while the model works steers the
@@ -447,21 +649,42 @@ class Responses:
         of its inbox), and the last one's status and usage (the earlier ones are counted here). A response that ends
         in a tool call is not continued by the service: what was steered at it stays in the inbox for the next call."""
         ws_mod = _wsclient()
+        ws_url = "ws" + url[len("http"):] if url.startswith("http") else url
+        u = urllib.parse.urlparse(ws_url)
+        # What the connection was opened with. A new token, session, address or proxy needs a new one.
+        key = (ws_url, tuple(sorted(headers.items())), ws_mod._proxy_for(u.scheme, u.hostname or ""))
+        keep = False                                          # the call ended cleanly: its socket serves the next
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
-            ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
-                                  timeout=response_timeout(agent), on_socket=tracker.track,
-                                  check_cancel=getattr(agent, "_check_cancel", None))
-            agent._response_started = True
+
+            taken = self._take_ws(key)
+            if taken is None:
+                opened = time.monotonic()
+                ws = ws_mod.WebSocket(ws_url, headers, timeout=response_timeout(agent), on_socket=tracker.track,
+                                      check_cancel=getattr(agent, "_check_cancel", None))
+            else:
+                ws, opened = taken
+            try:
+                if taken is None:
+                    _trace_note(agent, "websocket", connection="new", handshake_s=round(time.monotonic() - opened, 3))
+                else:
+                    tracker.track(ws.sock)                    # a cancel or stall of this call cuts it
+                    ws.sock.settimeout(response_timeout(agent))
+                    _trace_note(agent, "websocket", connection="reused")
+            except BaseException:
+                ws.close()
+                raise
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
             lock = threading.Lock()
-            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
+            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True,
+                                     "torn": False}
 
             def send_steer(text: str) -> bool:        # with the lock held
                 try:
                     ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
+                    state["torn"] = True              # part of a frame may be out: the next request would follow it
                     return False
                 state["pending"].append(text)
                 return True
@@ -484,13 +707,19 @@ class Responses:
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
+                agent._check_cancel()
+                # sendall can raise after some or even all bytes went out. The next send might be billed
+                # twice. Do not redial here or let a lost acknowledgement fall through to HTTP.
+                agent._response_started = True
                 ws.send_json(request)
                 watch.start()
                 while True:
                     try:
                         d = ws.recv_json()
-                    except (ws_mod.Closed, OSError) as exc:
-                        if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
+                    except (ws_mod.Closed, OSError, ValueError) as exc:
+                        if not state["current"]:
+                            raise WebSocketUnconfirmed() from None
+                        if watch.fired:
                             raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
                     watch.data()
@@ -503,6 +732,7 @@ class Responses:
                             if state["pending"]:
                                 state["accepted"].append(state["pending"].pop(0))
                     elif kind == "response.steer.failed":
+                        agent.check_provider_error(_stream_failure(d))
                         with lock:
                             if state["pending"]:
                                 state["pending"].pop(0)
@@ -524,20 +754,24 @@ class Responses:
                             items.add(d)
                         elif kind in ("response.completed", "response.incomplete"):
                             final = items.finish(d)
+                            if final.get("error"):
+                                raise _stream_failure(final)
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
                             last, streaming = final, False
                             ended = True
-                        elif kind == "response.failed":
-                            err = (d.get("response") or {}).get("error") or {}
-                            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-                        elif kind == "error":
-                            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
+                        elif kind in ("response.failed", "error"):
+                            raise _stream_failure(d)
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
-                            if calls or not (state["pending"] or state["accepted"]):
+                            # A continuation must not hide the preceding response's stop reason.
+                            if (calls or not (state["pending"] or state["accepted"])
+                                    or refusal_details(last) is not None):
+                                # A steer unanswered would have its answer arrive during the next call, and one
+                                # accepted but not continued here might be applied to the next response as well.
+                                keep = not (state["pending"] or state["accepted"] or state["torn"])
                                 state["current"], state["open"] = None, False   # what is left waits in the inbox
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
@@ -547,7 +781,19 @@ class Responses:
                     state["open"] = False
                 agent._steer = None
                 agent._resp = None
-                ws.close()
+                if not keep:
+                    ws.close()
+            if keep:
+                with tracker._lock:
+                    # A cut (cancel or stall) leaves the socket shut but not marked closed. Once the tracker lets go
+                    # of the call's sockets, a cancel that comes late cannot cut the one kept for the next call.
+                    keep = not (watch.fired or tracker._aborted or ws.closed)
+                    if keep:
+                        tracker._socks.clear()
+                if not keep:
+                    ws.close()
+        if keep:
+            self._keep_ws(ws, key, opened)
         result = dict(last or {})
         result["output"] = output
         result["_steered"] = consumed
@@ -732,7 +978,10 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 agent._resp = resp
                 try:
                     ctype = resp.headers.get("Content-Type") or ""
-                    if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
+                    sse = "event-stream" in ctype or (bool(body.get("stream")) and "json" not in ctype)
+                    status = getattr(resp, "status", None)
+                    agent._http_evidence = (status if type(status) is int else None, request_id(resp.headers), sse)
+                    if sse:
                         try:
                             with _StallWatch(tracker, stall_timeout(agent)) as watch:
                                 return read_stream(watch.lines(resp))
@@ -744,10 +993,11 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 finally:
                     agent._resp = None
     except urllib.error.HTTPError as exc:
+        rid = request_id(exc.headers)
         if 300 <= exc.code < 400:
             exc.close()
-            raise HTTPStatusError(exc.code, _REDIRECT_ERROR) from None
-        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
+            raise HTTPStatusError(exc.code, _REDIRECT_ERROR, request_id=rid) from None
+        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers), rid) from None
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -1038,6 +1288,46 @@ def _chat_mark_anthropic_cache(messages: list[dict[str, Any]]) -> list[dict[str,
     return out
 
 
+def _chat_chunks(deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reassemble Mistral's nested content for the next request, including signatures on closing deltas."""
+    parts: list[dict[str, Any]] = []
+    for delta in deltas:
+        if not isinstance(delta, dict):
+            continue
+        kind = delta.get("type")
+        last = parts[-1] if parts else {}
+        if kind == "text":
+            if last.get("type") != kind:
+                last = {**delta, "text": []}
+                parts.append(last)
+            last["text"].append(delta.get("text") or "")
+        elif kind == "thinking":
+            if last.get("type") != kind or last.get("closed") or last.get("signature"):
+                last = {"type": kind, "thinking": []}
+                parts.append(last)
+            last["thinking"].extend(delta.get("thinking") or [])
+            last.update({k: v for k, v in delta.items() if k != "thinking" and v is not None})
+        else:
+            parts.append(delta)
+    for part in parts:
+        if part.get("type") == "thinking":
+            part["thinking"] = _chat_chunks(part["thinking"])
+        elif part.get("type") == "text":
+            part["text"] = "".join(part["text"])
+    return parts
+
+
+def _strip_chat_thinking(message: dict[str, Any]) -> int:
+    """Mistral stores thinking in assistant content, not a separate reasoning_content field."""
+    parts = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(parts, list):
+        return 0
+    kept = [p for p in parts if not isinstance(p, dict) or p.get("type") != "thinking"]
+    if len(kept) != len(parts):
+        message["content"] = kept or ""
+    return len(parts) - len(kept)
+
+
 class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
@@ -1083,8 +1373,7 @@ class Chat:
     def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         msg = dict(resp.get("output") or {"role": "assistant", "content": ""})
         if not keep_reasoning:
-            for k in ("reasoning_content", "reasoning", "reasoning_details"):
-                msg.pop(k, None)
+            self.strip_reasoning([msg])
         calls = [{"call_id": c.get("id"), "name": (c.get("function") or {}).get("name"),
                   "arguments": (c.get("function") or {}).get("arguments") or "{}"} for c in msg.get("tool_calls") or []]
         return [msg], calls, _text(msg.get("content"))
@@ -1111,6 +1400,7 @@ class Chat:
     def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
         removed = 0
         for it in items:
+            removed += _strip_chat_thinking(it)
             for key in ("reasoning_content", "reasoning", "reasoning_details"):
                 if key in it:
                     del it[key]
@@ -1170,11 +1460,13 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(imagefiles.outgoing(agent, self.name)):
+        for it in self.normalize_parts(request_items(agent, self)):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
                     k: v for k, v in it.items() if k not in ("reasoning_content", "reasoning", "reasoning_details")}
+                if not send_reasoning and not (mistral and cfg.get("send_reasoning", "auto") == "auto"):
+                    _strip_chat_thinking(m)
                 has_reasoning = bool(m.get("reasoning_content") or m.get("reasoning") or m.get("reasoning_details"))
                 if not m.get("content") and not m.get("tool_calls") and not (send_reasoning and has_reasoning):
                     continue                # nothing to send (a cut-off reply); most APIs reject it
@@ -1217,28 +1509,40 @@ class Chat:
         if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
         url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
-        body = self.body(agent)
-        agent.sending(body, "messages")
+
+        def prepare() -> dict[str, Any]:
+            body = self.body(agent)
+            agent.sending(body, "messages")
+            return body
+
+        body = prepare()
         try:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
         except HTTPStatusError as exc:
             if exc.status == 400 and "stream_options" in exc.body and body.get("stream_options"):
+                agent.check_provider_error(exc)
                 agent._no_stream_options = True
-                body = self.body(agent)
-                agent.sending(body, "messages")
+                body = prepare()
                 out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
             else:
                 raise
         if isinstance(out, dict) and "output" in out and "usage" in out:   # assembled by read_stream
             return out
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
-        reply = check_json_reply(out, lambda d: bool(d.get("choices")) and isinstance(
-            (d["choices"][0] or {}).get("message"), dict) and (d["choices"][0] or {}).get("finish_reason") is not None)
-        return self.from_json(reply, used_ids=_chat_used_call_ids(agent))
+        def finished(data: dict[str, Any]) -> bool:
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                return False
+            choice = choices[0]
+            # A filter can withhold the whole message. Its decision is final, not a truncated response.
+            reason = choice.get("finish_reason")
+            return reason == "content_filter" or (reason is not None and isinstance(choice.get("message"), dict))
+
+        return self.from_json(check_json_reply(out, finished), used_ids=_chat_used_call_ids(agent))
 
     def from_json(self, data: dict[str, Any], used_ids: set[str] | None = None) -> dict[str, Any]:
         choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
+        msg = choice["message"] if isinstance(choice.get("message"), dict) else {}
         out: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
         if msg.get("tool_calls"):
             out["tool_calls"] = _fill_chat_call_ids(msg["tool_calls"], used_ids)
@@ -1246,44 +1550,52 @@ class Chat:
             out["reasoning_content"] = msg.get("reasoning_content") or msg.get("reasoning")
         if msg.get("reasoning_details"):
             out["reasoning_details"] = msg["reasoning_details"]
-        return {"output": out, "usage": self.usage(data.get("usage") or {}), "model": data.get("model"),
+        return {"output": out, "usage": self.usage(data.get("usage")), "model": data.get("model"),
                 "status": "incomplete" if choice.get("finish_reason") == "length" else "completed",
                 "refusal": {"type": "refusal"} if msg.get("refusal") or choice.get("finish_reason") == "content_filter"
                 else None,
                 "incomplete_details": {"reason": "length"} if choice.get("finish_reason") == "length" else None}
 
     @staticmethod
-    def usage(u: dict[str, Any]) -> dict[str, Any]:
-        details = u.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
-        written = int(details.get("cache_write_tokens") or 0)
+    def usage(u: Any) -> dict[str, Any]:
+        counters = UsageCounters(u)
+        u = counters.data
+        details = counters.mapping(u.get("prompt_tokens_details"))
+        cached = counters.count(details.get("cached_tokens")) or counters.count(u.get("prompt_cache_hit_tokens"))
+        written = counters.count(details.get("cache_write_tokens"))
+        reasoning = counters.mapping(u.get("completion_tokens_details")).get("reasoning_tokens")
         out: dict[str, Any] = {
-            "input_tokens": int(u.get("prompt_tokens") or 0),
+            "input_tokens": counters.count(u.get("prompt_tokens")),
             "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
-            "output_tokens": int(u.get("completion_tokens") or 0),
-            "output_tokens_details": {"reasoning_tokens": int(
-                (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
+            "output_tokens": counters.count(u.get("completion_tokens")),
+            "output_tokens_details": {"reasoning_tokens": counters.count(reasoning)},
         }
-        cost = u.get("cost")
-        if isinstance(cost, (int, float)):
-            out["cost_usd"] = float(cost)
+        if counters.incomplete:
+            out["_incomplete"] = True
+        if u.get("service_tier") in ("standard", "priority"):
+            out["service_tier"] = u["service_tier"]
+        if isinstance(u.get("cost"), (int, float)):
+            out["cost_usd"] = u["cost"]
         if u.get("is_byok") is True:
             breakdown = u.get("cost_details")
             upstream = breakdown.get("upstream_inference_cost") if isinstance(breakdown, dict) else None
             # The router fee alone is not the total on a bring-your-own-key call.
-            out["byok_cost_usd"] = out.get("cost_usd", 0.0) + upstream if (
-                type(upstream) in (int, float) and 0 <= upstream < float("inf")) else None
+            fee = out.get("cost_usd", 0)
+            out["byok_cost_usd"] = fee + upstream if (
+                type(upstream) in (int, float) and 0 <= upstream < 2**63
+                and type(fee) in (int, float) and 0 <= fee < 2**63) else None
         return out
 
     def read_stream(self, lines: Any, agent: Any) -> dict[str, Any]:
         content, reasoning, model, finish = "", "", None, None
+        blocks: list[dict[str, Any]] = []
         reasoning_details: list[dict[str, Any]] = []
         calls = _ChatCallAssembler()
-        usage: dict[str, Any] = {}
+        usage: Any = None
         done = False
         started_reasoning = False
         refused = False
-        for _event, data in iter_sse(lines):
+        for event, data in iter_sse(lines):
             if data.strip() == "[DONE]":
                 done = True
                 break
@@ -1291,28 +1603,51 @@ class Chat:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
-            if chunk.get("error"):
-                err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
-                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+            if chunk.get("error") or chunk.get("type") == "error" or event == "error":
+                raise _stream_failure(chunk)
             model = chunk.get("model") or model
-            if chunk.get("usage"):
-                usage = chunk["usage"]
+            # Counts are cumulative, not deltas. A finishing chunk may have partial or empty usage.
+            bill = chunk.get("usage")
+            if isinstance(bill, dict) and bill:
+                if not isinstance(usage, dict):
+                    usage = {}
+                for key, value in bill.items():
+                    previous = usage.get(key)
+                    if isinstance(value, dict) and isinstance(previous, dict):
+                        # Cache writes and reasoning tokens can be reported in different chunks.
+                        previous.update((k, v) for k, v in value.items() if v is not None)
+                    elif value is not None:
+                        usage[key] = value
+            elif usage is None:
+                usage = bill  # Preserve malformed standalone bills for UsageCounters.
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
                 refused = refused or bool(delta.get("refusal"))
                 if delta.get("reasoning_details"):
                     _merge_stream_list(reasoning_details, delta["reasoning_details"])
-                if delta.get("reasoning_content") or delta.get("reasoning"):
-                    piece = delta.get("reasoning_content") or delta.get("reasoning")
-                    if isinstance(piece, str):
-                        if not started_reasoning:
-                            started_reasoning = True
-                            agent._on_stream("response.reasoning_summary_part.added", {})
-                        reasoning += piece
-                        agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
-                if delta.get("content"):
-                    content += delta["content"]
-                    agent._on_stream("response.output_text.delta", {"delta": delta["content"]})
+                # Mistral transitions from nested thinking to a mixed list, then to plain answer deltas.
+                # Keep its native assistant content on replay; thinking is not an answer or a progress update.
+                text = delta.get("content")
+                piece = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(piece, str):
+                    reasoning += piece
+                if isinstance(text, list):
+                    if content:
+                        blocks.append({"type": "text", "text": content})
+                        content = ""
+                    blocks.extend(text)
+                    piece = "".join(_text(p.get("thinking")) for p in text
+                                    if isinstance(p, dict) and p.get("type") == "thinking") or piece
+                    text = _text(text)
+                elif isinstance(text, str):
+                    content += text
+                if isinstance(piece, str) and piece:
+                    if not started_reasoning:
+                        started_reasoning = True
+                        agent._on_stream("response.reasoning_summary_part.added", {})
+                    agent._on_stream("response.reasoning_summary_text.delta", {"delta": piece})
+                if isinstance(text, str) and text:
+                    agent._on_stream("response.output_text.delta", {"delta": text})
                 for tc in delta.get("tool_calls") or []:
                     calls.add(tc)
                 finish = choice.get("finish_reason") or finish
@@ -1324,6 +1659,10 @@ class Chat:
         agent._on_stream("response.completed", {})
         tool_calls = calls.finish(_chat_used_call_ids(agent))
         msg: dict[str, Any] = {"role": "assistant", "content": content or ("" if tool_calls else None)}
+        if blocks:
+            if content:
+                blocks.append({"type": "text", "text": content})
+            msg["content"] = _chat_chunks(blocks)
         if tool_calls:
             msg["tool_calls"] = tool_calls
         if reasoning:
@@ -1649,7 +1988,7 @@ class Anthropic:
         model = cfg["model"]
         old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
         max_tokens = int(cfg.get("max_output_tokens") or (64000 if old else MAX_TOKENS))
-        messages = self.materialize_images(self.joined_results(self.sendable(imagefiles.outgoing(agent, self.name))),
+        messages = self.materialize_images(self.joined_results(self.sendable(request_items(agent, self))),
                                            cfg.get("workdir") or "/app")
         system = takes_system(model)
         # A system message must precede an assistant message or end the list. One that does not (the person's next
@@ -1705,16 +2044,24 @@ class Anthropic:
                         with _StallWatch(tracker, stall_timeout(agent)) as watch:
                             for event in stream:
                                 watch.data()
+                                if event.type == "message_delta" and event.delta.stop_reason == "refusal":
+                                    # The SDK has already applied the final usage. A broken read of the
+                                    # trailing message_stop or EOF must not turn this decision into a retry.
+                                    msg = stream.current_message_snapshot
+                                    break
                                 self.relay(agent, event, kinds)
-                            watch.ended()
-                        msg = stream.get_final_message()
+                            else:
+                                watch.ended()
+                                msg = stream.get_final_message()
                     finally:
                         agent._resp = None
         except anthropic.APIStatusError as exc:
             if 300 <= exc.status_code < 400:
                 raise HTTPStatusError(exc.status_code, _REDIRECT_ERROR) from None
             body = json.dumps(exc.body) if isinstance(exc.body, (dict, list)) else str(exc.body or exc.message)
-            raise HTTPStatusError(exc.status_code, body, _retry_after(getattr(exc.response, "headers", None))) from None
+            response_headers = getattr(exc.response, "headers", None)
+            raise HTTPStatusError(exc.status_code, body, _retry_after(response_headers),
+                                  request_id(response_headers)) from None
         except anthropic.APITimeoutError:
             agent._check_cancel()
             raise TimeoutError("the Anthropic API timed out") from None
@@ -1744,7 +2091,8 @@ class Anthropic:
         u = self.usage(data)
         stop = data.get("stop_reason")
         agent._last_wire = None
-        if stop == "tool_use" and agent.cfg.get("cache_keepalive_s") and not agent._keepalive_off:
+        if (stop == "tool_use" and agent.cfg.get("cache_keepalive_s") and not agent._keepalive_off
+                and not u.get("_incomplete")):
             tokens = u["input_tokens_details"]
             agent._last_cache_tokens = tokens["cached_tokens"] + tokens["cache_write_tokens"]
             if agent._last_cache_tokens:
@@ -1761,11 +2109,15 @@ class Anthropic:
 
     @staticmethod
     def usage(data: dict[str, Any]) -> dict[str, Any]:
-        u = data.get("usage") or {}
-        read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
-        return {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
+        counters = UsageCounters(data.get("usage"))
+        u = counters.data
+        read = counters.count(u.get("cache_read_input_tokens"))
+        written = counters.count(u.get("cache_creation_input_tokens"))
+        return {"input_tokens": counters.count(u.get("input_tokens")) + read + written,
                 "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                "output_tokens": int(u.get("output_tokens") or 0), "output_tokens_details": {"reasoning_tokens": 0}}
+                "output_tokens": counters.count(u.get("output_tokens")),
+                "output_tokens_details": {"reasoning_tokens": 0},
+                **({"_incomplete": True} if counters.incomplete else {})}
 
     def keepalive(self, agent: Any, token: str, wire: dict[str, Any], tracker: _SocketTracker) -> dict[str, Any]:
         # The zero-output Messages API is non-streaming. Never fall back to generating a reply.
@@ -1774,7 +2126,8 @@ class Anthropic:
         with anthropic_client(token, url, timeout=min(response_timeout(agent), 30), google=google) as client:
             _hook_httpx_sockets(client, tracker)
             msg = client.beta.messages.create(**{**wire, "max_tokens": 0})
-            return self.usage(msg.to_dict())
+            data = msg.to_dict()
+            return {"usage": self.usage(data), "stop_reason": data.get("stop_reason")}
 
     @staticmethod
     def relay(agent: Any, event: Any, kinds: dict[int, str]) -> None:
@@ -1849,7 +2202,7 @@ class Copilot(Chat):
                                   "modes, request_extra and max_output_tokens are not supported.")
         if self.bridge is None:
             self.bridge = copilot.Bridge()
-        body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
+        body = {"model": cfg["model"], "prompt": agent.prompt, "items": request_items(agent, self),
                 "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
         agent.sending(body, "items")
         agent._last_transport = "copilot-sdk"

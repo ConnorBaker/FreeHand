@@ -21,7 +21,7 @@ from fakes import (FakeResponses, call, developer_texts, load_runtime, make_sess
                    stream_events, transcript)
 from repl_driver import Driver, wait_until
 from freehand import cli, session, ui
-from freehand.runtime import agent as runtime, progress
+from freehand.runtime import agent as runtime, calltrace, progress
 
 
 # ---- turns ------------------------------------------------------------------------------------------------------------ #
@@ -66,6 +66,11 @@ def test_a_session_open_in_two_processes_takes_up_the_others_turns_and_counts(tm
     assert meta["model_calls"] == 4
     users = [i["content"][0]["text"] for i in transcript(h) if i.get("role") == "user"]
     assert users == ["hello", "Remember the word BANANA.", "Which word?", "And now?"]
+    trace = calltrace.Reader(calltrace.trace_dir(h))
+    assert list(trace.requests) == [1, 2, 3, 4]
+    assert [trace.body(n) for n in trace.requests] == srv.requests
+    assert all(trace.check(n) for n in trace.requests)
+    assert [trace.output(n)[-1]["content"][0]["text"] for n in trace.requests] == ["Hi.", "noted", "BANANA", "again"]
 
 
 def test_finish_is_not_a_tool_and_a_reply_ends_the_turn(tmp_path):
@@ -364,7 +369,10 @@ def test_esc_stops_a_running_command_and_the_session_goes_on(tmp_path):
         srv.close()
     sent = srv.requests[1]["input"]
     outputs = [i["output"] for i in sent if i.get("type") == "function_call_output"]
-    assert outputs == ["[interrupted by the user before this finished]"]
+    journal = (drv.app.agent.log_dir / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    exit_record, = (e for e in map(json.loads, journal) if e["kind"] == "tool_result" and e["tool"] == "bash")
+    assert exit_record["stop_requested"] and exit_record["exit_code"] != 0
+    assert len(outputs) == 1 and f"[exit {exit_record['exit_code']}," in outputs[0]
     assert any("interrupted your previous turn" in t for t in developer_texts(sent))
 
 
@@ -472,7 +480,7 @@ def test_esc_esc_rewinds_the_conversation_and_the_files_to_before_a_message(tmp_
     assert "Rewound to before “second message”" in drv.out
 
 
-def test_a_rewound_message_stays_removed_when_an_earlier_context_edit_is_rejected(tmp_path, monkeypatch):
+def test_a_rewound_message_stays_removed_after_a_locally_rejected_edit(tmp_path, monkeypatch):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -511,8 +519,8 @@ def test_a_rewound_message_stays_removed_when_an_earlier_context_edit_is_rejecte
     finally:
         server.shutdown()
         server.server_close()
-    assert len(requests) == 4 and orphan in requests[2] and orphan not in requests[3]
-    assert [ui.user_item_text(i) for i in requests[3] if i.get("role") == "user"] == ["first", "kept", "again"]
+    assert len(requests) == 3 and all(orphan not in items for items in requests)
+    assert [ui.user_item_text(i) for i in requests[-1] if i.get("role") == "user"] == ["first", "kept", "again"]
 
 
 def test_the_terminal_names_a_session_after_its_first_exchange(tmp_path, monkeypatch):

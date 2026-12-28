@@ -47,6 +47,16 @@ class Client:
             raw = exc.read()
             return exc.code, json.loads(raw) if raw.startswith(b"{") else {"text": raw.decode()}
 
+    def wait_idle(self, sid):
+        def finished():
+            status, data = self.request(f"/api/sessions/{sid}")
+            if status == 409 and data.get("code") == "history_changed":
+                return False  # The journal grew while this snapshot was being read.
+            assert status == 200, data
+            return data["history"] and not data["state"]["busy"]
+
+        wait_until(finished, what=f"the turn to end in {sid}")
+
     def raw(self, path):
         req = urllib.request.Request(self.base + path, headers={"Authorization": f"Bearer {self.hub.token}"})
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -938,9 +948,9 @@ def test_the_sidebar_lists_projects_with_their_sessions_and_one_is_added_and_tak
         ids = []
         for folder in (here, there):
             ids.append(client.request("/api/sessions", {"cwd": folder})[1]["id"])
-            client.request(f"/api/sessions/{ids[-1]}/message", {"text": "hello"})
-            wait_until(lambda: client.request(f"/api/sessions/{ids[-1]}")[1]["history"][-1:]
-                       and not client.request(f"/api/sessions/{ids[-1]}")[1]["state"]["busy"], what="the turn to end")
+            path = f"/api/sessions/{ids[-1]}"
+            assert client.request(path + "/message", {"text": "hello"})[0] == 200
+            client.wait_idle(ids[-1])
     finally:
         srv.close()
 
@@ -1043,7 +1053,7 @@ def test_a_branch_does_not_inherit_a_journal_line_caught_mid_write(project):
         assert status == 200 and journal.read_bytes() == before
         bid = made["id"]
         project.request(f"/api/sessions/{bid}/message", {"text": "another way"})
-        wait_until(lambda: not project.request(f"/api/sessions/{bid}")[1]["state"]["busy"], what="the branch turn")
+        project.wait_idle(bid)
         opened = project.request(f"/api/sessions/{bid}")[1]
     finally:
         srv.close()
@@ -1099,7 +1109,7 @@ def test_a_session_is_listed_under_its_first_line_while_its_first_turn_runs(proj
         assert titles() == ["why is the build slow?"]                         # before the model has answered
     finally:
         gate.set()
-        wait_until(lambda: not project.request(f"/api/sessions/{sid}")[1]["state"]["busy"], what="the turn")
+        project.wait_idle(sid)
         srv.close()
 
 
@@ -1123,18 +1133,18 @@ def test_a_session_is_listed_from_its_first_message_and_projects_keep_the_order_
             return [(p["path"], [s["id"] for s in p["sessions"]]) for p in client.request("/api/state")[1]["projects"]]
 
         a = client.request("/api/sessions", {"cwd": here})[1]["id"]
-        client.request(f"/api/sessions/{a}/message", {"text": "slow one"})
+        assert client.request(f"/api/sessions/{a}/message", {"text": "slow one"})[0] == 200
         wait_until(lambda: srv.requests, what="the first call")
         assert (here, [a]) in listed()                                       # listed while its first turn runs
-        wait_until(lambda: not client.request(f"/api/sessions/{a}")[1]["state"]["busy"], what="the turn to end")
+        client.wait_idle(a)
         b = client.request("/api/sessions", {"cwd": there})[1]["id"]
-        client.request(f"/api/sessions/{b}/message", {"text": "hello"})
-        wait_until(lambda: not client.request(f"/api/sessions/{b}")[1]["state"]["busy"], what="the second turn")
+        assert client.request(f"/api/sessions/{b}/message", {"text": "hello"})[0] == 200
+        client.wait_idle(b)
         assert [p for p, _ in listed()][:2] == [there, here]
         session.set_title(session.sessions_dir() / a, "renamed")            # activity that is not a message
         assert [p for p, _ in listed()][:2] == [there, here]                 # moves nothing
-        client.request(f"/api/sessions/{a}/message", {"text": "back here"})
-        wait_until(lambda: not client.request(f"/api/sessions/{a}")[1]["state"]["busy"], what="the third turn")
+        assert client.request(f"/api/sessions/{a}/message", {"text": "back here"})[0] == 200
+        client.wait_idle(a)
         assert [p for p, _ in listed()][:2] == [here, there]
     finally:
         srv.close()
@@ -1493,6 +1503,20 @@ def test_a_stopped_turn_read_back_ends_when_it_was_stopped(tmp_path):
     events = control.history(tmp_path)
     assert events[-1] == {"type": "interrupt", "at": 140.0}
     assert events[-2]["status"] == "stopped"             # stopped by the person, not "no result"
+
+
+@pytest.mark.parametrize("code,stop,timeout,expected", [(-15, True, False, "stopped"), (0, True, False, "stopped"),
+                                                     (-9, True, True, "killed after 1.0s"),
+                                                     (19, False, False, "exit 19 · 1.0s")])
+def test_replay_distinguishes_a_stop_request_from_a_timeout_or_failure(tmp_path, code, stop, timeout, expected):
+    output = tmp_path / "out"
+    output.write_text("$ wait\npartial output\n")
+    records = [{"kind": "tool_call", "tool": "bash", "args": json.dumps({"command": "wait"})},
+               {"kind": "tool_result", "tool": "bash", "exit_code": code, "output": str(output),
+                "stop_requested": stop, "killed": timeout, "duration_s": 1.0, "ts": 2.0}]
+    tool, = control.history(tmp_path, records)
+    assert tool["status"] == expected and not tool["ok"]
+    assert tool["at"] == 2.0 and tool["output"] == "partial output"
 
 
 def test_a_model_and_effort_chosen_while_the_model_works_are_set_when_the_turn_ends(tmp_path, client, monkeypatch):
@@ -2167,6 +2191,32 @@ def test_opening_before_the_assistant_record_is_written_keeps_the_stream(project
     saved = project.request(path)[1]
     assert not saved["said"]
     assert [e["text"] for e in saved["history"] if e["type"] == "assistant"] == [answer]
+
+
+@pytest.mark.parametrize("end", ["remove", "shutdown"])
+def test_session_owner_releases_its_idle_socket(tmp_path, end):
+    from fake_ws import FakeResponsesWS
+
+    srv = FakeResponsesWS([[say("ready")]])
+    httpd, hub = server.make_server(tmp_path)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        c = hub.create(tmp_path)
+        c.agent.cfg["mid_turn_steering"] = True
+        assert c.send("once") == "started"
+        c.worker.join(8)
+        assert not c.busy and srv.handshakes == 1
+        idle = c.agent.provider._idle[0]
+        assert not idle.closed
+        if end == "remove":
+            hub.remove(c.dir.name)
+        else:
+            httpd.server_close()
+        assert idle.closed and c.agent.provider._idle is None
+    finally:
+        httpd.server_close()
+        srv.close()
 
 
 def test_browsing_idle_sessions_releases_old_histories_and_stops_their_watchers(client, monkeypatch):

@@ -184,7 +184,8 @@ def test_failed_repair_keeps_images_and_skips_only_the_same_summary_on_resume(tm
     a.call_model = reject
     assert a.run_turn(interactive=True)[0] == "error"
     assert seen == ["summary", "image", "other"]
-    assert transcript(a.h) == original
+    assert transcript(a.h) == original and a.meta["model_calls"] == 1
+    assert json.loads((a.state_dir / "transcript.last_good.json").read_text())["items"] == original
     resumed = mod.Agent(a.h)
     assert resumed.start()
     resumed.queue_message("try again")
@@ -209,25 +210,32 @@ def test_rejected_compaction_restores_history_and_stops_before_paying_again(tmp_
         a.cfg["context_window"] = c.context_tokens(a) + 1000
     original = copy.deepcopy(a.items)
     a.queue_message("first follow-up")
+    from test_anthropic_images import PNG
+    image = mod.image_part(PNG)
     seen = []
 
     def respond():
         seen.append(a._compacting)
         if a._compacting:
             if mode == "overflow":
-                a.queue_message("during forced summary")
+                a.queue_message("during forced summary", [image])
             return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
-        if mode == "overflow" and len(seen) == 1:
-            raise mod.ModelError(400, "prompt is too long")
+        if mode == "overflow":
+            if len(seen) == 1:
+                raise mod.ModelError(400, "prompt is too long")
+            if "input_image" in json.dumps(a.items):
+                raise mod.ModelError(400, "Invalid image")
         raise mod.ModelError(400, "messages.1.content: invalid type")
 
     a.call_model = respond
     status, reason = a.run_turn(interactive=True)
     assert status == "error" and "compact" in reason and "invalid type" in reason
-    assert seen == ([False] if mode == "overflow" else []) + [True, False]
+    assert seen == ([False, True, False, False] if mode == "overflow" else [True, False])
     expected = original + [user("first follow-up")]
     if mode == "overflow":
+        # A failed repair must not strip images from the rollback copy of a late message.
         expected.append(user("during forced summary"))
+        expected[-1]["content"].append({**image, "image_url": "freehand-image:" + mod.sha(PNG)})
     assert transcript(a.h) == a.items == expected
     assert not a.edited_pending and a.meta["model_calls"] == 1 and a.meta["cost_usd"] > 0
     assert len(list(a.out_dir.glob("compaction-*.json"))) == 1
@@ -369,6 +377,9 @@ def test_failed_summary_keeps_original_context_and_settings(tmp_path, bad):
     original_cfg, original_prompt = a.cfg, a.prompt
     a.meta["last_context_tokens"] = 5000
     a.request_ends = [1, 2]
+    events = []
+    a.compaction_event = lambda kind, **fields: events.append((kind, fields.get("error", "")))
+
     def respond():
         if bad == "cancel":
             raise mod.Cancelled()
@@ -383,8 +394,16 @@ def test_failed_summary_keeps_original_context_and_settings(tmp_path, bad):
     if bad == "cancel":
         with pytest.raises(mod.Cancelled):
             a.compact_context()
+    elif bad == "refusal":
+        with pytest.raises(mod._AuxiliaryRefusal):
+            a.compact_context()
     else:
         assert not a.compact_context()
+        assert events[-1][0] == "compaction_failed"
+        reasons = {"empty": "the summary came back empty", "tool": "the model called a tool",
+                   "incomplete": "the summary did not finish"}
+        if bad in reasons:
+            assert events[-1][1].startswith(reasons[bad])
     assert a.items == original and transcript(a.h) == original
     assert a.cfg is original_cfg and a.prompt == original_prompt
     assert a.meta["last_context_tokens"] == 5000
@@ -439,6 +458,30 @@ def test_overflow_summarizes_once_then_retries(tmp_path, error):
     a.call_model = respond
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
+
+
+# Wording from pi-mono's packages/ai/src/utils/overflow.ts; a missed match would bypass the fallback summary.
+OVERFLOW_WORDING = {
+    "bedrock": '{"message":"Input is too long for requested model."}',
+    "qwen": '{"error":{"code":"invalid_parameter_error","message":"Range of input length should be [1, 129024]"}}',
+    "zhipu-cn": '{"error":{"code":"1261","message":"Prompt exceeds max length"}}',
+    "copilot": "prompt token count of 140000 exceeds the limit of 128000",
+    "openrouter-poolside": "Input length 300000 exceeds the maximum allowed input length of 262144 tokens.",
+    "together": "The input (300000 tokens) is longer than the model's context length (131072 tokens).",
+    "lm-studio": "The number of tokens to keep from the initial prompt is greater than the context length.",
+    "ds4": "Prompt has 140,000 tokens, but the configured context size is 131,072 tokens",
+}
+
+
+@pytest.mark.parametrize("service", sorted(OVERFLOW_WORDING))
+def test_service_overflow_wording(service):
+    assert c.overflow(providers.HTTPStatusError(400, OVERFLOW_WORDING[service]))
+
+
+def test_throttling_that_mentions_tokens_is_not_an_overflow():
+    # Bedrock words throttling as "Too many tokens"; a summary would not help and a retry might.
+    assert not c.overflow(providers.HTTPStatusError(400, "ThrottlingException: Too many tokens, please wait "
+                                                         "before trying again."))
 
 
 def test_overflow_recovery_is_bounded_even_when_new_context_is_still_too_large(tmp_path):
@@ -577,12 +620,12 @@ def test_headless_events_and_main_request_baseline_follow_compaction(tmp_path):
         server.close()
 
 
-def summarizing(a):
+def summarizing(a, input_tokens=100):
     seen = []
     def respond():
         seen.append(a._compacting)
         return {"status": "completed", "output": [say("checkpoint" if a._compacting else "finished")],
-                "usage": {"input_tokens": 100, "output_tokens": 20}}
+                "usage": {"input_tokens": input_tokens, "output_tokens": 20}}
     a.call_model = respond
     return seen
 
@@ -602,6 +645,15 @@ def test_with_summaries_off_a_fallback_waits_for_the_window_edge(tmp_path):
     assert event["reason"] == "fallback" and event["fallback"] is True
     from freehand import ui
     assert ui.compaction_note(event).startswith("Context nearly full, compacted as a fallback: ")
+
+
+def test_fallback_uses_reported_usage_when_estimate_is_low(tmp_path):
+    a, _ = agent(tmp_path, context_window=10000, compaction={"enabled": False, "reserve_tokens": 1000})
+    seen = summarizing(a, input_tokens=9100)
+    assert c.context_tokens(a) < 9000
+    assert a.run_turn(interactive=True) == ("replied", "finished")
+    assert a.submit("continue") == ("replied", "finished")
+    assert seen == [False, True, False]
 
 
 def test_fallback_needs_a_known_window_before_the_overflow(tmp_path):
@@ -686,6 +738,16 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         assert not server.requests
     finally:
         server.close()
+
+
+def test_skipped_summary_differentiates_limits():
+    from freehand.runtime.agent import _summary_problem
+
+    for reason in ("max_output_tokens", "length", "max_tokens"):
+        resp = {"status": "incomplete", "incomplete_details": {"reason": reason}}
+        assert _summary_problem(resp, [], "partial", 400) == "the summary was cut off at its limit of 400 output tokens"
+    resp = {"status": "incomplete", "stop_reason": "model_context_window_exceeded"}
+    assert "did not fit the model's window" in _summary_problem(resp, [], "", 400)
 
 
 @pytest.mark.parametrize("last", ["ok", "full", "bad_summary", "rejected"])

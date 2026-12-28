@@ -1,18 +1,23 @@
 """A scripted Responses API in WebSocket mode, for mid-turn steering. Each script entry answers one response.create:
 a list of output items, or {"output": [...], "hold": True, "continue": [...]} for a response that waits (up to a few
 seconds) for a `response.steer`, accepts it, ends, and is continued in a new response with the "continue" output (or
-not continued when "continue" is None, as the service does after a tool call)."""
+not continued when "continue" is None, as the service does after a tool call; "accept": False leaves the steer
+unanswered). {"error": code} answers with an `error` event, {"drop": True} hangs up on the request unanswered,
+{"stall": True} sends only pings.
+Connections stay open across requests, as the service keeps them; drop() hangs up on every one."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
 import queue
+import socket
 import struct
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fakes import stream_events
+from fakes import SERVER_POLL_INTERVAL, stream_events
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -44,6 +49,9 @@ class FakeResponsesWS:
         self.steers: list[dict] = []
         self.http: list[dict] = []             # bodies POSTed over HTTP (the fallback)
         self.holding = threading.Event()       # a held response is waiting for a steer
+        self.handshakes = 0
+        self.dropped: list[dict] = []          # response.create bodies hung up on
+        self.conns: list[socket.socket] = []
         srv = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -67,6 +75,7 @@ class FakeResponsesWS:
                 self.wfile.write(data)
 
             def do_GET(self):
+                srv.handshakes += 1
                 if refuse:
                     self.send_response(refuse)
                     self.send_header("Content-Length", "2")
@@ -80,6 +89,8 @@ class FakeResponsesWS:
                 self.send_header("Sec-WebSocket-Accept", accept.decode())
                 self.end_headers()
                 self.wfile.flush()
+                self.close_connection = True
+                srv.conns.append(self.connection)
                 inbox: queue.Queue = queue.Queue()
 
                 def reader():
@@ -90,7 +101,9 @@ class FakeResponsesWS:
                                 break
                             if op == 1:
                                 inbox.put(json.loads(data))
-                    except Exception:  # noqa: BLE001
+                    except (OSError, ValueError, struct.error):
+                        pass
+                    finally:
                         inbox.put(None)
                 threading.Thread(target=reader, daemon=True).start()
                 send = lambda ev: (self.wfile.write(_frame(ev)), self.wfile.flush())   # noqa: E731
@@ -99,11 +112,29 @@ class FakeResponsesWS:
                     msg = inbox.get()
                     if msg is None or msg.get("type") != "response.create":
                         return
-                    srv.creates.append(msg)
                     entry = srv.script.pop(0) if srv.script else [{"type": "message", "role": "assistant",
                                                                    "content": [{"type": "output_text",
                                                                                 "text": "script exhausted"}]}]
                     spec = entry if isinstance(entry, dict) else {"output": entry}
+                    if spec.get("drop"):
+                        srv.dropped.append(msg)
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
+                    srv.creates.append(msg)
+                    if spec.get("error"):
+                        send({"type": "error", "error": {"type": "invalid_request_error", "code": spec["error"],
+                                                         "message": spec["error"]}})
+                        continue
+                    if spec.get("stall"):
+                        send({"type": "response.created", "response": {"id": "stall"}})
+                        try:
+                            for _ in range(250):              # until the client hangs up
+                                self.wfile.write(b"\x89\x00")
+                                self.wfile.flush()
+                                time.sleep(0.02)
+                        except OSError:
+                            pass
+                        return
                     k += 1
                     resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": spec["output"],
                             "usage": {"input_tokens": 100, "output_tokens": 5}}
@@ -120,8 +151,9 @@ class FakeResponsesWS:
                         steer = None
                     if steer and steer.get("type") == "response.steer":
                         srv.steers.append(steer)
-                        send({"type": "response.steer.accepted", "steer": {"id": "steer1",
-                                                                         "previous_response_id": steer.get("previous_response_id")}})
+                        if spec.get("accept", True):
+                            send({"type": "response.steer.accepted", "steer": {
+                                "id": "steer1", "previous_response_id": steer.get("previous_response_id")}})
                     send(events[-1])
                     if steer and spec.get("continue") is not None:
                         k += 1
@@ -132,8 +164,17 @@ class FakeResponsesWS:
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL},
+                         daemon=True).start()
+
+    def drop(self):
+        for conn in self.conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def close(self):
+        self.drop()
         self.httpd.shutdown()
         self.httpd.server_close()

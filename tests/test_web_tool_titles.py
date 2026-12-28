@@ -73,6 +73,17 @@ def test_failed_described_command_opens_source_and_error_without_losing_title(pa
     assert page.eval(f"{STEP}.querySelector('summary .cmd').textContent") == "检查回归测试"
 
 
+def test_missing_recording_keeps_the_exit_and_does_not_claim_empty_output(page):
+    start(page, description="Check logs", command="true")
+    page.set_viewport(390, 844)
+    warning = "exit 0; recorded output unavailable"
+    page.eval(f"show({{type:'tool_end',ok:true,status:'{warning}',output:'',output_missing:true}})")
+    assert page.eval(f"{STEP}.querySelector('.status').innerText") == warning
+    assert not page.eval(f"{STEP}.classList.contains('failed')")
+    assert not page.eval(f"{STEP}.querySelector('.tool-output').textContent")
+    assert page.eval("document.documentElement.scrollWidth <= innerWidth")
+
+
 def test_description_and_raw_source_are_plain_text_and_full_source_is_not_truncated(page):
     command = "printf '<script>not executable in the browser</script>'\n" + "# long source\n" * 100
     description = '<img src=x onerror="window.badTitle=true">检查 & 验证'

@@ -107,6 +107,7 @@ def test_overloaded_and_rate_limited_calls_are_retried(tmp_path, monkeypatch):
         h = anthropic_session(tmp_path, srv.url, monkeypatch)
         mod = load_runtime(h)
         mod.RETRY_DELAY_S = 0.01
+        mod.RATE_LIMIT_DELAY_S = 0.01
         agent = mod.Agent(h)
         assert agent.run() == 0
     finally:
@@ -1011,9 +1012,11 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
         {"type": "reasoning", "id": "rs_org", "summary": [], "encrypted_content": "e1"},
         {"type": "reasoning", "id": "rs_pfx", "summary": [], "encrypted_content": "e2"},
         {"type": "reasoning", "id": "rs_keep", "summary": [], "encrypted_content": "e3"},
-        {"type": "reasoning", "id": "rs_new", "summary": [], "encrypted_content": "e4"},
+        {"type": "reasoning", "id": [], "encrypted_content": "malformed"},
         {"type": "reasoning", "summary": [], "encrypted_content": "e_noid"},
+        {"type": "reasoning", "id": "rs_pfx", "summary": []},  # no encrypted content: never sent
         {"type": "message", "role": "assistant", "id": "rs_org", "content": [{"type": "output_text", "text": "ok"}]},
+        {"type": "reasoning", "id": "rs_new", "summary": [], "encrypted_content": "e4"},
     ]
     entries = [
         {"type": "reasoning", "id": "rs_org", "action": "removed", "reason": "organization_mismatch"},
@@ -1024,15 +1027,17 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
         {"type": "reasoning", "id": "", "action": "removed"},
         "malformed",
     ]
-    dropped = providers.Responses.prune_transformations(items, entries, keep_ids={"rs_new"})
+    dropped = providers.Responses.prune_transformations(items, entries, input_end=len(items) - 1)
     assert dropped == 2
     remaining = [(it.get("type"), it.get("id")) for it in items]
     assert remaining == [
         ("message", None),
         ("reasoning", "rs_keep"),
-        ("reasoning", "rs_new"),
+        ("reasoning", []),
         ("reasoning", None),
+        ("reasoning", "rs_pfx"),
         ("message", "rs_org"),
+        ("reasoning", "rs_new"),
     ]
 
 
@@ -1047,7 +1052,8 @@ def test_official_astra_caches_instructions_only_in_the_outgoing_prefix():
     expected = dict(original, instructions="", input=[api.note("fixed"), user, status])
     agent.cfg["api_base"] = api.api_base + "/"
     for plan in (True, False, True):
-        assert api.body(agent, plan) == expected
+        # Only API-key requests ask for encrypted reasoning, even on the same Astra route.
+        assert api.body(agent, plan) == (expected if plan else {**expected, "include": ["reasoning.encrypted_content"]})
         assert agent.items == [user, status]
     agent.cfg["cache_instructions"] = False  # A session saved before automatic caching.
     assert api.body(agent, plan=True) == expected

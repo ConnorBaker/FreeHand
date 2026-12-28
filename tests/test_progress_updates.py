@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -88,11 +89,11 @@ def test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls(tmp_
         assert len(srv.requests) == 7
         assert ("## Progress updates" in json.dumps(srv.requests[0])) is enabled
         for i, request in enumerate(srv.requests):
-            assert (progress.REMINDER in json.dumps(request)) is (enabled and i >= 5)
+            assert json.dumps(request).count(progress.REMINDER) == int(enabled and i == 5)
         notes = json.dumps(transcript(a.h))
-        assert notes.count(progress.REMINDER) == int(enabled)
+        assert progress.REMINDER not in notes
         records = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
-        assert len([r for r in records if r["kind"] == "progress_reminder"]) == int(enabled)
+        assert [r["text"] for r in records if r["kind"] == "progress_reminder"] == [progress.REMINDER] * int(enabled)
     finally:
         srv.close()
 
@@ -161,3 +162,27 @@ def test_prompt_reloads_do_not_duplicate_and_disabling_restores_original(tmp_pat
 
 def test_progress_module_parses_on_python_39():
     ast.parse(Path(progress.__file__).read_text(), feature_version=(3, 9))
+
+
+def test_only_current_meter_is_sent_and_new_user_input_stays_last():
+    provider = providers.Responses()
+    meter = ("[harness] turn 4 | context 10 / 100,000 tokens | total in 1,000 (cached 40) out 35 | "
+             "$1.00 | 0.5 min elapsed")
+    a = SimpleNamespace(cfg={}, request_note=meter, initial_meter=True)
+    note = provider.note(meter)
+    advice = provider.note("[harness] turn 4 | context 10 tokens | read the test results")
+    quoted = provider.user([{"type": "input_text", "text": meter}])
+    before = [provider.note(meter + "\n" + progress.REMINDER), advice, quoted]
+    assert progress.old_note(note) and not progress.old_note(quoted)
+    assert progress.for_request(a, provider, before) == [advice, note, quoted]
+    assert progress.REMINDER in str(before[0])
+
+
+def test_claude_combined_system_message_cannot_pollute_the_prior_turn():
+    a = SimpleNamespace(cfg={"model": "claude-opus-5-5"}, request_note=progress.REMINDER)
+    provider = providers.get(providers.ANTHROPIC)
+    before = [{"role": "system", "content": "keep this"}]
+    sent = progress.for_request(a, provider, before)
+    assert progress.REMINDER in json.dumps(sent) and before[0]["content"] == "keep this"
+    output = {"role": "tool", "content": progress.REMINDER}
+    assert progress.for_request(a, provider, [output])[0] == output

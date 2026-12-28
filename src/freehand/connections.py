@@ -11,7 +11,7 @@ import uuid
 import urllib.error
 
 from freehand import session
-from freehand.runtime import auth, osutil, providers
+from freehand.runtime import auth, providers
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -398,30 +398,31 @@ def move_session(agent: Any, changes: dict, removed: list[str]) -> bool:
     """Point a running session at another saved connection, between turns. Another API format converts the
     transcript, as a gateway's /model switch does. The same format only changes where requests go: reasoning the new
     service rejects is removed by the runtime's own recovery. Returns whether the transcript was converted."""
-    before, provider = agent.cfg.get("connection_id"), changes["provider"]
-    converted = provider != agent.provider.name
-    if converted:
-        agent.switch_api(changes["model"], provider,
-                         **{k: v for k, v in changes.items() if k not in ("model", "provider")})
-    else:
-        if hasattr(agent.provider, "close"):
-            agent.provider.close()                       # a connection kept open belongs to the old address
-        agent.provider = providers.get(provider)
-        agent.cfg.update(changes)
-        agent.request_ends = []                          # cache points of the old service
-        agent._last_wire, agent._keepalive_off = None, False
-    for key in removed:
-        agent.cfg.pop(key, None)
-    agent.journal("connection_switch", model=changes["model"], before=before, after=changes["connection_id"])
-    return converted
+    with agent._session_lock():
+        before, provider = agent.cfg.get("connection_id"), changes["provider"]
+        converted = provider != agent.provider.name
+        # Reconcile any unfinished batch in its native format, before changing the provider or the endpoint.
+        cfg = agent.prepare_history_change()
+        cfg.update(changes)
+        for key in removed:
+            cfg.pop(key, None)
 
+        def commit_route() -> None:
+            session._atomic_write_json(agent.h / "config.json", cfg)
+            agent.journal("connection_switch", model=changes["model"], before=before, after=changes["connection_id"])
 
-def write_session_route(path: Path, changes: dict, removed: list[str]) -> None:
-    cfg = json.loads(osutil.read_text(path))
-    cfg.update(changes)
-    for key in removed:
-        cfg.pop(key, None)
-    session._atomic_write_json(path, cfg)
+        if converted:
+            agent._switch_api_locked(changes, commit_route, tuple(removed))
+        else:
+            commit_route()
+            agent.close_transport()                       # an open connection belongs to the old address
+            agent.provider = providers.get(provider)
+            agent.cfg.update(changes)
+            agent.request_ends = []                       # cache points of the old service
+            agent._last_wire, agent._keepalive_off = None, False
+            for key in removed:
+                agent.cfg.pop(key, None)
+        return converted
 
 
 def models(request: dict, cwd: Path) -> dict:

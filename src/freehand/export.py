@@ -19,6 +19,7 @@ from freehand.runtime import osutil
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
+MISSING_OUTPUT = "recorded output unavailable"
 
 
 def _journal_lines(d: Path) -> Iterator[bytes]:
@@ -226,16 +227,34 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
         yield pending
 
 
-def bash_output(entry: dict[str, Any]) -> str:
-    """The command's full output from its output file, without the "$ command" line the file starts with."""
-    result = entry.get("result") or {}
-    try:
-        text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
-    except (OSError, ValueError):
+def bash_output(result: dict[str, Any], command: str | None = None) -> str | None:
+    """The recorded output without the command header, or None if the recorded file is unavailable."""
+    name = result.get("output")
+    if not name:                                    # older entries need not have a recording
         return ""
-    command = entry["args"].get("command")
+    try:
+        path = Path(name)
+        if osutil.is_link(path) or not path.is_file():
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, TypeError, ValueError):
+        return None
     prefix = f"$ {command}\n" if isinstance(command, str) else None
     return text[len(prefix):] if prefix and text.startswith(prefix) else text.split("\n", 1)[-1]
+
+
+def bash_result(entry: dict[str, Any]) -> tuple[str, str]:
+    """Keep the full output separate so the browser can parse the receipt without copying the whole log."""
+    r = entry["result"]
+    output = bash_output(r, entry["args"].get("command"))
+    took = f"{float(r.get('duration_s') or 0):.1f}s"
+    tail = f"[killed after {took} timeout]" if r.get("killed") else f"[exit {r.get('exit_code')}, {took}]"
+    if output is None:
+        missing = f"[exit {r.get('exit_code')}; {MISSING_OUTPUT}]"
+        tail = missing + "\n" + tail if r.get("killed") else missing
+    if r.get("cleanup_unverified"):
+        tail += "\n[descendant cleanup unverified]"
+    return (output or "").rstrip("\n"), tail
 
 
 def _with_pictures(d: Path, entries: Iterable[dict[str, Any]], image_offset: int) -> Iterator[dict[str, Any]]:
@@ -502,7 +521,8 @@ def export_html(d: Path) -> str:
             ok = r.get("exit_code") == 0 and not r.get("killed")
             side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
-            lines = bash_output(e).rstrip("\n").splitlines()
+            output = bash_output(r, command)
+            lines = (output or "").rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
@@ -512,7 +532,14 @@ def export_html(d: Path) -> str:
             first = command.splitlines()[0] if command else ""
             took = f"{r['duration_s']}s" if r.get("duration_s") is not None else ""
             failed = bool(r) and not ok                      # one that was interrupted did not fail
-            step(not failed, _tool(said or first, took if ok else side, body, failed, code=not said))
+            status = took if ok else side
+            if output is None:
+                status = f"exit {r.get('exit_code')}; {MISSING_OUTPUT}"
+                if r.get("killed"):
+                    status += f" · {side}"
+            if r.get("cleanup_unverified"):
+                status += " · descendant cleanup unverified"
+            step(not failed, _tool(said or first, status, body, failed, code=not said))
         elif k == "apply_patch":
             r = e.get("result") or {}
             patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")

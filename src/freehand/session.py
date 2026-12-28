@@ -16,11 +16,12 @@ import time
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import Any, BinaryIO, Callable, Iterator, NamedTuple
 
 from freehand import modelmetadata, safepath
-from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_persistent
+from freehand.runtime import auth, imagefiles, osutil, providers, transcript
+from freehand.runtime.agent import (DEFAULT_CONFIG, Agent, SessionBusy,
+                                    base_model, read_json, recover_switch, sha, supports_persistent)
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -372,6 +373,31 @@ def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> No
         config.update(model_changes({**config, **overrides}, str(model)))
     # Only inherited settings should be fitted to the model, not an explicit --effort.
     config.update(overrides)
+
+
+def change_setting(agent: Agent, key: str, value: Any) -> bool:
+    """Apply one choice, including its route and model defaults, in one session config replacement.
+    Return whether it also converted the transcript. Don't race a conversion with an unrelated settings write."""
+    changes = {key: value}
+    if key == "model":
+        gw = agent.cfg.get("gateway")
+        route = gateway_route(value, gw) if gw else {}
+        if route and route["provider"] != agent.provider.name:
+            options = model_changes({**agent.cfg, **route}, value)
+            agent.switch_api(value, **route, **options)
+            return True
+        changes.update(model_changes(agent.cfg, value))
+    with agent._session_lock():
+        cfg = agent.session_config()
+        same_model = key == "model" and value == agent.cfg.get("model")
+        # Selecting the current model must neither clear a temporary speed choice nor save it.
+        if same_model and value == cfg.get("model"):
+            changes.pop("service_tier", None)
+        _atomic_write_json(agent.h / "config.json", {**cfg, **changes})
+        if same_model:
+            changes.pop("service_tier", None)
+        agent.cfg.update(changes)
+    return False
 
 
 def save_setting(key: str, value: Any) -> None:
@@ -1055,27 +1081,92 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
+    with contextlib.ExitStack() as locks:
+        checkpoint = None
+        try:
+            locks.enter_context(locked(d))
+        except SessionBusy:
+            # --fork can still take a complete, stable checkpoint. A cut chosen elsewhere needs exclusive ownership.
+            if items is not None or messages is not None or rewind_users is not None:
+                raise
+            locks.enter_context(_file_lock(d, "checkpoint.lock"))
+            checkpoint = _fork_checkpoint(d)
+        return fork_locked(d, items, messages, rewind_users, checkpoint=checkpoint)
+
+
+class _ForkCheckpoint(NamedTuple):
+    meta: dict[str, Any]
+    config: bytes
+    messages: list[dict[str, Any]]
+    history: bytes
+
+
+def _fork_checkpoint(d: Path) -> _ForkCheckpoint:
+    """While another process owns the session, accept only a complete checkpoint. The transcript, usage cursor
+    and journal must agree, and no file may change during the copy (including a metadata-only stop)."""
+    try:
+        meta = read_json(d / ".state/meta.json", None)
+        if (isinstance(meta, dict) and not meta.get("transcript_edit_pending")
+                and not (d / ".state/recovery.json").exists() and not (d / ".state/api-switch.json").exists()
+                and meta.get("journal_position") == (d / "log/journal.jsonl").stat().st_size
+                and meta.get("transcript_sha") == sha(raw := osutil.read_bytes(d / "transcript.json"))):
+            # A failed switch can restore the exact original files before the second check. Use only
+            # the bytes we verified, not another read that could capture the intermediate format.
+            config = osutil.read_bytes(d / "config.json")
+            if isinstance(json.loads(config), dict):
+                return _ForkCheckpoint(meta, config, read_json(d / "messages.json", []), raw)
+    except (FileNotFoundError, ValueError):
+        pass
+    raise SessionBusy("The model is working in that session. Try again after the current turn.")
+
+
+def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict[str, Any]] | None,
+                rewind_users: int | None = None, *, checkpoint: _ForkCheckpoint | None = None) -> Path:
+    """Hold locked(d) from choosing a cut until the journal and usage cursor have both been copied. An uncut
+    busy fork holds the file checkpoint lock and verifies the same checkpoint before publishing the branch."""
     import shutil
 
-    from freehand.runtime.agent import Agent
-    if items is None:
-        items = _transcript_items(d)
     src = info(d)
+    meta = src.get("meta", {})
+    edit = None
+    good = d / ".state/transcript.last_good.json"
+    saved = meta.get("transcript_sha")
+    if checkpoint is not None:
+        messages = checkpoint.messages
+    elif saved or good.is_file() or meta.get("transcript_edit_pending"):
+        raw = osutil.read_bytes(d / "transcript.json")
+        if meta.get("transcript_edit_pending") or sha(raw) != saved:
+            # A cut has no corresponding boundary in the accepted history. Never let rejection undo the cut.
+            if rewind_users is not None or (items is not None and items != _transcript_items(d)):
+                raise RuntimeError("Resolve the pending transcript edit before branching from an earlier reply.")
+            try:
+                if osutil.is_link(good) or not good.is_file():
+                    raise ValueError
+                accepted = osutil.read_bytes(good)
+                cfg = read_json(d / "config.json", {})
+                transcript.load(accepted, cfg.get("provider") or providers.RESPONSES)
+            except (ValueError, OSError, RecursionError) as exc:
+                raise RuntimeError("Cannot fork without a valid last accepted transcript.") from exc
+            edit = raw
+    if items is None and edit is None and checkpoint is None:
+        items = _transcript_items(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
     for name in ("config.json", "prompt.md", "snapshots.json"):
-        if (d / name).exists():
+        if name == "config.json" and checkpoint is not None:
+            (new / name).write_bytes(checkpoint.config)
+        elif (d / name).exists():
             shutil.copy2(d / name, new / name)
     for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
     copy_journal(d, new)
-    meta = {}
-    try:
-        meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
-    except (FileNotFoundError, ValueError):
-        pass
+    # The branch displays the copied receipts, but did not make the requests they describe.
+    journal = new / "log/journal.jsonl"
+    if journal.is_file():
+        info_path = new / "session.json"
+        _atomic_write_json(info_path, {**read_json(info_path, {}), "fork_journal_position": journal.stat().st_size})
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
         with open(new / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": round(time.time(), 3), "turn": meta.get("turn", 0), "kind": "rewind",
@@ -1085,23 +1176,42 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             messages = json.loads(osutil.read_text((d / "messages.json")))
         except (FileNotFoundError, ValueError):
             messages = []
+    if checkpoint is not None:
+        try:
+            if checkpoint != _fork_checkpoint(d) or checkpoint.meta != meta:
+                raise SessionBusy("The session changed while working. Try again after the current turn.")
+        except (OSError, SessionBusy):
+            shutil.rmtree(new)
+            raise
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
-    meta = {**meta, "status": "idle", "finish_summary": None}
+    # Copying a declined exchange isn't a new request. Only submit() supplies one.
+    if rewind_users is not None or meta.get("status") != "stopped_refusal":
+        meta = {**meta, "status": "idle", "finish_summary": None}
     _atomic_write_json(new / ".state" / "meta.json", meta)
-    copy = Agent(new)                               # writes the transcript with its hash and last good copy
+    if checkpoint is not None:
+        (new / "transcript.json").write_bytes(checkpoint.history)
+    elif edit is not None:
+        # start() must see the original bytes to validate offline edits and recover the digest-bound tail of
+        # an interrupted save. Let it do that on the copy, without opening the source for writes.
+        (new / "transcript.json").write_bytes(edit)
+        (new / ".state/transcript.last_good.json").write_bytes(accepted)
+        record = d / ".state/edit-save.json"
+        if record.is_file() and not osutil.is_link(record):
+            shutil.copyfile(record, new / ".state/edit-save.json")
+    copy = Agent(new)
     copy.log_to_stderr = False
     copy.start()
-    copy.items = list(items)
-    copy.save_transcript()
-    copy.save_meta()
+    if items is not None and edit is None:
+        copy.items = list(items)
+    copy.save_state()
     title = src.get("title") or "Untitled"
     set_title(new, title if title.endswith("(branch)") else f"{title} (branch)")
     return new
 
 
 @contextlib.contextmanager
-def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
+def _file_lock(d: Path, name: str, *, shared: bool = False, blocking: bool = False) -> Iterator[None]:
     if not osutil.can_lock():
         yield
         return
@@ -1109,8 +1219,8 @@ def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
     lock = safepath.check_within(sessions_dir(), d / ".state" / name)
     if osutil.WINDOWS:
         lock = session_lock_path(d)
-        if name == "checkpoint.lock":
-            lock = lock.with_suffix(".checkpoint.lock")
+        if name != "session.lock":
+            lock = lock.with_suffix("." + name)
         lock = safepath.check_within(auth.home(), lock)
         if osutil.is_link(lock):
             raise safepath.OutsideRoot(f"{lock} is a link")
@@ -1118,12 +1228,12 @@ def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(lock, flags, 0o600), "r+") as f:
         try:
-            osutil.lock(f, exclusive=not shared, blocking=False)
+            osutil.lock(f, exclusive=not shared, blocking=blocking)
         except BlockingIOError:
-            if name == "checkpoint.lock":
+            if name != "session.lock":
                 raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
-            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                               "first") from None
+            raise SessionBusy("the model is working in that session in another Freehand; stop it there "
+                              "first") from None
         yield
 
 
@@ -1133,15 +1243,42 @@ def checkpointing(d: Path) -> contextlib.AbstractContextManager[None]:
 
 
 @contextlib.contextmanager
+def owned(d: Path) -> Iterator[None]:
+    """Take the session lock and settle any interrupted switch before opening a writer."""
+    with _file_lock(d, "session.lock"):
+        recover_switch(d)
+        yield
+
+
+@contextlib.contextmanager
 def locked(d: Path) -> Iterator[None]:
     """Keep the session idle, including checkpoint callbacks still writing after a text reply."""
-    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"):
+    with owned(d), _file_lock(d, "checkpoint.lock"):
         yield
 
 
 def session_lock_path(d: Path) -> Path:
     """The file a turn in session *d* holds locked while it runs (see osutil.session_lock_path)."""
     return osutil.session_lock_path(d, auth.home())
+
+
+def message_index(d: Path) -> contextlib.AbstractContextManager[None]:
+    # A late browser checkpoint fills in only its own placeholder. Serialize that short read/modify/write
+    # across processes, without making a conversation-only rewind wait for the file scan.
+    if d.parent != sessions_dir():
+        return contextlib.nullcontext()
+    return _file_lock(d, "messages.lock", blocking=True)
+
+
+@contextlib.contextmanager
+def rewinding(agent: Agent, conversation: bool, *, pending_text: bool = False) -> Iterator[None]:
+    """Hold ownership through file restoration, history and message indexes. Standalone runtime directories
+    have the same session lock but no managed snapshot writers."""
+    owner = owned if pending_text else locked
+    with owner(agent.h) if agent.h.parent == sessions_dir() else agent._session_lock():
+        if conversation:
+            agent.prepare_history_change()
+        yield
 
 
 def trash(d: Path) -> Path:
@@ -1269,15 +1406,14 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         elif kind == "tool_result" and ev.get("tool") == "bash":
             if not open_console:
                 out += [f"{fence}console"]
-            text = ""
-            try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
-            except (OSError, ValueError):
-                pass
-            body = text.rstrip("\n").splitlines()
+            text = export.bash_output(ev)
+            body = (text or "").rstrip("\n").splitlines()
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
             status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
+            if text is None:
+                timeout = f" · {status}" if ev.get("killed") else ""
+                status = f"exit {ev.get('exit_code')}; {export.MISSING_OUTPUT}{timeout}"
             out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
             open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):

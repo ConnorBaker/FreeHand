@@ -132,20 +132,26 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def request_history(agent: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return items
+
+
 def usage_checkpoint(agent: Any) -> dict[str, Any]:
-    return {"count": len(agent.items), "prefix": fingerprint(agent.items),
+    items = request_history(agent, agent.items)
+    return {"count": len(items), "prefix": fingerprint(items),
             "request": fingerprint([agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])}
 
 
 def context_tokens(agent: Any) -> int:
+    items = request_history(agent, agent.items)
     baseline = agent.meta.get("compaction_usage") or {}
     count = baseline.get("count", 0)
-    if (baseline.get("tokens", 0) > 0 and count <= len(agent.items)
-            and baseline.get("prefix") == fingerprint(agent.items[:count])
+    if (baseline.get("tokens", 0) > 0 and count <= len(items)
+            and baseline.get("prefix") == fingerprint(items[:count])
             and baseline.get("request") == fingerprint(
                 [agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])):
-        return baseline["tokens"] + estimate(agent.items[count:])
-    return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
+        return baseline["tokens"] + estimate(items[count:])
+    return estimate(agent.prompt) + estimate(agent.tools) + estimate(items)
 
 
 def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -157,7 +163,10 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
     if item.get("role") == "tool":
         results.append(item.get("tool_call_id"))
     calls.extend(c.get("id") for c in item.get("tool_calls") or [])
-    for block in item.get("content") or []:
+    content = item.get("content")
+    if not isinstance(content, list):
+        return calls, results
+    for block in content:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "tool_use":
@@ -172,7 +181,7 @@ def user_start(item: dict[str, Any]) -> bool:
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
 
 
-def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
+def prepare(items: list[dict[str, Any]], keep_tokens: int, *, agent: Any = None) -> dict[str, Any] | None:
     previous = text(items[0].get("content")) if items else ""
     start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
     previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
@@ -259,4 +268,8 @@ def overflow(exc: Any) -> bool:
                               r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
                               r"maximum prompt length|prompt token limit exceeded|exceeded model token limit|"
                               r"context window exceeds|reduce the length of the messages|"
-                              r"exceeds the available context size|exceeded the model's context size", body, re.I)))
+                              r"exceeds the available context size|exceeded the model's context size|"
+                              r"input is too long for requested model|prompt exceeds max length|"
+                              r"range of input length should be|token count of \d+ exceeds the limit of \d+|"
+                              r"exceeds (?:the )?maximum allowed input length|longer than the model'?s context length|"
+                              r"greater than the context length|but the configured context size is", body, re.I)))

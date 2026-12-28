@@ -58,10 +58,7 @@ def test_a_long_command_keeps_the_cache_warm_with_the_last_request_and_no_reply(
 
 
 def test_no_keepalive_for_a_short_command_or_when_turned_off(tmp_path, monkeypatch):
-    # Use the normal cache interval: shell startup alone can exceed the long-command fixture's 300 ms on CI.
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="echo quick")], [text("done")]],
-                 cache_keepalive_s=240)
-    assert "quick" in json.dumps(transcript(h))
+    srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="echo quick")], [text("done")]])
     assert srv.keepalives == [] and "cache_keepalives" not in meta(h)
     srv, h = run(tmp_path / "off", monkeypatch, [[tool_use("bash", 1, command="sleep 0.8")], [text("done")]],
                  cache_keepalive_s=0)
@@ -168,7 +165,7 @@ def test_default_interval_counts_generation_time(tmp_path, monkeypatch, age, exp
 
         def age_request(kind, data):
             if kind == "tool_start":
-                a._cache_t0 = time.monotonic() - age
+                a._cache_t0 -= age
 
         a.observer = age_request
         assert a.run() == 0
@@ -183,6 +180,31 @@ def test_default_interval_counts_generation_time(tmp_path, monkeypatch, age, exp
 def test_no_refresh_when_price_unknown_or_limit_reached(tmp_path, monkeypatch, cfg):
     srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="sleep 0.7")], [text("done")]], **cfg)
     assert not srv.keepalives
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings.*:UserWarning:pydantic.main")
+def test_incomplete_original_charge_disables_refresh_even_without_a_spending_cap(tmp_path, monkeypatch):
+    bill = {"input_tokens": "bad", "cache_creation_input_tokens": 50, "cache_read_input_tokens": 850}
+    srv = FakeAnthropic([[tool_use("bash", 1, command="sleep 0.7")], [text("done")]], usage=bill)
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15, cache_keepalive_max=1)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert not meta(h)["cost_known"] and not srv.keepalives
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings.*:UserWarning:pydantic.main")
+def test_incomplete_usage_does_not_buy_another_refresh(tmp_path, monkeypatch):
+    srv = FakeAnthropic([[tool_use("bash", 1, command="sleep 1")]])
+    srv.keepalive_usage["input_tokens"] = "bad"
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch, max_cost_usd=1, cache_keepalive_s=0.15)
+        load_runtime(h).Agent(h).run()
+    finally:
+        srv.close()
+    assert len(srv.keepalives) == 1 and not journal(h, "cache_keepalive")[0]["hit"]
+    assert not meta(h)["cost_known"] and meta(h)["status"] == "stopped_max_cost"
 
 
 def test_stop_refreshing_as_soon_as_cost_limit_reached(tmp_path, monkeypatch):

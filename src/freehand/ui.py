@@ -47,8 +47,8 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
 from freehand.runtime import auth, osutil, providers
-from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, base_model, catalog_pricing,
-                                    image_part, plan_signs)
+from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, SessionChanged, base_model,
+                                    catalog_pricing, image_part, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
 
@@ -507,12 +507,19 @@ STOPPED = "[stopped]"     # the result of a command the person stopped with Esc,
 
 def bash_parts(result: str) -> tuple[str, bool, str]:
     """A bash result as (output, succeeded, status such as "2.0s" or "exit 1 · 2.0s")."""
-    body, _, tail = result.rpartition("\n")
+    cleanup = "\n[descendant cleanup unverified]"
+    suffix = " · descendant cleanup unverified" if result.endswith(cleanup) else ""
+    body, _, tail = result.removesuffix(cleanup).rpartition("\n")
     if not tail.startswith("["):
-        body, tail = result, ""
-    ok = tail.startswith("[exit 0")
-    parts = tail.strip("[]").split(", ") if tail else ["not run"]
-    return body, ok, " · ".join(parts[1:] if ok else parts)
+        return result, False, "not run"
+    if tail.startswith("[background "):
+        return body, True, tail.strip("[]")
+    if tail.startswith("[killed after ") and re.fullmatch(rf"\[exit -?\d+; {export.MISSING_OUTPUT}\]", body):
+        return "", False, body.strip("[]") + " · " + tail.strip("[]") + suffix
+    parts = tail.strip("[]").split(", ")
+    if parts[0] == "exit 0":
+        return body, True, " · ".join(parts[1:]) + suffix
+    return body, parts[0] == f"exit 0; {export.MISSING_OUTPUT}", " · ".join(parts) + suffix
 
 
 class Commands:
@@ -1221,7 +1228,10 @@ class Renderer:
             if self.live:
                 self.gap("tool")
                 self.c.print(head)
-            self.output_lines(body, "" if self.live or ok else status)
+            if export.MISSING_OUTPUT not in status:
+                self.output_lines(body, "" if self.live or ok else status)
+            elif not self.live:
+                self.notice(status, "warn" if ok else "err")
             self.last_output = (head, result)
         else:
             self.result(name, args, False, result.splitlines()[:3])
@@ -1246,7 +1256,15 @@ class Renderer:
         commands = [c["command"] for c in g.calls]
         running = bool(g.calls) and g.calls[-1]["result"] is None
         line = summary_text(commands, active=running)
-        failed = [c for c in g.calls if c["result"] not in (None, STOPPED) and not bash_parts(c["result"])[1]]
+        failed = []
+        warnings = []
+        for c in g.calls:
+            if c["result"] not in (None, STOPPED):
+                _, ok, status = bash_parts(c["result"])
+                if not ok:
+                    failed.append(c)
+                elif export.MISSING_OUTPUT in status:
+                    warnings.append((c, status))
         if not running:
             line.stylize("dim")
         if failed:
@@ -1254,6 +1272,9 @@ class Renderer:
         if any(c["result"] == STOPPED for c in g.calls):
             line.append(" · stopped", style="dim")
         t = gutter(self.c, Text(BRANCH, style="rule"), line, Text(PIPE + "  ", style="rule"))
+        for c, status in warnings:
+            t.append("\n")
+            t.append_text(self.header("bash", c["args"], Text(status, style="warn"), lead=PIPE + "    "))
         for c in failed[:FAILED_SHOWN]:
             t.append("\n")
             t.append_text(self.failure(c))
@@ -1288,7 +1309,7 @@ class Renderer:
                 t.append("\n")
             if c["result"] is None:
                 t.append_text(self.header("bash", c["args"], Text("running", style="accent")))
-                body, ok = (self.output_so_far() if c is g.calls[-1] else ""), True
+                body, status = (self.output_so_far() if c is g.calls[-1] else ""), ""
             else:
                 body, ok, status = bash_parts(c["result"])
                 t.append_text(self.header("bash", c["args"], Text(status, style="dim" if ok else "err")))
@@ -1296,7 +1317,7 @@ class Renderer:
                 t.append("\n")
                 t.append(PIPE + "  ", style="rule")
                 t.append(self.fit(clean("  " + line.expandtabs(4)), 5))
-            if c["result"] is None and not body.strip():
+            if (c["result"] is None and not body.strip()) or export.MISSING_OUTPUT in status:
                 continue
             lines = body.rstrip("\n").splitlines() or ["(no output)"]
             if len(lines) > 500:
@@ -1395,16 +1416,16 @@ class Renderer:
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
         elif k == "request_user_input" and entry.get("result"):
             self.tool_end(k, entry["args"], entry["result"]["result"])
-        elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
+        elif (k == "bash" and "_truncated" not in entry["args"] and
+              (entry.get("stopped") or (entry.get("result") or {}).get("stop_requested")
+               and not entry["result"].get("killed"))):
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)
         elif k == "bash" and entry.get("result") and "_truncated" not in entry["args"]:
             # as it looked live: the call, its status, and the head and tail of the output
-            r = entry["result"]
-            tail = (f"[killed after {r.get('duration_s')}s timeout]" if r.get("killed")
-                    else f"[exit {r.get('exit_code')}, {float(r.get('duration_s') or 0):.1f}s]")
+            output, tail = export.bash_result(entry)
             self.tool_start("bash", entry["args"])
-            self.tool_end("bash", entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
+            self.tool_end("bash", entry["args"], output + "\n" + tail if output else tail)
         elif k in ("bash", "apply_patch", "view_image"):
             r = entry.get("result") or {}
             ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
@@ -1426,6 +1447,17 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
+def stop_reply(agent: Agent, text: str, start: int) -> bool:
+    """Under submit's session lock, keep the visible part of a reply unless it already reached the transcript."""
+    cut = text.strip() if len(agent.items) == start else ""
+    if cut and (item := said_item(agent.provider.name, cut)):
+        agent.journal("assistant", text=cut)
+        agent.interrupted(item)
+        return True
+    agent.interrupted()
+    return False
+
+
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -1433,12 +1465,13 @@ class Interactive:
     BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
                "/mouse"}
 
+
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
                  overrides: dict[str, Any] | None = None) -> None:
         self.cwd = cwd
-        # --model, --effort and the rest as given to this process: /new and /fork keep them, as the first one had
-        self.overrides = dict(overrides or {})
+        # /new keeps --model and --effort, not a one-off premium tier from a different session.
+        self.overrides = {k: v for k, v in (overrides or {}).items() if k != "service_tier"}
         self.hidden_steps = 0                            # of a resumed session, not drawn (ctrl+o draws them)
         # in a terminal the session runs on one fixed full screen: what it prints goes to a log
         # shown above the input, which stays at the bottom; scrolling moves through the log, never the terminal
@@ -1489,6 +1522,8 @@ class Interactive:
         self.status_cmd = hooks.StatusLineCommand(self.status_payload, cwd, on_update=self.refresh,
                                                    idle=lambda: not self.busy)
         self.open(session_dir)
+        self.run_overrides = {k: v for k, v in (overrides or {}).items()
+                              if k in ("model", "reasoning_effort", "service_tier")}
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
         self.first = None if self.setup_due else first
@@ -1496,6 +1531,7 @@ class Interactive:
             self.prefill = first
 
     def end_session(self) -> None:
+        self.agent.close_transport()
         hooks.run_event("on_session_end", {"session": self.dir.name, "cwd": str(self.cwd)}, cwd=self.cwd)
 
     def open(self, session_dir: Path, *, cwd: Path | None = None) -> None:
@@ -1504,6 +1540,7 @@ class Interactive:
         if cwd is not None:
             self.cwd = cwd
         self.dir = session_dir
+        self.run_overrides: dict[str, Any] = {}
         self.agent = Agent(session_dir)
         if session_dir not in self.question_boxes:
             self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
@@ -1516,6 +1553,7 @@ class Interactive:
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
         session.apply_conversation_settings(self.agent)
+        self.saved_model = self.agent.cfg["model"]  # --model may change only the live value
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
@@ -1868,13 +1906,29 @@ class Interactive:
                              + (f" · {share:.0%} context" if share else "") + (f" · {tail}" if tail else ""))
 
     def refresh_models_later(self) -> None:
+        agent = self.agent  # the terminal can move to another session during discovery
+
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    window = session.context_window(str(self.agent.cfg["model"]))
-                    if window and window != self.agent.cfg.get("context_window"):
-                        self.set_session_config("context_window", window)
+                cfg = agent.cfg.copy()
+                if (not session.models_stale() or cfg.get("gateway") or not plan_signs(cfg)
+                        or str(cfg.get("api_base")).rstrip("/") != auth.RESOURCE):
+                    return
+                session.refresh_models(auth.Store().access_token(), auth.RESOURCE)
+                model = cfg["model"]
+                window = session.model_changes(cfg, model)["context_window"]
+                if not window or window == cfg.get("context_window"):
+                    return
+                with agent._session_lock():
+                    saved = agent.session_config()
+                    # A model selected for this run must not change the saved model's window. Nor may an
+                    # in-flight refresh overwrite a newer choice made by another window.
+                    keys = ("model", "api_base", "context_window", "model_options", "model_defaults")
+                    if any(agent.cfg.get(k) != cfg.get(k) for k in keys):
+                        return
+                    if all(saved.get(k) == cfg.get(k) for k in keys):
+                        session._atomic_write_json(agent.h / "config.json", {**saved, "context_window": window})
+                    agent.cfg["context_window"] = window
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
@@ -2119,6 +2173,9 @@ class Interactive:
         else:
             try:
                 self.agent.add_user_context(shared)
+            except SessionChanged as exc:
+                self.renderer.notice(str(exc), "warn")
+                return
             except SessionBusy:
                 self.renderer.notice("The model is working on this session in another Freehand window or terminal; "
                                      "this output was not shared.", "warn")
@@ -2255,12 +2312,17 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+        try:
+            self.agent.session_config()
+        except SessionChanged as exc:
+            self.renderer.close_turn(Text(str(exc), style="err"))
+            return False
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         session.apply_conversation_settings(self.agent)
         asked, at, sent = text, len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
-            with self.snap_lock:
+            with self.snap_lock, session.message_index(self.dir):
                 self.save_messages(self.messages()
                                    + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
         # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
@@ -2272,25 +2334,14 @@ class Interactive:
         for _, data in images or []:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if self.fresh or not at:
             text = session.context_block(self.cwd, project=self.trusted()) + text
             self.fresh = False
         t0 = time.time()
         self.renderer.waited = 0.0
 
         def stopped() -> None:
-            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
-            # another window had started meanwhile.
-            # what the person read of a stopped reply is what the model goes on from, as in the browser
-            cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
-            kept = said_item(self.agent.provider.name, cut) if cut else None
-            if kept:
-                self.agent.journal("assistant", text=cut)
-            self.agent.interrupted()
-            if kept:
-                self.agent.items.append(kept)
-                self.agent.save_transcript()
-                self.agent.save_meta()
+            stop_reply(self.agent, self._said, self._said_at)
 
         status = ""
         try:
@@ -2302,7 +2353,7 @@ class Interactive:
             self.renderer.interrupted()
             self.return_pending()
             return False
-        except SessionBusy as exc:
+        except (SessionBusy, SessionChanged) as exc:
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
@@ -2351,18 +2402,26 @@ class Interactive:
         return status in ("replied", "done")
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
-    def set_session_config(self, key: str, value: Any) -> None:
-        self.agent.cfg[key] = value
-        path = self.dir / "config.json"
-        cfg = json.loads(osutil.read_text(path))
-        cfg[key] = value
-        session._atomic_write_json(path, cfg)
-
-    def set_config(self, key: str, value: Any) -> None:
-        self.set_session_config(key, value)
+    def set_config(self, key: str, value: Any) -> bool:
+        previous_model = self.agent.cfg.get("model")
+        try:
+            switched = session.change_setting(self.agent, key, value)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.say(str(exc), "err")
+            return False
+        if switched and self.agent.items:
+            name = providers.FORMAT_NAMES[self.agent.provider.name]
+            self.say(f"Switched to the {name} API; the transcript was converted and earlier reasoning left out.", "dim")
+        if key == "model":
+            self.saved_model = value
+        if key == "model" and value != previous_model:
+            self.run_overrides.clear()
+        else:
+            self.run_overrides.pop(key, None)
         session.save_session_setting(self.agent.cfg, key, value)
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
+        return True
 
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, **more: Any) -> Any:
@@ -2444,7 +2503,8 @@ class Interactive:
             return
         record = records[pick - offset] if 0 <= pick - offset < len(records) else None
         text = shown[pick]["text"]
-        cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
+        nth = firsts[:pick].count(firsts[pick])
+        cut = self.cut_point(record, text, nth)
         changes: list[tuple[str, str]] = []
         if (record and record.get("commit") and not self.snaps.disabled
                 and self.snaps.has_checkpoint(record["commit"])):
@@ -2467,24 +2527,37 @@ class Interactive:
             return
         what = options[choice][0]
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
-        if "code" in what and record:
+        force = False
+        while True:
             try:
-                try:
-                    self.snaps.restore_to(record["commit"], require_end=True)
-                except SnapshotConflict as exc:
-                    if not self.overwrite_ok(exc):
-                        return
-                    self.snaps.restore_to(record["commit"], require_end=True, force=True)
+                with session.rewinding(self.agent, "conversation" in what):
+                    # Both menus and any overwrite confirmation run unlocked. A different turn can now
+                    # occupy the very same message number, or a context edit can have moved the cut.
+                    current = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
+                    if current != shown or self.messages() != records:
+                        raise ValueError("The conversation changed. Choose the message again.")
+                    if "conversation" in what:
+                        cut = self.cut_point(record, text, nth)
+                        if cut is None:
+                            raise ValueError("A context edit took this message out of the transcript.")
+                    if "code" in what and record:
+                        self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                    if "conversation" in what and cut is not None:
+                        self.agent.rewind_locked(cut, pick)
+                        self.questions.clear()
+                        self.save_messages(records[:max(pick - offset, 0)])
+                break
+            except SnapshotConflict as exc:
+                if force or not self.overwrite_ok(exc):
+                    return
+                force = True
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
+            except (RuntimeError, ValueError, OSError) as exc:
+                self.say(f"Cannot rewind: {exc}", "err")
+                return
         if "conversation" in what and cut is not None:
-            self.agent.cut_items(cut)
-            self.agent.save_transcript()
-            self.questions.clear()
-            self.agent.journal("rewind", users=pick)
-            self.agent.save_meta()
-            self.save_messages(records[:max(pick - offset, 0)])
             self.fresh = self.fresh or cut == 0
             self.context_estimate = None
             if "code" not in what and changes:
@@ -2776,28 +2849,9 @@ class Interactive:
                                        subtitle="Did you mean one of these?" if close else "")
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
-            gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(arg, gw) if arg and gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                had_items = bool(self.agent.items)
-                try:                                     # e.g. GPT -> Claude: the transcript changes format
-                    self.agent.switch_api(arg, **route)
-                except ValueError as exc:
-                    self.say(str(exc), "err")
-                    arg = ""
-                else:
-                    for k, v in route.items():
-                        self.set_session_config(k, v)
-                    if had_items:
-                        self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
-                                 "was converted and earlier reasoning left out.", "dim")
-            if arg:
-                effort = self.agent.cfg.get("reasoning_effort")
-                self.set_config("model", arg)
-                for key, value in session.model_changes(self.agent.cfg, arg).items():
-                    self.set_session_config(key, value)
+            effort = self.agent.cfg.get("reasoning_effort")
+            if arg and self.set_config("model", arg):
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-                self.set_session_config("context_window", self.agent.cfg["context_window"])
                 offered = session.model_efforts(self.agent.cfg)
                 if self.agent.cfg.get("reasoning_effort") != effort and offered:
                     self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
@@ -3314,8 +3368,21 @@ class Interactive:
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
+        try:
+            with session.locked(self.dir):
+                self.agent.session_config()  # never fork old-format items with the new provider's config
+                self.agent.sync()
+                d = session.fork_locked(self.dir, None, self.messages())
+        except RuntimeError as exc:
+            self.say(f"Cannot fork: {exc}", "dim")
+            return
+        previous = self.agent.cfg
+        overrides = self.run_overrides
         self.open(d)
+        if self.agent.provider.name == providers.RESPONSES and previous["model"] == self.agent.cfg["model"]:
+            self.agent.cfg["service_tier"] = previous.get("service_tier")
+            if "service_tier" in overrides:
+                self.run_overrides["service_tier"] = overrides["service_tier"]
         self.forget_inputs()
         self.start_over()
         self.say(f"Forked into {d.name}; the conversation goes on here. {before} is kept as it was: "
@@ -3449,12 +3516,12 @@ class Interactive:
         had, effort = self.agent.provider.name, self.agent.cfg.get("reasoning_effort")
         try:
             changes, removed = connections.session_route(cid, model, self.cwd, effort)
-            with self.agent._session_lock():
-                converted = connections.move_session(self.agent, changes, removed)
-                connections.write_session_route(self.dir / "config.json", changes, removed)
-        except (SessionBusy, ValueError) as exc:
+            converted = connections.move_session(self.agent, changes, removed)
+        except (SessionBusy, SessionChanged, ValueError) as exc:
             self.say(str(exc), "err")
             return
+        self.saved_model = self.agent.cfg["model"]
+        self.run_overrides.clear()
         self.model_cache.clear()
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         if converted:
@@ -3860,7 +3927,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         snaps = Snapshots(session_dir, workdir)
         commit = _headless_record(snaps, text)
         try:
-            _headless_message(session_dir, text, at, commit, time.time())
+            with session.message_index(session_dir):
+                _headless_message(session_dir, text, at, commit, time.time())
             yield
         finally:
             _headless_finish(snaps, commit)
@@ -3871,7 +3939,10 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             rc = agent.run()
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
-            agent.start()
+            # A headless resume intends to write. Don't parse a half-converted transcript while its owner
+            # is switching providers. submit() rechecks ownership and the route after credential lookup.
+            with agent._session_lock():
+                agent.start()
             session.apply_run_overrides(agent.cfg, overrides or {})
             problem = session.credentials_problem(agent.cfg)
             if problem:
@@ -3884,6 +3955,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             rc = 1 if status in ("error", "stopped_usage_limit") else 0
     except SessionBusy as exc:
         return startup_error(str(exc), "session_busy")
+    except SessionChanged as exc:
+        return startup_error(str(exc), "session_changed")
     except KeyboardInterrupt:
         if not tidied:
             stopped()

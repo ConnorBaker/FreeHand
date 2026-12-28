@@ -111,6 +111,43 @@ def test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc():
         out.unlink()
 
 
+@pytest.mark.parametrize("code", [0, 17])
+def test_missing_bash_recording_preserves_exit_in_summary_and_detail(tmp_path, code):
+    args = {"command": "run"}
+    warning = f"exit {code}; recorded output unavailable"
+    result = {"exit_code": code, "duration_s": 0.1, "output": str(tmp_path / "missing")}
+    for replay in (False, True):
+        r, log, _ = screen()
+        if replay:
+            r.replay({"kind": "bash", "args": args, "result": result})
+        else:
+            r.tool_start("bash", args)
+            r.tool_end("bash", args, f"[{warning}]")
+        summary = "\n".join(log.lines)
+        assert warning in summary and ("1 failed" in summary) == (code != 0)
+        r.expanded = True
+        r.group.block.changed()
+        detail = "\n".join(log.lines)
+        assert warning in detail and "(no output)" not in detail
+
+
+def test_unavailable_recording_is_not_an_empty_success_in_plain_terminal():
+    out = io.StringIO()
+    r = ui.Renderer(Console(file=out, width=100), draw_spinner=False)
+    r.tool_start("bash", {"command": "run"})
+    r.tool_end("bash", {"command": "run"}, "[exit 0; recorded output unavailable]")
+    assert "exit 0; recorded output unavailable" in out.getvalue() and "(no output)" not in out.getvalue()
+
+
+def test_missing_bash_recording_timeout_and_cleanup_warnings_are_not_output():
+    result = "[exit -15; recorded output unavailable]\n[killed after 2s timeout]\n[descendant cleanup unverified]"
+    output, ok, status = ui.bash_parts(result)
+    assert not ok and not output
+    assert status == "exit -15; recorded output unavailable · killed after 2s timeout · descendant cleanup unverified"
+    assert ui.bash_parts("[exit 0; recorded output unavailable]\n[exit 17, 0.1s]") == (
+        "[exit 0; recorded output unavailable]", False, "exit 17 · 0.1s")
+
+
 def test_your_own_command_streams_its_output_to_the_screen(tmp_path):
     chunks: list[bytes] = []
     box = []
@@ -875,6 +912,7 @@ def test_leaving_says_the_tokens_and_the_cost(tmp_path):
 
 
 def test_a_reply_stopped_midway_is_kept_for_the_model_as_in_the_browser(tmp_path):
+    from unittest.mock import patch
     from test_web_server_extras import Stalls
     srv = Stalls()
     try:
@@ -882,8 +920,11 @@ def test_a_reply_stopped_midway_is_kept_for_the_model_as_in_the_browser(tmp_path
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
         drv.send("tell me\r")
         wait_until(lambda: drv.app._said == "Half of a reply", what="the start of the reply")
-        drv.send("\x1b")
-        drv.wait_idle()
+        agent = drv.app.agent
+        with patch.object(agent, "save_transcript", wraps=agent.save_transcript) as save:
+            drv.send("\x1b")
+            drv.wait_idle()
+        save.assert_called_once()  # no intermediate stop checkpoint missing the text already visible to the user
         drv.turn("go on")
         drv.quit()
     finally:

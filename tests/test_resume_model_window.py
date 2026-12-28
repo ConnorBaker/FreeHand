@@ -64,9 +64,11 @@ def test_print_resume_with_model_sends_the_new_models_window(tmp_path, monkeypat
         srv.close()
     resumed = srv.requests[3]
     assert resumed["model"] == SMALL
-    # The note from the first run is still in the transcript; the newest one has the window in use now.
+    # This fork sends the current meter only; never replay the first run’s stale one.
     windows = re.findall(r"/ ([\d,]+) tokens", json.dumps(resumed))
-    assert windows[-1] == "272,000" and "500,000" in "".join(windows)
+    assert windows == ["272,000"]
+    assert "/ 500,000 tokens" in json.dumps(srv.requests[1])
+    assert "500,000" not in json.dumps(resumed["input"])
 
 
 class _Terminal:

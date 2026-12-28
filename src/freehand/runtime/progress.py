@@ -1,8 +1,10 @@
 """Opt-in progress communication; reminders ride existing model requests, never start their own."""
 from __future__ import annotations
 
+import re
 import time
-from typing import Callable
+from types import SimpleNamespace
+from typing import Any, Callable
 
 PROMPT = """
 ## Progress updates
@@ -22,12 +24,44 @@ REMINDER = ("[harness] The user hasn't heard from you in a while. As you continu
 SILENT_RESPONSES = 5
 SILENT_SECONDS = 60
 MAX_REMINDERS = 3
+METER = re.compile(r"\[harness\] turn \d+ \| context [\d,]+(?: / [\d,]+)? tokens \| total in [\d,]+ "
+                   r"\(cached [\d,]+\) out [\d,]+(?: \| \$[\d.]+)? \| [\d.]+ min elapsed")
+
+
+def old_note(item: dict[str, Any]) -> bool:
+    role, text = item.get("role"), item.get("content")
+    if role == "developer" and isinstance(text, list) and len(text) == 1:
+        part = text[0]
+        if isinstance(part, dict) and part.get("type") == "input_text":
+            text = part.get("text")
+    # A person or tool can quote an entire note. Only match complete system or developer messages.
+    if role not in ("developer", "system") or not isinstance(text, str) or not text.startswith("[harness]"):
+        return False
+    return all(line == REMINDER or METER.fullmatch(line) for line in text.splitlines())
+
+
+def for_request(agent: Any, provider: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep dynamic instructions out of transcript edits, summaries, last-good snapshots and later requests."""
+    current = [item for item in items if not old_note(item)]
+    note = getattr(agent, "request_note", "")
+    if note:
+        # On a new submission, keep the user's words last. A completion delivery while working isn't a new request.
+        pending = current.pop() if (getattr(agent, "initial_meter", False) and current
+                                    and current[-1].get("role") == "user") else None
+        # Claude may merge a note into the last system item. Never mutate the saved item or an earlier request.
+        if current and current[-1].get("role") == "system":
+            current[-1] = dict(current[-1])
+        provider.add_note(SimpleNamespace(items=current, cfg=agent.cfg), note)
+        if pending is not None:
+            current.append(pending)
+    return current
 
 
 class Reminder:
     """One user turn's silence budget. Tool output and reasoning are not user-facing progress reports."""
 
-    def __init__(self, clock: Callable[[], float] | None = None) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None, *, interval: int | None = None) -> None:
+        self.interval = interval
         self.clock = clock or time.monotonic
         self.since = self.clock()
         self.silent = 0
@@ -43,7 +77,11 @@ class Reminder:
     def note(self) -> str | None:
         if not self.silent or self.sent >= MAX_REMINDERS:
             return None
-        if self.silent < SILENT_RESPONSES and self.clock() - self.since < SILENT_SECONDS:
+        elapsed = self.clock() - self.since
+        if self.interval is not None:  # goals can make hundreds of calls per hour; time, not turns
+            if not self.interval or elapsed < self.interval:
+                return None
+        elif self.silent < SILENT_RESPONSES and elapsed < SILENT_SECONDS:
             return None
         self.sent += 1
         # Re-arm from this reminder, not from the original update, so time-based reminders cannot pile up.

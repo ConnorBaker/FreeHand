@@ -128,3 +128,190 @@ def test_recovery_retries_transcript_reads_without_normalizing_bytes(tmp_path, m
     assert agent.meta["cost_known"] is False
     assert agent.transcript_sha == ("" if fallback else runtime.sha(raw))
     assert len(attempts) == 2
+
+
+def test_opening_incomplete_history_is_read_only_and_a_stale_reader_reloads(tmp_path):
+    server = FakeResponses([[say("new answer")], [say("last answer")]])
+    try:
+        h = make_session(tmp_path, server.url)
+        mod = load_runtime(h)
+        writer = mod.Agent(h)
+        writer.start()
+        writer.items = [call("bash", 1, command="true")]
+        writer.save_transcript(good=False)
+        writer.save_meta()
+        before = (h / "transcript.json").read_bytes()
+        reader = mod.Agent(h)
+        with writer._session_lock():
+            reader.start()
+            assert (h / "transcript.json").read_bytes() == before
+        reader.start()
+        assert (h / "transcript.json").read_bytes() == before
+        writer.submit("other client")
+        reader.submit("continue")
+        assert "new answer" in str(server.requests[-1]["input"])
+        assert "other client" in str(transcript(h))
+        assert len([i for i in transcript(h) if i.get("type") == "function_call_output"]) == 1
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("damage", ["shorten", "append_older", "torn_then_valid"])
+def test_older_journal_cannot_undo_usage_or_restore_unknown_cost(tmp_path, damage):
+    server = FakeResponses([[say("one")], [say("two")], [say("unexpected")]])
+    try:
+        h = make_session(tmp_path, server.url, max_cost_usd=0.007)
+        mod = load_runtime(h)
+        a = mod.Agent(h)
+        a.start()
+        a.submit("first")
+        journal = h / "log/journal.jsonl"
+        earlier = journal.read_bytes()
+        a.submit("second")
+        saved = meta(h)
+        assert saved["cost_usd"] > 0.007
+        if damage == "shorten":
+            journal.write_bytes(earlier)
+        elif damage == "append_older":
+            journal.write_bytes(journal.read_bytes() + earlier)
+        else:
+            a.journal("model_call", usage_checkpoint=a._usage_checkpoint())
+            good = journal.read_bytes()[saved["journal_position"]:]
+            journal.write_bytes(journal.read_bytes() + b'{"partial":\n' + good)
+        b = mod.Agent(h)
+        b.start()
+        assert b.meta["cost_usd"] == saved["cost_usd"] and b.meta["model_calls"] == 2
+        assert not b.meta["cost_known"]
+        assert b.submit("stop")[0] == "stopped_max_cost" and len(server.requests) == 2
+    finally:
+        server.close()
+
+
+def test_missing_usage_snapshot_is_a_gap_even_within_the_same_turn(tmp_path):
+    from freehand.runtime.recovery import Recovery
+
+    recovery = Recovery(tmp_path, pytest.fail)
+    (recovery.journal.parent / "outputs").mkdir(parents=True)
+    saved = {"turn": 1, "cost_known": True, "journal_position": 0}
+
+    def cost_known(event):
+        recovery.journal.write_text(json.dumps(event) + "\n")
+        meta = saved.copy()
+        recovery.recover_counters(meta, saved)
+        return meta["cost_known"]
+
+    assert cost_known({"turn": 1, "kind": "cache_keepalive", "ok": False})
+    assert not cost_known({"turn": 1, "kind": "cache_keepalive", "ok": True})
+    assert not cost_known({"turn": 1, "kind": "model_call"})
+    assert not cost_known([])
+
+
+def test_fork_keeps_journal_and_billed_metadata_in_one_snapshot(tmp_path, monkeypatch):
+    from freehand import session
+    from freehand.runtime.agent import Agent, SessionBusy
+
+    if not session.osutil.can_lock():
+        pytest.skip("requires session locking")
+    server = FakeResponses([[say("one")], [say("two")]])
+    try:
+        h = session.create(tmp_path, interactive=True, overrides={"api_base": server.url, "auth": "none"})
+        a = Agent(h)
+        a.start()
+        a.submit("first")
+        copy, attempts = session.copy_journal, []
+
+        def interleave(src, dst):
+            copy(src, dst)
+            with pytest.raises(SessionBusy):
+                a.submit("second")
+            attempts.append(src)
+
+        monkeypatch.setattr(session, "copy_journal", interleave)
+        branch = session.fork(h)
+        assert len(attempts) == 1 and len(server.requests) == 1
+        assert meta(branch)["cost_usd"] == meta(h)["cost_usd"] and meta(branch)["model_calls"] == 1
+        assert a.submit("second")[0] == "replied" and meta(h)["model_calls"] == 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("stage", ["offline", "pending", "interrupted"])
+def test_fork_preserves_rollback_through_a_rejected_edit(tmp_path, monkeypatch, stage):
+    from fake_providers import FakeChat
+    from freehand import session
+    from freehand.runtime.agent import Agent
+
+    error = ("error", 400, {"error": {"code": "validation_error", "message": "invalid history"}})
+    server = FakeChat([{"content": "accepted"}, error, {"content": "recovered"}])
+    try:
+        h = session.create(tmp_path, interactive=True, overrides={"api_base": server.url, "auth": "none",
+                                                                  "provider": "openai-chat", "model": "fake"})
+        a = Agent(h)
+        a.start()
+        assert a.submit("initial") == ("replied", "accepted")
+        good = ".state/transcript.last_good.json"
+        accepted = transcript(h)
+        edit = [{"role": "assistant", "content": "provisional", "reasoning_content": "native detail"}]
+        (h / "transcript.json").write_text(json.dumps(edit))
+        if stage == "interrupted":                        # transcript and edit-save reached disk before meta.json
+            monkeypatch.setattr(a, "save_meta", lambda: None)
+        if stage != "offline":
+            a.add_user_context("kept context")
+        tail = [] if stage == "offline" else [{"role": "user", "content": "kept context"}]
+        before = {p: p.read_bytes() for p in h.rglob("*") if p.is_file()}
+        branch = session.fork(h)
+        b = Agent(branch)
+        assert b.start() and b.edited_pending and b.items == edit + tail
+        assert (branch / good).read_bytes() == before[h / good]
+        assert meta(branch).get("transcript_edit_tail", []) == tail
+        assert b.submit("continue") == ("replied", "recovered")
+        assert len(server.requests) == 3 and "provisional" in str(server.requests[1]["messages"])
+        restored = accepted + tail + [{"role": "user", "content": "continue"}]
+        for items in (server.requests[2]["messages"], transcript(branch)):
+            assert "provisional" not in str(items)
+            assert [item for item in items if item in restored] == restored
+        assert not meta(branch)["transcript_edit_pending"] and "transcript_edit_tail" not in meta(branch)
+        assert all(p.read_bytes() == raw for p, raw in before.items())
+    finally:
+        server.close()
+
+
+def test_offline_edit_cannot_become_an_accepted_baseline_when_the_backup_is_damaged(tmp_path):
+    from freehand import session
+    from freehand.runtime.agent import Agent
+
+    h = session.create(tmp_path, interactive=True)
+    a = Agent(h)
+    a.start()
+    a.add_user_context("accepted")
+    (h / "transcript.json").write_text(json.dumps([say("pending")]))
+    backup = h / ".state/transcript.last_good.json"
+    backup.unlink()
+    for damaged in (None, "{"):
+        if damaged:
+            backup.write_text(damaged)
+        with pytest.raises(RuntimeError, match="last accepted transcript"):
+            session.fork(h)
+        assert list(session.sessions_dir().iterdir()) == [h]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_cut_fork_cannot_restore_discarded_history_after_an_edit(tmp_path, pending):
+    from freehand import session
+    from freehand.runtime.agent import Agent
+
+    h = session.create(tmp_path, interactive=True)
+    a = Agent(h)
+    a.start()
+    a.add_user_context("keep")
+    a.add_user_context("discard")
+    kept = a.items[:1]
+    branch = session.fork(h, items=kept, rewind_users=1)
+    assert transcript(branch) == json.loads((branch / ".state/transcript.last_good.json").read_bytes())["items"] == kept
+    (h / "transcript.json").write_text(json.dumps([*a.items, say("provisional")]))
+    if pending:
+        a.add_user_context("later")
+    for rewind in (1, None):
+        with pytest.raises(RuntimeError, match="pending transcript edit"):
+            session.fork(h, items=kept, rewind_users=rewind)
+    assert set(session.sessions_dir().iterdir()) == {h, branch}

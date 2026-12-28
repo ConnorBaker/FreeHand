@@ -29,10 +29,41 @@ def test_requests_stream_and_share_one_prompt_cache_key(tmp_path):
     finally:
         srv.close()
     keys = {r["prompt_cache_key"] for r in srv.requests}
+    assert len(meta(h)["session_id"]) == 32
+    expected_id = str(uuid.UUID(meta(h)["session_id"]))
     assert all(r["stream"] is True for r in srv.requests)
-    assert keys == {meta(h)["session_id"]} and meta(h)["auth"] == "none"
-    affinity = {{k.lower(): v for k, v in hd.items()}.get("session_id") for hd in srv.headers}   # names are case-insensitive
-    assert affinity == {str(uuid.UUID(meta(h)["session_id"]))}
+    assert keys == {expected_id} and meta(h)["auth"] == "none"
+    affinity = {{k.lower(): v for k, v in hd.items()}.get("session_id") for hd in srv.headers}
+    assert affinity == {expected_id}
+    # The relay derives its upstream session and conversation identity from these two fields: they must be one value.
+    assert keys == affinity
+
+
+def test_session_uuid_formats_hex_and_keeps_custom_strings():
+    assert providers._session_uuid("00000000000040008000000000000001") == "00000000-0000-4000-8000-000000000001"
+    for custom in ("non-uuid-key", "00000000-000040008000000000000001", "a" * 31):
+        assert providers._session_uuid(custom) == custom
+    assert providers._session_uuid("AAAAAAAA-0000-4000-8000-000000000001") == "aaaaaaaa-0000-4000-8000-000000000001"
+    assert len(providers._session_uuid("a" * 32)) == 36
+    for invalid in ("line\nbreak", " padded ", "\x00", "non-ascii-ä"):
+        assert not providers._session_uuid(invalid)
+
+
+@pytest.mark.parametrize("custom", ["custom-key", "line\nbreak"])
+def test_custom_affinity_values_must_be_safe_for_both_fields(tmp_path, custom):
+    srv = FakeResponses([[say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.meta["session_id"] = custom
+        assert agent.submit("go") == ("replied", "ok")
+    finally:
+        srv.close()
+    expected = custom if custom == "custom-key" else None
+    assert srv.requests[0].get("prompt_cache_key") == expected
+    assert {k.lower(): v for k, v in srv.headers[0].items()}.get("session_id") == expected
+    assert meta(h)["session_id"] == custom
 
 
 @pytest.mark.parametrize("websocket", [False, True])
@@ -167,18 +198,26 @@ def test_a_stream_that_ends_early_is_retried(tmp_path):
 def test_chatgpt_sign_in_forces_streaming_and_drops_rejected_fields(tmp_path, isolated_home, monkeypatch):
     signed_in_store(isolated_home, access="plan-token")
     monkeypatch.setenv("OPENAI_API_KEY", "should-not-be-used")
-    srv = FakeResponses([[say("ok")]])
+    srv = FakeResponses([[call("bash", 1, command="true")], [say("ok")]])
     try:
         # auth "chatgpt": in "auto" only OpenAI's own address gets the sign-in, and this fake is not it
         h = make_session(tmp_path, srv.url, auth="chatgpt", api_key_env="OPENAI_API_KEY", stream=False,
                          max_output_tokens=500)
-        assert load_runtime(h).Agent(h).run() == 0
+        agent = load_runtime(h).Agent(h)
+        assert agent.run() == 0
     finally:
         srv.close()
     req = srv.requests[0]
     assert srv.headers[0]["Authorization"] == "Bearer plan-token"
     assert req["stream"] is True and req["store"] is False and "max_output_tokens" not in req
     assert meta(h)["auth"] == "chatgpt"
+    assert len(srv.requests) == 2 and all("include" not in body for body in srv.requests)
+    assert not any(item.get("type") == "reasoning" for item in srv.requests[1]["input"])
+    assert any(item.get("type") == "reasoning" for item in agent.items)
+    # The very same saved transcript can replay reasoning on the API-key route.
+    other = agent.provider.body(agent, False)
+    assert other["include"] == ["reasoning.encrypted_content"]
+    assert any(item.get("type") == "reasoning" for item in other["input"])
 
 
 def test_api_key_is_used_when_auto_finds_no_sign_in(tmp_path, monkeypatch):

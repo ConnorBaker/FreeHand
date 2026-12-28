@@ -179,7 +179,8 @@ def test_explicit_persistent_is_not_downgraded_when_auth_changes(tmp_path, monke
     assert status == "error" and "Persistent" in text
 
 
-def test_new_task_replays_final_phase_and_uses_new_server_deadline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interactive", [True, False])
+def test_new_task_replays_final_phase_and_uses_new_server_deadline(tmp_path, monkeypatch, interactive):
     second = {**DEADLINE, "id": "rd_2", "deadline": "2026-12-09T14:00:00Z"}
     server = FakeResponses([[DEADLINE, {**say("One"), "phase": "final_answer"}],
                             [second, call("bash", 1, command="echo ok")], [say("Two")]])
@@ -188,7 +189,7 @@ def test_new_task_replays_final_phase_and_uses_new_server_deadline(tmp_path, mon
         agent = mod.Agent(h)
         agent.start()
         assert agent.submit("First task") == ("replied", "One")
-        assert agent.submit("Second task") == ("replied", "Two")
+        assert agent.submit("Second task", interactive=interactive) == ("replied", "Two")
         assert any(item.get("phase") == "final_answer" for item in server.requests[1]["input"])
         deadlines = [i for i in server.requests[2]["input"] if i["type"] == "reasoning_deadline"]
         assert deadlines == [DEADLINE, second]
@@ -234,5 +235,42 @@ def test_empty_reply_keeps_its_reasoning_when_the_api_reports_removed_input(tmp_
         retry = server.requests[1]["input"]
         assert [i["encrypted_content"] for i in retry if i["type"] == "reasoning"] == ["enc0"]
         assert [i for i in retry if i["type"] == "reasoning_deadline"] == [DEADLINE]
+    finally:
+        server.close()
+
+
+SECOND = {**DEADLINE, "id": "rd_2", "deadline": "2026-12-09T14:00:00Z"}
+
+
+@pytest.mark.parametrize("case", ["continue", "changed", "new-task"])
+def test_retry_uses_only_the_failed_tasks_deadline(tmp_path, monkeypatch, case):
+    first = say("Finished") if case == "new-task" else call("bash", 1, command="echo once >> ran")
+    answer = [say("Done")] if case == "continue" else [SECOND, say("Done")]
+    server = FakeResponses([[DEADLINE, first], answer])
+    try:
+        h, mod = native(tmp_path, monkeypatch, server.url)
+        agent = mod.Agent(h)
+        agent.start()
+        send = agent.call_model
+
+        def offline():
+            if not server.requests:
+                return send()
+            raise mod.ModelError(502, "offline")
+
+        monkeypatch.setattr(agent, "call_model", offline)
+        if case == "new-task":
+            assert agent.submit("first task") == ("replied", "Finished")
+        assert agent.submit("verify")[0] == "error"
+        reopened = mod.Agent(h)
+        reopened.start()
+        status, text = reopened.submit(mod.Resume(agent.meta["turn"]))
+        if case == "changed":
+            assert status == "error" and "changed the Persistent deadline" in text
+        else:
+            assert (status, text) == ("replied", "Done")
+        assert len(server.requests) == 2 and server.requests[1]["input"].count(DEADLINE) == 1
+        if case != "new-task":
+            assert (tmp_path / "work" / "ran").read_text().splitlines() == ["once"]
     finally:
         server.close()

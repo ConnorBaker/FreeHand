@@ -9,10 +9,12 @@ removed, so the model must not be able to look it up there. Two files:
          "items": 43, "sha": ..., "bytes": ...}
         {"n": 7, "kind": "response", "ts": ..., "ok": true, "latency_s": ..., "output": [h, ...], "usage": {...}}
         {"n": 8, "kind": "response", "ts": ..., "ok": false, "status": 429, "error": "<the whole error body>"}
-                     per context edit, the hashes it removed, added (what the model wrote) and the list after it:
-        {"kind": "edit", "ts": ..., "turn": 9, "when": "mid-turn", "removed": [h, ...], "added": [h, ...], "after": [...]}
+                     per context edit, the hashes removed or added (one per occurrence) and the list after it:
+        {"kind": "edit", "ts": ..., "turn": 9, "when": "mid-turn", "removed": [h, ...], "added": [h, ...],
+         "after": [...]}
                      and notes about a request, such as a streamed reasoning summary:
         {"n": 7, "kind": "summary", "ts": ..., "text": "**Checking the tests** ..."}
+        {"n": 7, "kind": "websocket", "ts": ..., "connection": "new", "handshake_s": 0.412}   (or "reused")
     A Claude request line may also carry "cache_points": [i, ...]: the items that were sent with a
     prompt-cache breakpoint on their last block. The items are stored unmarked, so a breakpoint that moves from call
     to call does not make an unchanged item look edited; body() puts the breakpoints back.
@@ -29,8 +31,9 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections import Counter
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 HOLE = "<items>"                                       # where the item list sits in a stored frame
 
@@ -71,22 +74,56 @@ class Trace:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.blobs, self.requests = self.dir / "blobs.jsonl", self.dir / "requests.jsonl"
         self.seen: set[str] = set()
-        self.n, self.last = 0, []                       # the last request's number and item hashes
-        if self.blobs.exists():
-            with open(self.blobs, encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith('{"h":"'):
-                        self.seen.add(line[6:70])
-        for rec in _lines(self.requests):
+        self.n, self.last = 0, []                       # the highest request number and latest item hashes
+        self._offsets = {self.blobs: 0, self.requests: 0}
+        self.sync()
+
+    def sync(self) -> None:
+        """Take up trace records appended by another writer before recording under the session lock."""
+        for line in self._tail(self.blobs):
+            # Do not mark a torn blob or two records joined across a torn write as stored.
+            if (line.startswith(b'{"h":"') and line.endswith(b"}\n") and line.find(b'{"h":"', 6) < 0
+                    and line[70:76] == b'","v":'):
+                self.seen.add(line[6:70].decode("ascii", "replace"))
+        for rec in _records(self._tail(self.requests)):
             if rec.get("kind") == "request":
-                self.n, self.last = rec["n"], self.last[:rec["keep"]] + rec["add"]
+                self.n = max(self.n, rec["n"])
+                self.last[rec["keep"]:] = rec["add"]
+
+    def _tail(self, path: Path) -> Iterator[bytes]:
+        try:
+            f = path.open("rb")
+        except FileNotFoundError:
+            return
+        with f:
+            f.seek(self._offsets[path])
+            for line in f:
+                if not line.endswith(b"\n"):          # an active writer may finish this line after we open the trace
+                    self._offsets[path] = f.tell() - len(line)
+                    return
+                yield line
+            self._offsets[path] = f.tell()
+
+    def _append(self, path: Path, line: str) -> None:
+        with path.open("ab+") as f:
+            # Somebody else could have crashed since our last write. A reader never repairs the file.
+            end = f.seek(0, 2)
+            if end and end != self._offsets[path]:
+                f.seek(end - 1)
+                if f.read(1) != b"\n":
+                    line = "\n" + line
+                f.seek(0, 2)
+            written = f.write(line.encode("utf-8"))
+            f.flush()                                # tell() must see where the append actually landed
+            end = f.tell()
+            if end - written == self._offsets[path]:  # do not skip unread records from another writer
+                self._offsets[path] = end
 
     def put(self, value: Any) -> str:
         text = _json(value)
         h = _sha(text)
         if h not in self.seen:
-            with open(self.blobs, "a", encoding="utf-8") as f:
-                f.write(f'{{"h":"{h}","v":{text}}}\n')
+            self._append(self.blobs, f'{{"h":"{h}","v":{text}}}\n')
             self.seen.add(h)
         return h
 
@@ -118,29 +155,43 @@ class Trace:
 
     def edit(self, turn: int, when: str, old: list[dict[str, Any]], new: list[dict[str, Any]]) -> None:
         """A context edit: the items before it (`old`, without this turn's tail) and after it (`new`)."""
+        def unmatched(hashes: list[str], other: list[str]) -> list[str]:
+            remaining = Counter(other)
+            result = []
+            for h in hashes:
+                if remaining[h]:
+                    remaining[h] -= 1
+                else:
+                    result.append(h)
+            return result
+
         before, after = [self.put(it) for it in old], [self.put(it) for it in new]
-        in_before, in_after = set(before), set(after)
         self._write({"kind": "edit", "ts": round(time.time(), 3), "turn": turn, "when": when,
-                     "removed": [h for h in before if h not in in_after], "added": [h for h in after if h not in in_before],
+                     "removed": unmatched(before, after), "added": unmatched(after, before),
                      "after": after})
 
     def _write(self, rec: dict[str, Any]) -> None:
-        with open(self.requests, "a", encoding="utf-8") as f:
-            f.write(_json(rec) + "\n")
+        self._append(self.requests, _json(rec) + "\n")
 
 
 # ---- reading ---------------------------------------------------------------------------------------------------- #
 def _lines(path: Path) -> Iterator[dict[str, Any]]:
     try:
-        f = open(path, encoding="utf-8")
+        f = open(path, "rb")
     except FileNotFoundError:
         return
     with f:
-        for line in f:
-            try:
-                yield json.loads(line)
-            except ValueError:                        # a line cut by a crash mid-write
-                continue
+        yield from _records(f)
+
+
+def _records(lines: Iterable[str | bytes]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        try:
+            record = json.loads(line)
+            if isinstance(record, dict):
+                yield record
+        except ValueError:                            # a line cut by a crash mid-write
+            continue
 
 
 class Reader:
