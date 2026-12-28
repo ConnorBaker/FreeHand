@@ -106,6 +106,50 @@ def test_retry_removes_all_failed_blocks_and_preserves_completed_tools(page):
     assert page.eval("log.querySelectorAll('.say:not(.think)').length") == 1
 
 
+def test_refusal_updates_one_notice_without_changing_the_countdown_or_answer(page):
+    begin(page)
+    event = dict(type="provider_refusal", id="a" * 32, flags=1, retries=0, outcome="pending")
+    final = dict(event, flags=2, retries=2, outcome="recovered")
+    show(page, {"type": "retry", "reason": "rejected", "wait_s": 30})
+    show(page, event)
+    page.eval("window.firstNotice = log.querySelector('[data-flag]'); true")
+    assert page.eval("firstNotice.dataset.flag") == event["id"]
+    assert "0 retries · pending" in page.eval("firstNotice.textContent")
+    assert "Retrying in" in page.eval("log.querySelector('.retry-countdown').textContent")
+    show(page, {"type": "text", "delta": "Rejected output"})
+    show(page, dict(event, retries=1))
+    assert "1 retry · pending" in page.eval("firstNotice.textContent")
+    show(page, {"type": "retry", "reason": "stream cut", "wait_s": 10})
+    show(page, {"type": "text", "delta": "New answer."})
+    show(page, final)
+    show(page, {"type": "turn_end", "status": "done"})
+    show(page, event)
+    assert page.eval("firstNotice.isConnected && log.querySelectorAll('[data-flag]').length === 1")
+    assert "2 retries · recovered" in page.eval("firstNotice.textContent")
+    assert "Rejected output" not in page.eval("log.textContent")
+    assert page.eval("log.querySelector('.say.final').dataset.raw") == "New answer."
+    assert "Check this" in page.eval("log.querySelector('.you').textContent")
+    page.eval("freehandLanguage('zh')")
+    page.wait_for("firstNotice.textContent.includes('重试 2 次 · 已恢复')")
+
+
+def test_refusal_history_and_live_echo_keep_legacy_flags_and_user_text_distinct(page):
+    event = dict(type="provider_refusal", id="a" * 32, flags=1, retries=0, outcome="pending")
+    final = dict(event, outcome="not_retried")
+    legacy = dict(type="provider_flag", flag_id="1-1")
+    history = [dict(type="user", n=0, text="Request flagged."), legacy, event, final, event,
+               dict(final, id="b" * 32, outcome="interrupted"), dict(type="assistant", text="Old answer."),
+               dict(type="turn_end", status="done")]
+    page.eval(f"drawHistory({json.dumps(history)})")
+    for echo in (event, final, legacy):
+        show(page, echo)
+    notes = page.eval("Array.from(log.querySelectorAll('[data-flag]'), n => n.textContent)")
+    assert len(notes) == 3 and notes[0] == "Request flagged."
+    assert "0 retries · not retried" in notes[1] and "interrupted" in notes[2]
+    assert "Request flagged." in page.eval("log.querySelector('.you').textContent")
+    assert page.eval("log.querySelector('.say.final').dataset.raw") == "Old answer."
+
+
 def test_diagnostics_are_visible_escaped_and_countdown_does_not_duplicate(page):
     begin(page)
     detail = '<img src=x onerror="window.attacked=true"> upstream busy'

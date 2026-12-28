@@ -459,6 +459,22 @@ def test_navigating_away_cancels_the_history_retry(page, queued_session):
         page.eval("api = readApi")
 
 
+def test_job_hold_replaces_partial_output_and_reopens_with_live_controls(page, queued_session):
+    c = queued_session
+    note = "Request declined. Waiting for t001_c1. No further requests. /stop ID to stop a job."
+    c.emit({"type": "tool_start", "name": "bash", "args": {"command": "echo ready", "background": True}})
+    c.observe("tool_end", {"name": "bash", "result": "Output: result.txt\n[background started: job ID t001_c1]"})
+    page.wait_for("log.querySelector('.step .status')?.textContent === 'background started: job ID t001_c1'")
+    say(c, "discard this partial reply")
+    page.wait_for("view.text?.raw.includes('discard this')")
+    c.observe("job_hold", {"jobs": {"t001_c1": 10}, "note": note})
+    for reopen in (False, True):
+        if reopen:
+            page.eval(f"clearSession(); openSession({json.dumps(c.dir.name)})")
+        page.wait_for(f"log.querySelector('.turn.live .shimmer')?.textContent === {json.dumps(note)}")
+        assert page.eval("view.state.busy && !log.textContent.includes('discard this')")
+
+
 def test_reopening_a_conversation_shows_the_reply_from_its_start(page, queued_session):
     page.call("Emulation.setEmulatedMedia",
               {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})

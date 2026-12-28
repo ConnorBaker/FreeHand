@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, attachments, gitpaths, limits, safepath, session, workbench_state
+from freehand import __version__, attachments, gitpaths, limits, refusals, safepath, session, workbench_state
 from freehand.runtime import auth, osutil
 from freehand.terminals import Terminal
 
@@ -498,6 +498,7 @@ class Workbench:
         if action in ("usage", "tasks"):
             from freehand import ui                 # here, not at the top: ui is heavy and imports half the package
             rows = []
+            counted = set()
             seen = json.loads(workbench_state.read().get("freehand.seen", "{}"))
             # Filter before resolving missing titles: a headless job can have a large untitled transcript.
             include = (lambda s: bool(s.get("interactive"))) if action == "tasks" else None
@@ -524,6 +525,10 @@ class Workbench:
                     row.update(cost=meta.get("cost_usd", 0), cost_known=meta.get("cost_known", True),
                                model=config.get("model", ""), service=service, plan=service in ui.PLAN_SERVICES,
                                input=meta.get("input_tokens", 0), output=meta.get("output_tokens", 0))
+                    calls = refusals.records(s["path"], info=s, config=config, service=service, busy=row["busy"],
+                                             seen=counted)
+                    if calls:
+                        row["refusals"] = calls
                 row.update(status=state, seen=seen.get(s["id"], 0),
                            summary=str(ended.get("summary") or "") if outcome == state else "")
                 c = self.hub.controllers.get(s["id"])

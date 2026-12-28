@@ -13,7 +13,7 @@ import time
 import pytest
 
 from fakes import FakeResponses, call, say
-from freehand import export, session
+from freehand import export, session, stops
 from freehand.runtime.agent import Agent
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="ACP is not available on Windows yet")
@@ -549,3 +549,19 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def test_refusal_reports_the_stop_without_sending_local_diagnostics_to_acp(peers, tmp_path):
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "private detail"}]}
+    srv = FakeResponses([[refusal]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "example"))["result"] == {"stopReason": "refusal"}
+        report = stops.report(session.find(sid), turn=1)
+        assert "(acp)" in report and "private detail" not in report
+        assert len(srv.requests) == 1 and "private detail" not in str(peer.seen)
+    finally:
+        srv.close()

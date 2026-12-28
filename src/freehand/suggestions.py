@@ -30,6 +30,8 @@ def clean(text: str) -> str:
 
 def context(entries: list[dict[str, Any]]) -> str:
     # Only public conversation text: never tool output, reasoning, project instructions, images or credentials.
+    last_stop = max((i for i, e in enumerate(entries) if e.get("status") == "stopped_refusal"), default=-1)
+    entries = entries[last_stop + 1:]
     recent = [{"role": e["type"], "text": str(e.get("text") or "")[-3000:]}
               for e in entries if e.get("type") in ("user", "assistant")][-8:]
     while recent and len(json.dumps(recent, ensure_ascii=False)) > MAX_CONTEXT_CHARS:
@@ -110,6 +112,7 @@ class Suggestions:
                 (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
                 (root / "prompt.md").write_text(PROMPT, encoding="utf-8", newline="\n")
                 agent = Agent(root)
+                agent.source_stop = lambda: session.conversation_stop(self.path.parent.parent)
                 agent.log_to_stderr = False
                 agent.start()
                 request = SummaryRequest(agent)

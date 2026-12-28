@@ -10,7 +10,8 @@ import sys
 
 import pytest
 
-from fakes import PKG, FakeResponses, call, meta, say, stream_events
+from fake_providers import DeclineOnce
+from fakes import PKG, FakeResponses, call, meta, say, stream_events, transcript
 from freehand import cli, session, supervision, ui
 from freehand.runtime import pylaunch, workers
 
@@ -278,6 +279,38 @@ def test_nested_worker_records_only_its_immediate_caller(tmp_path, isolated_home
         child.close()
 
 
+@pytest.mark.parametrize("accepted,as_json", [(False, True), (True, False)])
+def test_refusal_holds_without_resubmitting_or_losing_effects(tmp_path, isolated_home, monkeypatch, capsys,
+                                                            accepted, as_json):
+    monkeypatch.chdir(tmp_path)
+    msg = say("")
+    msg["content"] = [{"type": "refusal", "refusal": "Private refusal details"}]
+    server = (FakeResponses([[call("bash", 1, command="printf x >> ran")], [msg]]) if accepted else DeclineOnce())
+    try:
+        session.save_setting("api_base", server.url)
+        session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
+        assert cli.main(["-p", "private task"] + (["--json"] if as_json else [])) == 1
+    finally:
+        server.close()
+    out = capsys.readouterr()
+    rec = read(isolated_home)
+    assert rec["decision"] == "hold" and rec["reason"] == "refusal" and rec["status"] == "stopped_refusal"
+    assert rec["worker_exit"] == 0 and rec["cli_exit"] == 1
+    assert rec["invocation"] in out.err and "Worker held" in out.err
+    assert len(server.requests) == (2 if accepted else 1)
+    assert "private" not in str(rec).lower() and "Invalid prompt" not in str(rec)
+    if as_json:
+        result = json.loads(out.out.splitlines()[-1])
+        assert result["status"] == rec["status"] and result["run_usage"] == rec["run_usage"]
+        assert result["invocation"] == rec["invocation"]
+    else:
+        assert not out.out
+    if accepted:
+        assert (tmp_path / "ran").read_text() == "x" and rec["run_usage"]["tool_calls"] == 1
+    else:
+        assert not transcript(session.find(rec["session_id"])) and rec["run_usage"]["model_calls"] == 0
+
+
 def test_real_turn_limit_is_not_success(tmp_path, isolated_home, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     server = FakeResponses([[call("bash", 1, command="true")], [say("not reached")]])
@@ -457,6 +490,51 @@ def test_real_cli_pipe_input_named_resume_and_stdout_encoding(tmp_path, isolated
         server.close()
 
 
+def test_refusal_does_not_stop_an_independent_worker(isolated_home, tmp_path):
+    import threading
+
+    ready, release = threading.Event(), threading.Event()
+
+    def independent(body):
+        ready.set()
+        if not release.wait(20):
+            return [say("timeout")]
+        return [say("independent answer")]
+
+    def cli_command(url):
+        return pylaunch.module_command("freehand", "--json", "--api-base", url, "-p", "private")
+
+    server = FakeResponses([independent])
+    refusal = DeclineOnce()
+    session.save_setting("stream_max_retries", 0)  # no resend budget: the held decline must stand at once
+    try:
+        env = pylaunch.child_env()
+        with subprocess.Popen(cli_command(server.url), cwd=tmp_path, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env) as other:
+            try:
+                assert ready.wait(15)
+                held = subprocess.run(cli_command(refusal.url), cwd=tmp_path, capture_output=True, env=env, timeout=15)
+                assert held.returncode == 1
+                held_result = json.loads(held.stdout.splitlines()[-1])
+                assert held_result["status"] == "stopped_refusal"
+                run = read(isolated_home, held_result["invocation"])
+                assert run["decision"] == "hold" and run["reason"] == "refusal"
+                assert len(refusal.requests) == 1
+            finally:
+                release.set()
+            stdout, _ = other.communicate(timeout=15)
+            assert other.returncode == 0
+            completed = json.loads(stdout.splitlines()[-1])
+            assert completed["summary"] == "independent answer"
+            peer = read(isolated_home, completed["invocation"])
+            assert peer["decision"] == "review" and peer["session_id"] != run["session_id"]
+            assert len(server.requests) == 1
+    finally:
+        release.set()
+        refusal.close()
+        server.close()
+
+
 def test_resume_while_busy_returns_a_structured_hold(tmp_path, isolated_home):
     from freehand.runtime import osutil
     from freehand.runtime.agent import Agent
@@ -478,5 +556,27 @@ def test_resume_while_busy_returns_a_structured_hold(tmp_path, isolated_home):
         assert result["error_code"] == "session_busy" and result["session"] == str(d)
         assert rec["decision"] == "hold" and rec["reason"] == "startup_error" and rec["run_usage"] is None
         assert rec["worker_exit"] == rec["cli_exit"] == 2
+    finally:
+        server.close()
+
+
+def test_http_429_policy_decision_is_held_without_a_retry(tmp_path, isolated_home):
+    from fake_providers import _Server
+    from fakes import send_json
+
+    def flagged(handler, index, body):
+        error = {"code": "content_policy_violation", "message": "private provider explanation"}
+        send_json(handler, 429, {"error": error}, {"Retry-After": "0"})
+
+    server = _Server(flagged)
+    try:
+        cmd = pylaunch.module_command("freehand", "--json", "--api-base", server.url, "-p", "private")
+        proc = subprocess.run(cmd, cwd=tmp_path, capture_output=True, env=pylaunch.child_env(), timeout=15)
+        assert proc.returncode == 1 and len(server.requests) == 1
+        stream = list(map(json.loads, proc.stdout.splitlines()))
+        assert not any(event["type"] == "retry" for event in stream)
+        rec = read(isolated_home, stream[0]["invocation"])
+        assert rec["status"] == stream[-1]["status"] == "stopped_refusal"
+        assert rec["decision"] == "hold" and rec["reason"] == "refusal" and "private" not in str(rec)
     finally:
         server.close()

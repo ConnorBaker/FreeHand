@@ -997,3 +997,68 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
         stop(httpd, srv)
+
+
+def test_declined_message_can_be_followed_up_before_the_http_acknowledgement(tmp_path, page):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    # The race requires a terminal decline before the delayed acknowledgement.
+    session.save_setting("stream_max_retries", 0)
+    httpd, hub = serve(tmp_path, srv.url, page)
+    try:
+        # Delay only the acknowledgement, not the stream carrying the actual outcome.
+        page.eval("window.savedApi=api; window.acks=[]; api=async (path, body) => {"
+                  "const result=await savedApi(path, body); if (path.endsWith('/message')) "
+                  "await new Promise(resolve => acks.push(resolve)); return result; }")
+        send(page, "declined submission")
+        page.wait_for(f"{IDLE} && acks.length === 1 && log.innerText.includes('different request here')")
+        sid = page.eval("view.session")
+        assert len(srv.requests) == 1 and not page.eval("Boolean(log.querySelector('.again,.retry-status'))")
+        assert "could not be read" not in page.eval("log.innerText")
+        send(page, " /ps different question")  # the leading space escapes a local command
+        _press(page, "Enter", 13)
+        page.wait_for(f"{IDLE} && acks.length === 2 && log.innerText.includes('New answer.')", timeout=5)
+        page.eval("acks[1](); acks[0]()")
+        page.wait_for(f"{IDLE} && !view.sending")
+        assert len(srv.requests) == 2 and "declined submission" not in str(srv.requests[-1])
+        assert "/ps different question" in str(srv.requests[-1]["input"]) and not page.exceptions
+        assert page.eval("view.session") == sid and len(hub.controllers) == 1
+        assert "declined submission" in page.eval("log.innerText")
+        controller = hub.controller(sid)
+        ids = [e.get("submission") for e in controller.buffer if e["type"] == "user"]
+        assert len(set(ids)) == 2 and all(ids)
+        journal = (controller.dir / "log/journal.jsonl").read_text(encoding="utf-8")
+        assert all(i not in journal and i not in str(srv.requests) for i in ids)
+    finally:
+        stop(httpd, srv)
+
+
+def test_individual_flag_is_not_a_failed_turn_and_survives_reopening(tmp_path, page):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    httpd, hub = serve(tmp_path, srv.url, page)
+    try:
+        send(page, "example")
+        page.wait_for(f"{IDLE} && log.innerText.includes('New answer.')")
+        flag, = [e for e in hub.controller(page.eval("view.session")).buffer if e["type"] == "provider_flag"]
+        for reopen in (False, True):
+            if reopen:
+                page.eval("openSession(view.session)")
+            page.wait_for("log.querySelector('[data-flag]')?.dataset.outcome === 'recovered'")
+            assert page.eval("log.querySelectorAll('[data-flag]').length") == 1
+            assert "1 retry · recovered" in page.eval("log.querySelector('[data-flag]').textContent")
+            assert not page.eval("Boolean(log.querySelector('.receipt.err,.retry-status'))")
+            assert "New answer." in page.eval("log.innerText")
+        page.eval(f"show({json.dumps(flag)})")  # a live echo following the same flag in opening history
+        assert page.eval("log.querySelectorAll('[data-flag]').length") == 1
+        page.eval("void openSettings('usage')")
+        page.wait_for("document.querySelector('.usage-refusals')?.textContent.includes('100% (1/1)')")
+        rows = dict(page.eval("[...document.querySelectorAll('.usage-refusals tr')]"
+                              ".map(row=>[...row.cells].map(cell=>cell.textContent))"))
+        assert rows["Retry attempts"] == rows["Recovered"] == rows["Affected calls"] == "1"
+        assert rows["Terminal refusals"] == "0"
+        assert len(srv.requests) == 2 and not page.exceptions
+    finally:
+        stop(httpd, srv)

@@ -2,7 +2,9 @@
 write the whole context a second time."""
 from __future__ import annotations
 
+import io
 import json
+import signal
 import threading
 import time
 
@@ -145,6 +147,138 @@ def test_a_failed_keepalive_never_fails_the_command(tmp_path, monkeypatch):
     assert len(srv.keepalives) == len(failed) == 1
     assert failed[0]["ok"] is False and failed[0]["status"] == 529
     assert "fine" in json.dumps(transcript(h)) and "cache_keepalives" not in meta(h)
+
+
+def decline_refresh(srv, signal):
+    if signal == "refusal":
+        srv.keepalive_error = (200, {"id": "msg_k", "type": "message", "model": "claude-opus-4-5",
+                                     "role": "assistant", "content": [], "stop_reason": signal,
+                                     "usage": {**srv.keepalive_usage, "output_tokens": 0}})
+    else:
+        srv.keepalive_error = (403, {"type": "error", "error": {"type": signal, "message": "stopped"}})
+
+
+@pytest.mark.parametrize("signal, expected", [
+    ("misalignment_policy_violation", "stopped_refusal"), ("insufficient_quota", "error"),
+    ("refusal", "stopped_refusal"),
+])
+def test_terminal_refresh_preserves_the_running_receipt_but_stops_the_batch(tmp_path, monkeypatch, signal, expected):
+    srv = FakeAnthropic([[tool_use("bash", 1, command="printf first; sleep 1"),
+                          tool_use("bash", 2, command="touch unexpected")], [text("unexpected")]])
+    decline_refresh(srv, signal)
+    try:
+        h = claude(tmp_path, srv.url, monkeypatch)
+        a = load_runtime(h).Agent(h)
+        a.run()
+    finally:
+        srv.close()
+    assert len(srv.keepalives) == len(srv.requests) == 1
+    assert meta(h)["status"] == expected and meta(h)["tool_calls"] == 1
+    if expected == "stopped_refusal":
+        event, = journal(h, "turn_end")
+        stop = event["provider_stop"]
+        assert stop["phase"] == "cache_refresh" and stop["request_id"] is None
+        assert stop["http_status"] == (403 if signal != "refusal" else None)
+    assert bool(meta(h).get("conversation_stop")) == (signal == "misalignment_policy_violation")
+    assert meta(h).get("cache_keepalives", 0) == int(signal == "refusal")
+    assert not (tmp_path / "work/unexpected").exists() and not a.provider.open_calls(transcript(h))
+    assert "first" in str(transcript(h)) and "not started" in str(transcript(h))
+    assert [e["exit_code"] for e in journal(h, "tool_result")] == [0]
+
+
+@pytest.mark.parametrize("client", ["terminal", "goal", "headless", "ordinary"])
+def test_cancel_after_cache_refresh(tmp_path, monkeypatch, client):
+    from rich.console import Console
+    from freehand import stops, supervision, ui
+
+    calls = [tool_use("bash", 1, command="sleep 12", background=True, timeout_s=8),
+             tool_use("bash", 2, command="sleep 12", timeout_s=8), tool_use("bash", 3, command="touch unexpected")]
+    srv = FakeAnthropic([calls])
+    h = claude(tmp_path, srv.url, monkeypatch).rename(tmp_path / "20260601-100000-abc123")
+    if client != "ordinary":
+        decline_refresh(srv, "refusal" if client == "goal" else "content_policy_violation")
+    refresh, checkpoints = ui.Agent._refresh_cache, []
+
+    def cancel_after_refresh(self, proc, deadline):
+        refresh(self, proc, deadline)
+        checkpoints.append((meta(h)["status"], proc.poll()))
+        if client == "terminal":
+            self.cancel(keep_background=True)  # Esc normally allows the job to wake the model.
+        elif client == "goal":
+            raise KeyboardInterrupt
+        else:
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+    monkeypatch.setattr(ui.Agent, "_refresh_cache", cancel_after_refresh)
+    try:
+        if client in ("terminal", "goal"):
+            agent = ui.Agent(h)
+            agent.start()
+            goal = "demo" if client == "goal" else None
+            try:
+                status, _ = agent.submit("test", goal=goal, on_cancel=lambda: ui.stop_reply(agent, "", 0))
+            except KeyboardInterrupt:
+                pytest.fail("Ctrl-C replaced the refusal")
+            if goal:
+                assert agent.read_goal()["status"] == "blocked"
+        else:
+            invocation = supervision.Invocation()
+            invocation.session(h.name, resumed=False)
+            out = io.StringIO()
+            rc, _ = ui.run_headless(h, console=Console(file=io.StringIO()), json_out=out, invocation=invocation)
+            assert invocation.finish(rc) == rc == 128 + signal.SIGTERM
+            result, = [e for e in map(json.loads, out.getvalue().splitlines()) if e["type"] == "result"]
+            status = result["status"]
+            reason = "interrupted" if client == "ordinary" else "refusal"
+            assert supervision.verified_reason(invocation.record) == reason
+        if client == "ordinary":
+            assert checkpoints == [("running", None)] and status == meta(h)["status"] == "interrupted"
+            assert not journal(h, "turn_end") and not stops.report(h)
+        else:
+            assert checkpoints == [("stopped_refusal", None)]
+            end, = journal(h, "turn_end")
+            assert end["status"] == meta(h)["status"] == status == "stopped_refusal"
+            assert end["provider_stop"] == meta(h)["provider_stop"] and "phase=cache_refresh" in stops.report(h)
+            assert ui.Agent(h).run() == 1
+        assert len(srv.requests) == len(srv.keepalives) == 1
+    finally:
+        srv.close()
+    exits = journal(h, "tool_result")
+    assert len(exits) == 2 and all(e["stop_requested"] and not e["killed"] for e in exits)
+    foreground, = [e for e in exits if not e.get("background_id")]
+    results = [b for m in transcript(h) for b in m["content"] if b["type"] == "tool_result"]
+    assert [b["tool_use_id"] for b in results] == [c["id"] for c in calls]
+    assert f"[exit {foreground['exit_code']}," in results[1]["content"] and "not started" in results[2]["content"]
+    assert not (tmp_path / "work/unexpected").exists() and not journal(h, "job_hold")
+
+
+def test_refresh_refusal_closes_child_admission_while_command_still_running(tmp_path, monkeypatch):
+    from repl_driver import wait_until
+
+    gate = "touch running; until test -e release; do sleep .03; done; touch finished"
+    srv = FakeAnthropic([[tool_use("bash", 1, command=gate, timeout_s=10)]])
+    srv.keepalive_error = (403, {"type": "error", "error": {"type": "content_policy_violation"}})
+    h = claude(tmp_path / "sessions", srv.url, monkeypatch)
+    work = h.parent / "work"
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    worker = threading.Thread(target=agent.run)
+    worker.start()
+    try:
+        wait_until(lambda: agent._cache_stop and (work / "running").exists(), timeout=6, what="declined refresh")
+        assert agent._admission.owner and not (work / "finished").exists()
+        monkeypatch.setenv(mod._workers.ADMISSION_ENV, agent._admission.link)
+        child = mod._workers.Admission(h.parent / "child", {"parent_operation": "a" * 32})
+        assert child.closed() and worker.is_alive()
+        wait_until(lambda: meta(h)["status"] == "stopped_refusal", timeout=2, what="durable stop before command exits")
+        assert not (work / "finished").exists()
+    finally:
+        (work / "release").touch()
+        worker.join(6)
+        srv.close()
+    assert not worker.is_alive() and (work / "finished").exists()
+    assert meta(h)["status"] == "stopped_refusal" and len(srv.requests) == len(srv.keepalives) == 1
+    assert [e["exit_code"] for e in journal(h, "tool_result")] == [0]
 
 
 def test_the_timeout_still_kills_a_command_that_is_being_kept_warm(tmp_path, monkeypatch):

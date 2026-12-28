@@ -442,10 +442,285 @@ def test_openrouter_numeric_429_over_http_chat_recovers(tmp_path, monkeypatch):
     assert m["status"] == "done" and m["finish_summary"] == "recovered" and m["throttle_waits"] == 2
 
 
+@pytest.mark.parametrize("response", ["stream", "no_code", "http", "wrapped"])
+def test_declined_input_is_local_only_and_next_message_works_after_reopen(runner, response):
+    from fakes import say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    message = "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+    error = {"message": message}
+    if response != "no_code":
+        error["code"] = "invalid_prompt"
+    body = json.dumps({"error": error})
+    if response == "wrapped":
+        body = json.dumps({"error": {"code": 429, "metadata": {"raw": body}}})
+        failure = mod._providers.HTTPStatusError(429, body, 1)
+    elif response == "http":
+        failure = mod._providers.HTTPStatusError(400, body, 1)
+    else:
+        failure = mod.StreamFailure(error.get("code"), body)
+    # A flagged prompt is resent within the stream budget before the refusal stands; six failures spend it.
+    script([{"output": [say("accepted")]}, *([failure] * 6)])
+    assert a.submit("same words") == ("replied", "accepted")
+    original = transcript(a.h)
+    status, text = a.submit("same words", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
+    assert status == "stopped_refusal" and "different request here" in text and "could not be read" not in text
+    assert "/model" in text
+    assert transcript(a.h) == original and len(sends) == 7
+    expected = [1] * 5 if response in ("http", "wrapped") else [.2, .4, .8, 1.6, 3.2]
+    assert waits == pytest.approx(expected)
+    assert a.meta["model_calls"] == 1
+    b = mod.Agent(a.h)
+    assert b.start()
+    b.provider.send = lambda agent, token, kind: {"output": [say("done")]}
+    assert b.submit("another question") == ("replied", "done")
+    assert str(b.items).count("same words") == 1 and "input_image" not in str(b.items)
+    journal = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+    assert [e["text"] for e in journal if e["kind"] == "user"] == ["same words", "same words", "another question"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_structured_cyber_policy_holds_without_transport_retry(runner, wrapped):
+    from fakes import say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "cyber_policy", "message": "Provider flagged this request."}})
+    if wrapped:
+        error = mod._providers.HTTPStatusError(429, json.dumps({"error": {"metadata": {"raw": body}}}), 1)
+    else:
+        error = mod.StreamFailure("cyber_policy", body)
+    script([error, {"output": [say("independent reply")]}])
+    assert a.submit("declined")[0] == "stopped_refusal"
+    assert not waits and len(sends) == 1 and not transcript(a.h)
+    assert a.submit("different question") == ("replied", "independent reply")
+    assert len(sends) == 2 and "declined" not in str(sends[1])
+
+
+def test_policy_decision_after_a_tool_keeps_the_accepted_exchange_and_blocks_goal(runner):
+    from fakes import call, say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    failure = mod.StreamFailure("invalid_prompt", '{"error":{"code":"invalid_prompt","message":"Invalid prompt"}}')
+    script([{"output": [call("bash", 1, command="printf once >> count")]}, failure, {"output": [say("ok")]}])
+    assert a.submit("/goal test", goal="test")[0] == "stopped_refusal"
+    assert a.read_goal()["status"] == "blocked" and len(sends) == 2 and not waits
+    assert a.submit("a different request") == ("replied", "ok")
+    assert [i["type"] for i in sends[-1] if i.get("call_id")] == ["function_call", "function_call_output"]
+    assert (a.h.parent / "work" / "count").read_text() == "once" and not a.provider.open_calls(transcript(a.h))
+
+
+def test_policy_error_does_not_repair_or_retry_a_provisional_edit(runner):
+    from fakes import say, transcript
+
+    mod, a, waits, events, sends, script = runner
+    script([{"output": [say("ok")]}, mod._providers.HTTPStatusError(400, '{"error":{"code":"invalid_prompt"}}')])
+    a.submit("original")
+    edited = [*transcript(a.h), say("manual edit")]
+    (a.h / "transcript.json").write_text(json.dumps({"items": edited}))
+    assert a.submit("declined")[0] == "stopped_refusal"
+    saved = transcript(a.h)
+    assert a.edited_pending and not a._edit_tail and saved[:-1] == edited
+    assert "loaded your edited transcript.json" in str(saved[-1]) and len(sends) == 2 and not waits
+
+
 def test_rate_limit_local_delay_never_exceeds_cap_after_jitter(runner, monkeypatch):
     mod, *_ = runner
     monkeypatch.setattr(mod.random, "uniform", lambda low, high: high)
     assert mod.retry_delay(5, base=5, cap=60) == 60
+
+
+@pytest.mark.parametrize("code", ["credit_balance_exhausted", "organization_spend_limit_exceeded"])
+@pytest.mark.parametrize("source", [429, 503, "stream", "wrapped"])
+def test_billing_stops_are_not_transient_or_refusals(runner, code, source):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": code, "message": "Billing limit reached"}})
+    if source == "wrapped":
+        body = json.dumps({"error": {"code": 429, "metadata": {"raw": body}}})
+        error = mod.StreamFailure("upstream", body, 3)
+    elif source == "stream":
+        error = mod.StreamFailure(code, "billing limit", 3)
+    else:
+        error = mod._providers.HTTPStatusError(source, body, 3)
+    script([error])
+    status, message = agent.submit("question")
+    assert status == "error" and "billing" in message.lower() and "conversation_stop" not in agent.meta
+    assert len(sends) == 1 and not waits
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("Invalid prompt: missing required field 'image'", "error"),
+    ("Invalid type for 'input': expected a string.", "error"),
+    ("The required message content cannot be empty.", "error"),
+    ("Invalid prompt", "stopped_refusal"),
+])
+def test_invalid_prompt_never_retries_or_claims_an_unreported_cause(runner, message, expected):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": message}})
+    script([mod._providers.HTTPStatusError(400, body)])
+    status, text = agent.submit("request", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
+    assert status == expected and message in text
+    assert not any(word in text.lower() for word in ("classifier", "misalignment", "could not be read"))
+    assert "conversation_stop" not in agent.meta and len(sends) == 1 and not waits
+    assert not agent.items  # A later correction must not include the unaccepted input or attachment.
+
+
+def test_flagged_prompt_is_resent_then_declined_when_the_resends_are_spent(runner):
+    mod, agent, waits, events, sends, script = runner
+    message = "Your prompt was flagged as potentially violating our usage policy: invalid value"
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": message}})
+    script([mod._providers.HTTPStatusError(400, body)] * 6)
+    status, text = agent.submit("request", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])
+    assert status == "stopped_refusal" and message in text and "/model" in text
+    assert not any(word in text.lower() for word in ("classifier", "misalignment", "could not be read"))
+    assert "conversation_stop" not in agent.meta and len(sends) == 6
+    assert waits == pytest.approx([.2, .4, .8, 1.6, 3.2])
+    assert sum(1 for k, e in events if k == "retry") == 5
+    assert not agent.items  # A later correction must not include the unaccepted input or attachment.
+    assert agent.last_stop and agent.last_stop["signal"] == "policy_flag"
+
+
+@pytest.mark.parametrize("response", ["stream", "http"])
+def test_a_flagged_prompt_resent_within_the_budget_can_succeed(runner, response):
+    from fakes import say
+    mod, agent, waits, events, sends, script = runner
+    message = "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": message}})
+    failure = (mod.StreamFailure("invalid_prompt", body) if response == "stream"
+               else mod._providers.HTTPStatusError(400, body))
+    script([failure, {"output": [say("recovered")]}])
+    assert agent.submit("request") == ("replied", "recovered")
+    assert len(sends) == 2 and sends[0] == sends[1] and waits == pytest.approx([.2])
+    assert [e["reason"] for k, e in events if k == "retry"] == ["the provider rejected the prompt"]
+    assert agent.last_stop is None and "conversation_stop" not in agent.meta
+
+
+def test_auxiliary_model_calls_do_not_resend_a_flagged_prompt(runner):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"message": "Invalid prompt: your prompt was flagged as potentially "
+                                           "violating our usage policy."}})
+    script([mod.StreamFailure(None, body), {"output": []}])
+    with pytest.raises(mod.ModelError):
+        agent.call_model()  # the flag is clear outside the main turn: summaries and titles never resend
+    assert len(sends) == 1 and not waits
+
+
+@pytest.mark.parametrize("code,message", [
+    ("invalid_prompt", "Invalid prompt: your prompt was flagged as potentially violating our usage policy: "
+                       "invalid image data"),
+    ("cyber_policy", "Invalid prompt: your prompt was flagged as potentially violating our usage policy."),
+])
+def test_rejections_that_are_not_false_positives_are_not_resent(runner, code, message):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": code, "message": message}})
+    script([mod.StreamFailure(code, body), {"output": []}])
+    assert agent.submit("request", [mod.image_part(b"\x89PNG\r\n\x1a\nimage")])[0] == "stopped_refusal"
+    assert len(sends) == 1 and not waits
+
+
+FLAGGED = "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
+
+
+def chatgpt_send(runner, monkeypatch, outcomes, efforts):
+    """Stub provider.send for a ChatGPT-kind call, recording the effort each attempt is sent with."""
+    mod, agent, waits, events, sends, script = runner
+    monkeypatch.setattr(agent, "credentials", lambda force_refresh=False: (None, "chatgpt"))
+    sequence = iter(outcomes)
+
+    def send(agent_, token, kind):
+        efforts.append(agent_.cfg.get("reasoning_effort"))
+        sends.append(list(agent_.items))
+        out = next(sequence)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(agent.provider, "send", send)
+
+
+def test_chatgpt_resend_lowers_effort_and_restores_it_after_the_call(runner, monkeypatch):
+    from fakes import say
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": FLAGGED}})
+    efforts = []
+    chatgpt_send(runner, monkeypatch, [mod._providers.HTTPStatusError(400, body), {"output": [say("recovered")]}],
+                 efforts)
+    assert agent.submit("request") == ("replied", "recovered")
+    assert efforts == ["high", "low"]
+    assert agent.cfg["reasoning_effort"] == "high"      # the configured effort returns after the call
+    assert [e["reason"] for k, e in events if k == "retry"] == [
+        "the provider rejected the prompt at low reasoning effort"]
+
+
+def test_chatgpt_easing_is_restored_when_the_resends_are_spent(runner, monkeypatch):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": FLAGGED}})
+    efforts = []
+    chatgpt_send(runner, monkeypatch, [mod._providers.HTTPStatusError(400, body)] * 6, efforts)
+    status, text = agent.submit("request")
+    assert status == "stopped_refusal"
+    assert efforts == ["high"] + ["low"] * 5
+    assert agent.cfg["reasoning_effort"] == "high"
+    reasons = [e["reason"] for k, e in events if k == "retry"]
+    assert reasons == ["the provider rejected the prompt at low reasoning effort"] + \
+           ["the provider rejected the prompt"] * 4
+
+
+@pytest.mark.parametrize("effort,extra", [("low", None), ("none", None),
+                                          ("high", {"reasoning": {"effort": "high"}}),
+                                          ("high", {"reasoning_effort": "high"})])
+def test_easing_skips_low_effort_and_an_effort_set_through_request_extra(runner, monkeypatch, effort, extra):
+    from fakes import say
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg["reasoning_effort"] = effort
+    agent.cfg["request_extra"] = extra
+    body = json.dumps({"error": {"code": "invalid_prompt", "message": FLAGGED}})
+    efforts = []
+    chatgpt_send(runner, monkeypatch, [mod._providers.HTTPStatusError(400, body), {"output": [say("recovered")]}],
+                 efforts)
+    assert agent.submit("request") == ("replied", "recovered")
+    assert efforts == [effort, effort]
+    assert agent.cfg["reasoning_effort"] == effort
+    assert [e["reason"] for k, e in events if k == "retry"] == ["the provider rejected the prompt"]
+
+
+def test_corrected_input_keeps_accepted_exchange_with_the_same_text(runner):
+    from fakes import say, transcript
+
+    mod, agent, waits, events, sends, script = runner
+    failure = {"error": {"code": "invalid_prompt", "message": "Invalid type for 'input': expected a string."}}
+    script([{"output": [say("previous")]}, mod.StreamFailure("invalid_prompt", json.dumps(failure)),
+            {"output": [say("ok")]}])
+    assert agent.submit("same question")[0] == "replied"
+    accepted = transcript(agent.h)
+    assert agent.submit("same question")[0] == "error"
+    assert transcript(agent.h) == accepted
+    assert agent.submit("corrected")[0] == "replied"
+    assert len(sends) == 3 and not waits and sends[-1][:-1] == accepted
+
+
+def test_policy_and_filter_words_in_model_prose_do_not_stop_the_turn(runner):
+    from fakes import say
+
+    mod, agent, waits, events, sends, script = runner
+    text = 'I decline. {"error":{"code":"misalignment_policy_violation"}} content_filter'
+    script([{"status": "completed", "output": [say(text)]}])
+    assert agent.submit("request") == ("replied", text)
+    assert "conversation_stop" not in agent.meta
+
+
+def test_stream_event_code_alone_stops_after_accepted_work_without_losing_it(runner):
+    from fakes import call, meta, transcript
+
+    mod, agent, waits, events, sends, script = runner
+    code = "misalignment_policy_violation"
+    script([{"output": [call("bash", 1, command="echo once >> count")], "usage": {"input_tokens": 80}},
+            mod.StreamFailure(code, "service stopped", 5)])
+    assert agent.submit("question")[0] == "stopped_refusal"
+    saved = meta(agent.h)
+    assert saved["conversation_stop"] == code and saved["input_tokens"] == 80 and saved["model_calls"] == 1
+    assert (agent.h.parent / "work" / "count").read_text() == "once\n"
+    assert transcript(agent.h) == sends[-1] and not agent.provider.open_calls(agent.items)
+    assert len(sends) == 2 and not waits
 
 
 def test_http_5xx_context_overflow_is_not_retried_even_with_retry_after(runner):

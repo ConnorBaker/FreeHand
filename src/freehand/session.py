@@ -20,7 +20,7 @@ from typing import Any, BinaryIO, Callable, Iterator, NamedTuple
 
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers, transcript
-from freehand.runtime.agent import (DEFAULT_CONFIG, Agent, SessionBusy, SessionChanged,
+from freehand.runtime.agent import (CONVERSATION_STOP_MESSAGE, DEFAULT_CONFIG, Agent, SessionBusy, SessionChanged,
                                     base_model, read_json, recover_switch, sha, supports_persistent)
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -1422,6 +1422,12 @@ TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a ti
                 "call a tool.")
 
 
+def conversation_stop(d: Path) -> str | None:
+    # A stopped turn can leave the transcript unchanged and another window's cached metadata stale.
+    meta = read_json(d / ".state" / "meta.json", {})
+    return CONVERSATION_STOP_MESSAGE if isinstance(meta, dict) and meta.get("conversation_stop") else None
+
+
 def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
@@ -1433,10 +1439,11 @@ def auto_title(d: Path) -> str | None:
     import tempfile
 
     from freehand import export
-    from freehand.runtime.agent import Agent
-    if json.loads(osutil.read_text((d / "session.json"))).get("title"):
+    if conversation_stop(d) or json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None
     entries = list(export.timeline(d))
+    if any(e.get("status") == "stopped_refusal" for e in entries):
+        return None  # Local history can include a prompt that must not be resubmitted for naming.
     asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
     said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
     if not asked:
@@ -1453,6 +1460,7 @@ def auto_title(d: Path) -> str | None:
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
         agent = Agent(h)
+        agent.source_stop = lambda: conversation_stop(d)
         agent.log_to_stderr = False
         try:
             agent.start()

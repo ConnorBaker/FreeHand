@@ -85,6 +85,68 @@ def test_stop_at_turn_end_returns_steering_and_deferred_input_once(setup, monkey
     assert len(server.requests) == 2 and "old steer" not in str(server.requests[1]["input"])
 
 
+def test_request_hold_returns_queued_and_steered_messages_without_waking(setup, tmp_path):
+    c, server = setup
+    server.script = [[call("bash", 1, command=GATE, background=True, timeout_s=14)],
+                     [{**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}]]
+    events = []
+    c.listeners.append(events.append)
+    c.send("start")
+    wait_until(lambda: any(e["type"] == "job_hold" for e in events), timeout=6, what="held job")
+    assert c.state()["job_hold"] and not c.opening_history(True)["said"]
+    assert not any(e["type"] == "turn_end" for e in c.opening_history(False)["history"])
+    assert c.send("queued draft", mode="queue") == "queued"
+    assert c.send("steered draft") == "queued"
+    (tmp_path / "release").touch()
+    c.worker.join(6)
+    assert not c.busy and not c.agent.take_pending() and not c.deferred and not c.waiting
+    returned, = [e["texts"] for e in events if e["type"] == "returned"]
+    assert returned == ["queued draft", "steered draft"]
+    assert len(server.requests) == 2 and (tmp_path / "completed").exists()
+    assert c.agent.meta["status"] == "stopped_refusal" and not c.titling
+    receipt, = [e for e in c.opening_history(True)["history"] if e["type"] == "turn_end"]
+    assert receipt["status"] == "stopped_refusal" and receipt["summary"] and not c.state()["job_hold"]
+
+
+def test_reconnect_before_live_receipt_sees_each_refusal_once(setup, monkeypatch):
+    c, server = setup
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}
+    server.script = [[refusal], [refusal]]
+    c.send("first")
+    c.worker.join(6)
+    started, ready = threading.Event(), threading.Event()
+    emit = c.emit
+
+    def delayed(event):
+        if event["type"] == "turn_end":
+            started.set()
+            ready.wait(8)
+        emit(event)
+
+    monkeypatch.setattr(c, "emit", delayed)
+    c.send("independent")
+    try:
+        assert started.wait(6)
+        for recent in (True, False):
+            page = c.opening_history(recent)
+            previous, = [e for e in page["history"] if e["type"] == "turn_end"]
+            assert previous["status"] == "stopped_refusal"
+    finally:
+        ready.set()
+        c.worker.join(6)
+    live, = [e for e in c.replay_after(page["seq"]) if e["type"] == "turn_end"]
+    assert live["status"] == "stopped_refusal" and not c.busy and len(server.requests) == 2
+    assert [e["status"] for e in c.opening_history(True)["history"] if e["type"] == "turn_end"] == [
+        "stopped_refusal", "stopped_refusal"]
+
+
+def test_replay_keeps_unpaired_refusals_from_other_turns(tmp_path):
+    records = [{"kind": "refusal", "turn": 1},
+               {"kind": "turn_end", "turn": 2, "status": "stopped_refusal", "summary": "second"},
+               {"kind": "refusal", "turn": 3}]
+    assert [e["summary"] for e in control.history(tmp_path, records)] == ["", "second", ""]
+
+
 @pytest.mark.parametrize("code", [0, 17])
 def test_missing_bash_recording_and_empty_output_are_distinct_live_and_on_replay(setup, code):
     c, server = setup

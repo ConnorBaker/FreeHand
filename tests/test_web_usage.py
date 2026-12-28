@@ -35,6 +35,7 @@ def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chr
     chrome_page.eval(FAKE_USAGE)
     chrome_page.eval("void openSettings('usage')")
     chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-model'))")
+    assert not chrome_page.eval("Boolean(document.querySelector('.usage-refusals'))")
     # the last 7 days first, then this month and this year
     assert chrome_page.eval("[...document.querySelectorAll('.usage-head .seg button')].map(b => b.textContent)") \
         == ["7 days", "This month", "This year"]
@@ -121,3 +122,66 @@ def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_mone
     chrome_page.eval(choose % "")
     chrome_page.wait_for(f"{total} === '$47.00'")
     assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") == "Spent in the last 7 days"
+
+
+def test_usage_refusals_follow_the_call_not_the_conversation(client, chrome_page):
+    start(chrome_page, client, wb.create(client))
+    chrome_page.eval("""(() => {
+      const now = Date.now() / 1000, service = view.state.service;
+      const call = (outcome, flags, retries, worker = false) => ({ ts: now, service: 'Previous', flags, retries,
+        outcome, worker, model: worker ? '<b>helper</b>' : 'lead' });
+      const items = [{ updated: now, service, input: 45, output: 7, cost: 2, model: 'latest', refusals: [
+        { ...call('recovered', 1, 1), ts: 1 }, { ...call('legacy', 1, 0), service: 'Old' },
+        { ...call('exhausted', 1, 0), service: 'Zero' }] },
+        { id: view.session, updated: 1, service, cost: 100, refusals: [call('recovered', 2, 2),
+          call('exhausted', 3, 2, true),
+          call('exhausted', 1, 0), call('not_retried', 1, 0), call('stopped', 2, 1), call('interrupted', 1, 1),
+          call('pending', 1, 1, true), call('unknown', 1, 0), call('legacy', 1, 0)] }];
+      const real = window.fetch;
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage')
+        ? Promise.resolve(new Response(JSON.stringify({ items, note: '' }))) : real(path, options);
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("document.querySelector('.usage-total b')?.textContent === '$2.00'")
+    section = "document.querySelectorAll('.usage-refusals')"
+    assert chrome_page.eval(section + ".length") == 0
+    choose = "{const s = document.querySelector('.usage-filter select'); s.value = %r; " \
+        "s.dispatchEvent(new Event('change'))}"
+    chrome_page.eval(choose % "Previous")
+    assert chrome_page.eval("document.querySelector('.usage-total b').textContent") == "$0.00"
+    rows = "[...document.querySelectorAll('.usage-refusals tr')].map(r => [...r.cells].map(c => c.textContent))"
+    stats = {key: values for key, *values in chrome_page.eval(rows)}
+    assert stats["Retry recovery rate"] == ["33.3% (1/3)", "50% (1/2)", "0% (0/1)"]
+    assert stats["Overall recovery rate"] == ["20% (1/5)", "25% (1/4)", "0% (0/1)"]
+    assert stats["Affected calls"] == ["9", "7", "2"]
+    assert stats["Flags and refusals"] == ["13", "9", "4"]
+    assert stats["Retried calls"] == ["5", "3", "2"]
+    assert stats["Retry attempts"] == ["7", "4", "3"]
+    assert stats["Terminal refusals"] == ["5", "4", "1"]
+    assert stats["Retry limit exhausted"][0] == "2"
+    for label in ("Interrupted", "In progress", "Unknown outcome", "Other stops after retry",
+                  "Not retried (ineligible)"):
+        assert stats[label][0] == "1"
+    assert stats["<b>helper</b>"] == ["2", "3", "0", "1"]
+    chrome_page.set_viewport(390, 760)
+    assert chrome_page.eval(f"{section}[0].scrollWidth <= {section}[0].clientWidth")
+    chrome_page.eval(choose % "Old")
+    click(chrome_page, ".usage-head .seg button:nth-child(3)")
+    assert chrome_page.eval(section + ".length") == 1
+    old = dict(chrome_page.eval(rows))
+    assert old["Older stops"] == old["Terminal refusals"] == "1"
+    assert old["Retry recovery rate"] == old["Overall recovery rate"] == old["Retry attempts"] == "N/A"
+    click(chrome_page, ".refusal-scope button:nth-child(2)")
+    assert chrome_page.eval(section + ".length") == 0
+    assert "No flags in this conversation" in chrome_page.eval("document.querySelector('.usage-result').innerText")
+    click(chrome_page, ".refusal-scope button:first-child")
+    chrome_page.eval(choose % "Zero")
+    zero = dict(chrome_page.eval(rows))
+    assert zero["Retry attempts"] == "0" and zero["Retry recovery rate"] == "N/A"
+    assert zero["Overall recovery rate"] == "0% (0/1)"
+    chrome_page.eval("document.documentElement.lang = 'zh-CN'")
+    chrome_page.eval(choose % "")
+    assert ["受影响的调用", "11", "9", "2"] in chrome_page.eval(rows)
+    click(chrome_page, ".refusal-scope button:nth-child(2)")
+    assert ["受影响的调用", "9", "7", "2"] in chrome_page.eval(rows)
+    assert not chrome_page.exceptions

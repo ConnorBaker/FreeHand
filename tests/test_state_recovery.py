@@ -363,3 +363,21 @@ def test_cut_fork_cannot_restore_discarded_history_after_an_edit(tmp_path, pendi
         with pytest.raises(RuntimeError, match="pending transcript edit"):
             session.fork(h, items=kept, rewind_users=rewind)
     assert set(session.sessions_dir().iterdir()) == {h, branch}
+
+
+def test_declined_first_headless_task_does_not_reappear_on_a_followup(tmp_path):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    try:
+        h = make_session(tmp_path, srv.url, stream_max_retries=0)  # no resend budget: decline stands at once
+        runtime = load_runtime(h)
+        runtime.Agent(h).run()
+        assert meta(h)["status"] == "stopped_refusal" and not transcript(h)
+        assert len(srv.requests) == 1 and "Create hello.txt" in str(srv.requests[0]["input"])
+        other = runtime.Agent(h)
+        other.start()
+        assert other.submit("other task", interactive=False) == ("replied", "New answer.")
+        assert len(srv.requests) == 2 and "Create hello.txt" not in str(srv.requests[1]["input"])
+    finally:
+        srv.close()

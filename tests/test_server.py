@@ -2197,6 +2197,126 @@ def test_opening_before_the_assistant_record_is_written_keeps_the_stream(project
     assert [e["text"] for e in saved["history"] if e["type"] == "assistant"] == [answer]
 
 
+def test_individual_provider_flags_keep_distinct_ids_live_and_in_history(project):
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    for number in (1, 2):
+        flag = {"signal": "policy_flag", "request_id": "private"}
+        c.agent.journal("provider_flag", provider_flag=flag, number=number)
+        c.observe("provider_flag", {"provider_flag": flag, "number": number, "turn": c.agent.meta["turn"]})
+    for events in (c.buffer, control.history(c.dir)):
+        flags = [e for e in events if e["type"] == "provider_flag"]
+        assert [e["flag_id"] for e in flags] == ["0-1", "0-2"]
+        assert "private" not in str(flags) and not any(e["type"] == "turn_end" for e in events)
+
+
+def test_reopen_during_a_job_hold_defers_only_the_unfinished_receipt(project):
+    session.set_trust(project.hub.cwd, True)
+    c = project.hub.create(project.hub.cwd)
+    c.busy = True
+    try:
+        for turn in (1, 2):
+            c._submission_after = turn - 1
+            c.agent.meta["turn"] = turn
+            c.agent.journal("user", text=f"question {turn}")
+            c.agent.journal("refusal")
+            c.agent.journal("compaction_failed", error="declined")
+            c.agent.journal("turn_end", status="stopped_refusal", summary=f"decline {turn}")
+        c.agent.last_stop = {"signal": "refusal"}
+        c.emit({"type": "text", "delta": "partial"})
+        c.observe("job_hold", {"note": "Waiting for an existing job"})
+        opening = c.opening_history(True)
+        assert c.state()["job_hold"] and not opening["said"]
+        assert [e["summary"] for e in opening["history"] if e["type"] == "turn_end"] == ["decline 1"]
+        c.emit({"type": "turn_end", "status": "stopped_refusal", "summary": "decline 2"})
+        assert not c.state()["job_hold"]
+        assert [e["summary"] for e in c.replay_after(opening["seq"])] == ["decline 2"]
+        shown = c.opening_history(False)["history"]
+        assert [e["summary"] for e in shown if e["type"] == "turn_end"] == ["decline 1", "decline 2"]
+        assert [e["type"] for e in shown] == ["user", "compaction", "turn_end"] * 2
+    finally:
+        c.busy = False
+
+
+def test_declined_prompt_stays_visible_but_does_not_block_the_conversation(project):
+    from fake_providers import _Server
+    from fakes import send_sse, stream_events
+    from freehand import suggestions
+
+    def respond(handler, index, body):
+        if index == 0:
+            error = {"code": "invalid_prompt", "message": "Invalid prompt: your prompt was flagged as potentially "
+                     "violating our usage policy. Please try again with a different prompt."}
+            send_sse(handler, [{"type": "response.failed", "response": {"status": "failed", "error": error}}])
+        else:
+            send_sse(handler, stream_events({"id": "ok", "status": "completed", "output": [say("done")], "usage": {}}))
+
+    srv = _Server(respond)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        for message, status in [("local only", "stopped_refusal"), ("different question", "replied")]:
+            assert c.send(message) == "started"
+            c.worker.join(8)
+            assert not c.busy
+            assert [e["status"] for e in c.buffer if e["type"] == "turn_end"][-1] == status
+        shown = control.history(c.dir)
+        assert "local only" in str(shown) and "different request here" in str(shown)
+        assert "local only" not in suggestions.context(shown) and session.auto_title(c.dir) is None
+        assert len(srv.requests) == 2 and "local only" not in str(srv.requests[-1])
+        assert "different question" in str(srv.requests[-1])
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("failure", ["invalid_request_error", "invalid_prompt"])
+def test_queued_message_survives_reopening_unless_the_prompt_was_declined(project, failure):
+    from fake_providers import _Server
+    from fakes import send_json, send_sse, stream_events
+
+    def respond(handler, index, body):
+        if index == 0:
+            c.send("queued correction", [("shot.png", b"\x89PNG\r\n\x1a\nqueued")])
+            output = [call("bash", 1, command="printf once >> calls")]
+        elif index == 1:
+            error = {"code": failure, "message": "request declined"}
+            if failure == "invalid_prompt":
+                return send_sse(handler, [{"type": "response.failed", "response": {"error": error}}])
+            return send_json(handler, 400, {"error": error})
+        else:
+            output = [say("done")]
+        send_sse(handler, stream_events({"id": str(index), "status": "completed", "output": output, "usage": {}}))
+
+    srv = _Server(respond)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        c = project.hub.create(project.hub.cwd)
+        c.send("start")
+        c.worker.join(8)
+        assert not c.busy and len(srv.requests) == 2
+        assert not any(e["type"] == "returned" for e in c.buffer)
+        assert sum(e.get("text") == "queued correction" for e in control.history(c.dir)) == 1
+        before = str(srv.requests[-1]["input"])
+        assert "queued correction" in before and "input_image" in before
+        c.close()
+        reopened = control.Controller(c.dir, c.cwd, user_input=True)
+        try:
+            reopened.send("a different question")
+            reopened.worker.join(8)
+            assert not reopened.busy and len(srv.requests) == 3
+        finally:
+            reopened.close()
+        expected = 0 if failure == "invalid_prompt" else 1
+        after = str(srv.requests[-1]["input"])
+        assert after.count("queued correction") == after.count("input_image") == expected
+        assert after.count("function_call_output") == 1 and (c.cwd / "calls").read_text() == "once"
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("end", ["remove", "shutdown"])
 def test_session_owner_releases_its_idle_socket(tmp_path, end):
     from fake_ws import FakeResponsesWS

@@ -6,9 +6,10 @@ import re
 from typing import Any
 
 if __package__:
-    from . import auth as _auth
+    from . import auth as _auth, compaction as _compaction
 else:  # standalone runtime
     import auth as _auth
+    import compaction as _compaction
 
 CONVERSATION_STOP = "misalignment_policy_violation"
 POLICY_STOPS = {CONVERSATION_STOP, "content_policy_violation", "cyber_policy"}
@@ -52,6 +53,29 @@ class ModelError(Exception):
         self.billing = bool(self.codes & BILLING_STOPS)
         self.quota = status == 402 or bool(self.codes & QUOTA_STOPS)
         self.terminal = self.policy or self.billing or self.quota or "invalid_prompt" in self.codes
+
+    def prompt_rejected(self) -> bool:
+        # invalid_prompt alone doesn't say why. Keep ambiguous rejections local-only, but
+        # report explicit schema/parameter validation as an error, not a policy decision.
+        if self.policy:
+            return True
+        if self.billing or "invalid_prompt" not in self.codes:
+            return False
+        return not ("validation_error" in self.codes or _compaction.overflow(self) or re.search(
+            r"\b(?:missing required (?:parameter|field|argument)|invalid (?:type|format|schema|value)|"
+            r"(?:message content|input|messages|prompt) (?:cannot|must not) be empty|"
+            r"(?:unknown|unsupported|unrecognized) (?:parameter|field|role)|(?:schema|type) validation failed|"
+            r"expected (?:a |an )?(?:string|array|object|integer)|must be (?:a |an )?(?:string|array|object))\b",
+            error_detail(self.body), re.I))
+
+    def resendable_rejection(self) -> bool:
+        """A usage-policy flag on the prompt is often a false positive: the identical request can succeed on
+        a resend, so call_model retries it within the stream budget (Swival retries these too). Structured
+        policy stops, billing and quota limits are decisions about the content, and a rejection that blames
+        an image belongs to the image repair, which drops the image instead of resending it."""
+        if not self.policy or self.codes & POLICY_STOPS or self.billing or self.quota:
+            return False
+        return not image_input_error(self.body)
 
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:

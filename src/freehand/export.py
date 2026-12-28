@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from freehand import __version__, session
+from freehand import __version__, refusals, session
 from freehand.runtime import osutil
 from freehand.runtime.agent import image_mime
 
@@ -132,7 +132,7 @@ def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int
     """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
     changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before.
     Pass the number of images preceding this page as image_offset to include attachment paths."""
-    entries = _timeline(d, journal(d) if events is None else events)
+    entries = _timeline(d, refusals.collapse(d, journal(d) if events is None else events))
     if image_offset is not None:
         entries = _with_pictures(d, entries, image_offset)
     yield from after_rewinds(entries, first)
@@ -226,13 +226,21 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             yield {"kind": "changes", "files": ev.get("files") or [], "commit": ev.get("commit"), "to": ev.get("to")}
         elif kind == "rewind":
             yield {"kind": "rewind", "users": ev.get("users")}
+        elif kind == "provider_refusal":
+            yield ev
+        elif kind == "provider_flag" and not ev.get("incident"):
+            yield {k: ev.get(k) for k in ("kind", "turn", "number", "provider_flag", "ts")}
         elif kind == "refusal":
-            yield {"kind": "refusal", "details": ev.get("details")}
+            yield {"kind": "refusal", "turn": ev.get("turn"), "details": ev.get("details")}
         elif kind == "turn_resume":
             yield {"kind": kind, "ts": ev.get("ts")}
         elif kind == "turn_end":
-            yield {"kind": kind, "turn": ev.get("turn"), "status": ev.get("status"), "summary": ev.get("summary", ""),
-                   "ts": ev.get("ts")}
+            status, summary = ev.get("status"), ev.get("summary", "")
+            receipt = {"kind": "turn_end", "turn": ev.get("turn"), "status": status, "summary": summary,
+                       "ts": ev.get("ts")}
+            if status == "stopped_refusal" and isinstance(ev.get("provider_stop"), dict):
+                receipt.update(provider_stop=ev["provider_stop"])
+            yield receipt
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
     if pending:

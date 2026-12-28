@@ -567,6 +567,8 @@ def test_overflow_recovery_is_bounded_even_when_new_context_is_still_too_large(t
 def test_no_summary_for_rate_limit_or_unsplittable_history(tmp_path):
     a, mod = agent(tmp_path, compaction={"threshold_tokens": 500000})
     assert not c.overflow(mod.ModelError(429, "rate limit: input token count exceeds the maximum"))
+    assert not c.overflow(mod.ModelError(413, "Request Entity Too Large"))
+    assert c.overflow(mod.ModelError(413, "Copilot prompt token limit exceeded (205,000 > 200,000 tokens)."))
     assert c.prepare([user("x" * 10000)], 200) is None
     unfinished = [user("old"), call("bash", 1, command="long task")]
     assert c.prepare(unfinished, 0) is None
@@ -814,6 +816,127 @@ def test_skipped_summary_differentiates_limits():
         assert _summary_problem(resp, [], "partial", 400) == "the summary was cut off at its limit of 400 output tokens"
     resp = {"status": "incomplete", "stop_reason": "model_context_window_exceeded"}
     assert "did not fit the model's window" in _summary_problem(resp, [], "", 400)
+
+
+@pytest.mark.parametrize("phase, code", [
+    ("summary", "invalid_prompt"), ("continuation", "misalignment_policy_violation"), ("forced", "invalid_prompt"),
+])
+def test_policy_rejection_during_or_after_compaction_never_resends(tmp_path, phase, code):
+    a, mod = agent(tmp_path, compaction={"enabled": phase != "forced"})
+    seen = []
+    original = copy.deepcopy(a.items)
+
+    def respond():
+        seen.append(a._compacting)
+        if phase == "forced" and len(seen) == 1:
+            raise mod.ModelError(400, "prompt is too long")
+        if a._compacting and phase != "summary":
+            if phase == "forced":
+                a.queue_message("also unaccepted")
+            return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
+        raise mod.ModelError(400, json.dumps({"error": {"code": code}}))
+
+    a.call_model = respond
+    assert a.submit("unaccepted")[0] == "stopped_refusal"
+    assert seen == {"summary": [True], "continuation": [True, False], "forced": [False, True, False]}[phase]
+    assert transcript(a.h) == original and not a.edited_pending
+    assert a.meta.get("conversation_stop") == (code if code == "misalignment_policy_violation" else None)
+
+
+@pytest.mark.parametrize("forced,inp", [(False, 100), (True, 100), (False, "unknown")])
+def test_refused_summary_ends_the_turn_and_accounts_without_replacing_history(tmp_path, forced, inp):
+    a, mod = agent(tmp_path, compaction={"enabled": not forced})
+    original = copy.deepcopy(a.items)
+    a.meta["last_context_tokens"] = 5000
+    a.save_meta()
+    seen, events = [], []
+    a.observer = lambda kind, data: events.append((kind, data))
+
+    def respond():
+        seen.append(a._compacting)
+        if forced and len(seen) == 1:
+            raise mod.ModelError(400, "prompt is too long")
+        output = [say("discard"), call("bash", 1, command="touch bad")]
+        response = {"status": "completed", "output": output, "usage": {"input_tokens": inp, "output_tokens": 20}}
+        if forced:
+            response.update(status="incomplete", incomplete_details={"reason": "content_filter"})
+        else:
+            response["stop_reason"] = "refusal"
+        return response
+
+    a.call_model = respond
+    status, note = a.submit("current request")
+    assert status == "stopped_refusal" and "summarizing" in note
+    assert seen == ([False, True] if forced else [True])
+    assert transcript(a.h) == [*original, user("current request")]
+    assert not a._compacting and not list(a.out_dir.glob("compaction-*.json"))
+    assert not a.meta["tool_calls"] and a.meta["model_calls"] == 1 and "conversation_stop" not in a.meta
+    assert a.meta["last_context_tokens"] == 5000 and a.meta["output_tokens"] == 20
+    if inp == "unknown":
+        resumed = mod.Agent(a.h)
+        assert resumed.start() and not resumed.meta["cost_known"] and resumed.meta["input_tokens"] == 0
+        resumed.cfg["max_cost_usd"] = 10
+        assert resumed._budget_stop() and resumed.meta["status"] == "stopped_refusal"
+    else:
+        assert a.meta["input_tokens"] == inp and a.meta["cost_known"]
+    assert [data["error"] for kind, data in events if kind == "compaction_failed"] == [note]
+    stop, = (e["provider_stop"] for e in mod._recovery.records(a.recovery.journal, 0) if e["kind"] == "turn_end")
+    assert stop["phase"] == "compaction" and stop["scope"] == "request"
+
+
+@pytest.mark.parametrize("signal,status", [
+    ("max_output_tokens", "replied"), ("transient", "replied"), ("credit_balance_exhausted", "error"),
+    ("subscription_sharing_usage_limit_exceeded", "stopped_usage_limit"), ("payment_required", "error"),
+])
+def test_only_terminal_summary_errors_prevent_the_normal_request(tmp_path, signal, status):
+    a, mod = agent(tmp_path)
+    seen = []
+
+    def respond():
+        seen.append(a._compacting)
+        if not a._compacting:
+            return {"status": "completed", "output": [say("done")]}
+        if signal == "transient":
+            raise mod.ModelError(503, "busy")
+        if signal != "max_output_tokens":
+            code = 402 if signal == "payment_required" else 429
+            raise mod.ModelError(code, json.dumps({"error": {"code": signal}}))
+        return {"status": "incomplete", "incomplete_details": {"reason": signal}, "output": [say("partial")]}
+
+    a.call_model = respond
+    result = a.submit("next")
+    if status != "replied":
+        assert result[0] == status and seen == [True]
+    else:
+        assert result == ("replied", "done") and seen == [True, False]
+
+
+def test_logging_errors_cannot_turn_a_refused_summary_into_a_followup(tmp_path, monkeypatch):
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}
+    server = FakeResponses([[refusal], [say("unexpected followup")]])
+    try:
+        a, mod = agent(tmp_path, server.url)
+        record = a.journal
+        failures = set()
+
+        def journal(kind, **fields):
+            if kind in ("model_call", "refusal", "compaction_failed"):
+                failures.add(kind)
+                raise OSError("synthetic journal failure")
+            record(kind, **fields)
+
+        def no_trace(*args, **kwargs):
+            failures.add("trace")
+            raise OSError("synthetic trace failure")
+
+        monkeypatch.setattr(a, "journal", journal)
+        monkeypatch.setattr(a.trace, "response", no_trace)
+        assert a.submit("question")[0] == "stopped_refusal"
+        assert failures == {"trace", "model_call", "refusal", "compaction_failed"}
+        assert mod.Agent(a.h).run() == 1 and len(server.requests) == 1
+        assert a.meta["model_calls"] == 1 and a.last_stop["phase"] == "compaction"
+    finally:
+        server.close()
 
 
 @pytest.mark.parametrize("last", ["ok", "full", "bad_summary", "rejected"])

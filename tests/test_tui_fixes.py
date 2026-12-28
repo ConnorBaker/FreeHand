@@ -244,6 +244,75 @@ def test_a_retry_counts_down_and_says_what_the_service_said():
     assert r.doing() == "Thinking"                                        # it answered: the model thinks
 
 
+def test_flag_notice_survives_a_later_retry_without_disclosing_request_details():
+    r, log, logc = screen()
+    event = {"kind": "provider_flag", "provider_flag": {"request_id": "private"}}
+    r("model_call", {"turn": 1})
+    r("retry", {"reason": "rejected"})
+    r("provider_flag", event)
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "unfinished output\n\n"}})
+    assert any("unfinished output" in log.plain(i) for i in range(len(log.lines)))
+    r("retry", {"reason": "stream cut"})
+    shown = "\n".join(log.plain(i) for i in range(len(log.lines)))
+    assert shown.count("Request flagged") == 1 and "private" not in shown and "unfinished output" not in shown
+    logc.clear()
+    r.replay(event)
+    assert any("Request flagged" in log.plain(i) for i in range(len(log.lines)))
+
+
+def test_refusal_receipt_updates_in_place_survives_retry_and_replays_after_clear():
+    r, log, logc = screen()
+    event = dict(kind="provider_refusal", id="a" * 32, flags=1, retries=0, outcome="pending")
+    final = dict(event, flags=2, retries=2, outcome="recovered")
+
+    def shown():
+        return "\n".join(log.plain(i) for i in range(len(log.lines)))
+
+    r.user("Check this")
+    r("model_call", {"turn": 1})
+    r("retry", {"reason": "rejected", "wait_s": 30})
+    r("provider_refusal", event)
+    assert "0 retries · pending" in shown() and r.doing().startswith("Retrying in")
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "unfinished output\n\n"}})
+    r("provider_refusal", dict(event, retries=1))
+    assert "1 retry · pending" in shown() and "unfinished output" in shown()
+    r("retry", {"reason": "stream cut"})
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "New answer.\n\n"}})
+    r("provider_refusal", final)
+    r.replay(event)
+    r.replay(final)
+    assert "unfinished" not in shown() and "pending" not in shown()
+    assert shown().count("Request flagged") == 1
+    assert shown().index("Check this") < shown().index("2 retries · recovered") < shown().index("New answer.")
+    logc.clear()
+    r.replay(final)
+    r.replay(dict(event, id="b" * 32, outcome="not_retried"))
+    assert shown().count("Request flagged") == 2 and "0 retries · not retried" in shown()
+
+
+def test_receipt_arriving_before_retry_does_not_protect_a_failed_partial_reply():
+    r, log, _ = screen()
+    r("model_call", {"turn": 1})
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "unfinished output\n\n"}})
+    r("provider_refusal", dict(id="a" * 32, flags=1, retries=0, outcome="pending"))
+    r("retry", {"reason": "rejected"})
+    r("provider_refusal", dict(id="a" * 32, flags=1, retries=1, outcome="recovered"))
+    shown = "\n".join(log.plain(i) for i in range(len(log.lines)))
+    assert "unfinished" not in shown and shown.count("Request flagged") == 1 and "1 retry · recovered" in shown
+
+
+def test_plain_refusal_receipt_is_printed_once_only_when_final():
+    output = io.StringIO()
+    r = ui.Renderer(Console(file=output), live=True, draw_spinner=False)
+    event = dict(kind="provider_refusal", id="a" * 32, flags=2, retries=1, outcome="pending")
+    r("provider_refusal", event)
+    assert not output.getvalue()
+    for _ in range(2):
+        r("provider_refusal", dict(event, outcome="exhausted"))
+    assert output.getvalue().count("Request flagged") == 1
+    assert "1 retry · retries exhausted" in output.getvalue()
+
+
 def test_transport_fallback_is_shown_once_without_a_retry_count():
     output = io.StringIO()
     r = ui.Renderer(Console(file=output, width=160), live=False, draw_spinner=False)

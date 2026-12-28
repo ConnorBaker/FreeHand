@@ -630,6 +630,37 @@ def test_instruction_fallbacks_ignores_paths_hidden_names_and_duplicates(tmp_pat
     assert [f.name for f in session.project_files(sub)] == ["RULES.md"]
 
 
+def test_terminal_accepts_a_different_question_after_a_declined_prompt(tmp_path):
+    from fake_providers import DeclineOnce
+
+    srv = DeclineOnce()
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("stream_max_retries", 0)  # no resend budget: the decline must stand at once
+        directory = session.create(tmp_path, interactive=True)
+        drv = Driver(directory, tmp_path)
+        try:
+            drv.turn("declined submission")
+            assert len(srv.requests) == 1 and "declined this request" in drv.out
+            assert "could not be read" not in drv.out and "Previous request stopped" in drv.out
+            meta = json.loads((directory / ".state" / "meta.json").read_text())
+            assert meta["provider_stop"]["surface"] == "terminal" and not transcript(directory)
+            # A refusal on the very first request must still be visible after reopening the empty transcript.
+            history = io.StringIO()
+            other = ui.Interactive(directory, tmp_path, console=Console(file=history))
+            other.banner()
+            other.end_session()
+            assert "Previous request stopped" in history.getvalue()
+            drv.turn("different question")
+            assert drv.app.dir == directory and "New answer." in drv.out
+            assert len(srv.requests) == 2 and "declined submission" not in str(srv.requests[-1])
+            assert "different question" in str(srv.requests[-1]["input"])
+        finally:
+            drv.quit()
+    finally:
+        srv.close()
+
+
 def test_fast_toggle_is_local_and_independent_of_effort(tmp_path):
     srv = FakeResponses([[say("first")], [say("second")]])
     try:

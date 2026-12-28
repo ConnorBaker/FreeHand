@@ -1358,6 +1358,37 @@ function transportNotice(ev) {
   }
 }
 
+const REFUSAL_OUTCOMES = {
+  pending: ["pending", "处理中"], recovered: ["recovered", "已恢复"], exhausted: ["retries exhausted", "重试次数已用完"],
+  not_retried: ["not retried", "未重试"], stopped: ["stopped", "已停止"], interrupted: ["interrupted", "已中断"],
+  unknown: ["outcome unknown", "结果未知"]
+};
+
+function renderRefusal(note) {
+  const { outcome, retries } = note.dataset;
+  const [en, zh] = REFUSAL_OUTCOMES[outcome];
+  note.textContent = document.documentElement.lang === "zh-CN"
+    ? `服务提供商标记了请求 · 重试 ${retries} 次 · ${zh}`
+    : `Request flagged by the provider · ${retries} ${retries === "1" ? "retry" : "retries"} · ${en}`;
+}
+
+// Only these fixed labels change language, never text supplied by the provider or the person.
+new MutationObserver(() => log.querySelectorAll(".note[data-flag][data-outcome]").forEach(renderRefusal))
+  .observe(document.documentElement, { attributeFilter: ["lang"] });
+
+function refusalNotice({ id, outcome, retries }) {
+  if (!/^[a-f0-9]{32}$/.test(id) || !Number.isSafeInteger(retries) || retries < 0) return;
+  if (!Object.hasOwn(REFUSAL_OUTCOMES, outcome)) outcome = "unknown";
+  // History is assembled offscreen. A pending echo must not replace the final receipt in either tree.
+  const old = (view.replayRoot || log).querySelector(`[data-flag="${id}"]`);
+  if (old && (old.dataset.outcome !== "pending" ||
+      (outcome === "pending" && retries <= Number(old.dataset.retries)))) return;
+  const note = old || el("div", "note");
+  Object.assign(note.dataset, { flag: id, outcome, retries });
+  renderRefusal(note);
+  if (!old) add(note);
+}
+
 
 
 // A turn that ends settles instead of jumping: what the model said on the way folds into the turn's line, and what
@@ -2267,10 +2298,27 @@ function showEvent(ev) {
         else endTool(tool, ev);
       }
       break;
+    case "provider_refusal":
+      refusalNotice(ev);
+      break;
+    case "provider_flag": {
+      // Opening history can include the flag just before its live event. It is not a turn outcome.
+      if (ev.grouped || !/^\d+-\d+$/.test(ev.flag_id)) break;
+      if (!view.replaying && log.querySelector(`[data-flag="${ev.flag_id}"]`)) break;
+      add(el("div", "note", ev.note || "Request flagged.")).dataset.flag = ev.flag_id;
+      break;
+    }
+    case "job_hold":
+      rollbackCall();
+      closeBlocks();
+      view.workDescription = ev.note;
+      working("background");
+      break;
     case "compaction_start":
       closeBlocks();
       add(el("div", "note", "Compacting context…"));
       break;
+    case "goal":
     case "compaction":
       closeBlocks();
       endGroup();
@@ -3450,6 +3498,7 @@ function setState(state) {
   drawStopping();
   // how long the turn has run, from when it started (the server knows; a page opened mid-turn does not)
   if (busy && state.since) view.turnStart = state.since * 1000;
+  if (busy && state.job_hold) view.workDescription = state.job_hold;
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
   drawProjectName();

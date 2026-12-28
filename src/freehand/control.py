@@ -20,7 +20,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, ui
+from freehand import attachments, export, hooks, inputs, questions, refusals, session, ui
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, SessionChanged, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -56,6 +56,8 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         return {"kind": "retrying"}
     if kind == "compaction_start":
         return {"kind": "compacting"}
+    if kind == "job_hold":
+        return {"kind": "job_hold", "label": event["note"]}
     if kind in ("turn_end", "idle", "interrupt"):
         return None
     return was
@@ -188,18 +190,32 @@ class HistoryIndex:
         return {"history": history(d, records, first, start.images), "previews": previews, "older": older}
 
 
+def flag_event(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Only the flag's identity belongs in the page, not the provider's diagnostic fields."""
+    turn, number, flag = data.get("turn"), data.get("number"), data.get("provider_flag")
+    if (type(turn) is int and type(number) is int and 0 <= turn < 10**18 and 0 < number < 10**18
+            and isinstance(flag, dict) and flag.get("signal") == "policy_flag"):
+        event = {"type": "provider_flag", "flag_id": f"{turn}-{number}"}
+        if data.get("incident"):
+            event["grouped"] = True
+        return event
+    return None
+
+
 def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0,
             image_offset: int = 0) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
     asked = first
+    refusal: tuple[int, int | None] | None = None
     for e in export.timeline(d, records, first, image_offset=image_offset):
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
                      "at": e.get("ts"), "pictures": [p.name for p in e["pictures"]]}
             if not e.get("queued"):
+                refusal = None
                 entry["n"] = asked               # which of the person's messages this is: what a rewind names
                 asked += 1
             out.append(entry)
@@ -222,11 +238,22 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
             if out and out[-1]["type"] == "assistant":
                 out[-1]["cut"] = True                    # what the model was writing when it was stopped
             out.append({"type": "interrupt", "at": e.get("ts")})
+        elif k == "provider_refusal":
+            out.append({"type": k, **refusals.receipt(e), "at": e.get("ts")})
+        elif k == "provider_flag":
+            if flag := flag_event(e):
+                out.append({**flag, "at": e.get("ts")})
         elif k == "refusal":
+            refusal = len(out), e.get("turn")
             out.append({"type": "turn_end", "status": "stopped_refusal", "summary": ""})
         elif k == "turn_resume":
             out.append({"type": k, "at": e.get("ts")})
         elif k == "turn_end":
+            # A failed summary can separate the classifier from its receipt. Keep an unmatched classifier
+            # if the journal ended early, but never let a later submission replace it.
+            if refusal and e["status"] == "stopped_refusal" and refusal[1] == e.get("turn"):
+                out.pop(refusal[0])
+            refusal = None
             out.append({"type": k, "status": e["status"], "summary": e["summary"], "at": e.get("ts"),
                         "turn": e.get("turn")})
         elif k == "changes":
@@ -302,6 +329,7 @@ class Controller:
         self.history_index = HistoryIndex()
         self.lock = threading.RLock()
         self.agent = Agent(session_dir)
+        self.agent.surface = "web"
         self.questions = questions.Questions(self.lock, self.questions_changed, self.send)
         if user_input:
             self.agent.user_input = self.questions
@@ -339,6 +367,7 @@ class Controller:
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         self._said_turn: int | None = None
         self._reply_start = 0                             # journal offset before the current call
+        self._submission_after: int | None = None          # last turn before a pending live receipt
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
         # session's lock, and what it does goes into the journal. A watcher follows it for the page.
         self.elsewhere = self.locked_elsewhere()
@@ -369,6 +398,8 @@ class Controller:
                 pass  # An optional inbox marker must not make an otherwise completed turn fail.
         with self.lock:
             kind = event.get("type")
+            if kind in ("turn_end", "idle"):
+                self._submission_after = None
             if kind == "retry":
                 self.retry = dict(event)
             elif kind in ("model_call", "text", "reasoning", "tool_start", "retry_end", "turn_end",
@@ -381,7 +412,7 @@ class Controller:
                 self.transport_notice = None
             if kind == "text":                        # with its number, for a page that opens between two of them
                 self._said += event["delta"]
-            elif kind == "turn_end":
+            elif kind in ("turn_end", "job_hold"):
                 self._said = ""
             self.seq += 1
             event = {**event, "seq": self.seq}
@@ -436,6 +467,17 @@ class Controller:
                 said, start, seq = self._said, self._reply_start, self.seq
                 turn = self._said_turn
                 returned = list(self.pending_returns.values())
+                pending = (self._submission_after is not None and self.agent.meta["turn"] > self._submission_after
+                           and self.agent.last_stop is not None)
+            # The refusal can reach disk before held jobs finish. Its live turn_end will follow this sequence.
+            if pending:
+                rows = page["history"]
+                for i in range(len(rows) - 1, -1, -1):
+                    if rows[i]["type"] == "user" and not rows[i].get("queued"):
+                        break
+                    if rows[i]["type"] == "turn_end" and rows[i]["status"] == "stopped_refusal":
+                        del rows[i]
+                        break
             if said and self._reply_written(start, size):
                 said = ""
             if size == self._journal_size():
@@ -459,10 +501,11 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = self.queued, list(self.waiting)
+            hold = self.doing["label"] if self.doing and self.doing["kind"] == "job_hold" else None
             resuming = bool(self.doing and self.doing["kind"] == "retrying")
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
-                "retry": self.retry, "transport_notice": self.transport_notice,
+                "retry": self.retry, "transport_notice": self.transport_notice, "job_hold": hold,
                 "resuming": resuming,
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
@@ -533,7 +576,8 @@ class Controller:
                 return {"turn": turn, "status": "cancelled", "text": ""}
             # Another local service may have disabled suggestions since this tab opened.
             self.refresh_conversation_settings()
-            if self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True:
+            if (self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True
+                    or session.conversation_stop(self.dir)):
                 return {"turn": turn, "status": "disabled", "text": ""}
             entries = history(self.dir)
             try:
@@ -676,6 +720,12 @@ class Controller:
             if export.MISSING_OUTPUT in status:
                 event["output_missing"] = True
             self.emit({**event, "output": clip(output), "ok": ok, "status": status})
+        elif kind == "provider_refusal":
+            if notice := refusals.receipt(data):
+                self.emit({"type": kind, **notice})
+        elif kind == "provider_flag":
+            if flag := flag_event(data):
+                self.emit(flag)
         elif kind in ("goal", "job_hold"):
             self.emit({"type": kind, **data})
         elif kind in ("compaction_start", "turn_resume"):
@@ -777,6 +827,8 @@ class Controller:
                 self.elsewhere = True
                 raise ControlError("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
+            if stopped := session.conversation_stop(self.dir):
+                raise ControlError(stopped)
             if osutil.WINDOWS and not osutil.find_bash():
                 raise ControlError(f"Freehand needs Git Bash: {osutil.NO_BASH}. Then restart Freehand and send again.")
             try:
@@ -1022,6 +1074,8 @@ class Controller:
             kept = ui.stop_reply(self.agent, self._said, self._said_at)
 
         status = ""
+        with self.lock:
+            self._submission_after = self.agent.meta["turn"]
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
                                                 on_cancel=stopped, **({"goal": goal} if goal else {}))
@@ -1059,6 +1113,8 @@ class Controller:
             self.report_changes(snap.get("commit"))
         else:
             finish_text()
+        if status == "stopped_refusal":
+            self.fresh = not self.agent.items
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "turn": self.agent.meta["turn"],
                    "summary": summary if status != "replied" else "",

@@ -637,6 +637,8 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .step[open] .cmd { white-space: pre-wrap; overflow-wrap: anywhere; }
 .step .status { font-size: var(--text-s); color: var(--faint); white-space: nowrap; font-variant-numeric: tabular-nums;
   }
+.step.missing-output .status { max-width: 70%; white-space: normal; }
+.step.missing-output .tool-output:empty { display: none; }
 .step.failed .status { color: var(--red); }
 .step.running .status { color: var(--pink); }
 .step pre { font: var(--text-s)/1.55 var(--mono); background: var(--codebg); border: 1px solid var(--hair);
@@ -1821,6 +1823,20 @@ dialog.settings .usage-stat span { display: block; font-size: var(--text-s); col
 dialog.settings .usage-stat b { display: block; margin-top: 4px; font-size: var(--text-xl); font-weight: 500;
   letter-spacing: -.01em; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink); }
 
+dialog.settings .refusal-scope { margin-bottom: 10px; }
+dialog.settings .usage-refusals { padding: 12px 18px 16px; border: 1px solid var(--hair);
+  border-radius: var(--radius-xl); background: var(--raised); }
+dialog.settings .usage-refusals table { width: 100%; border-collapse: collapse; font-size: var(--text-m);
+  color: var(--ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+dialog.settings .usage-refusals table + table { margin-top: 14px; }
+dialog.settings .usage-refusals :is(th, td) { padding: 6px; text-align: right; font-weight: 400; }
+dialog.settings .usage-refusals th:first-child { text-align: left; color: var(--muted); }
+dialog.settings .usage-refusals .head, dialog.settings .usage-refusals .rate + .rate {
+  border-bottom: 1px solid var(--hair); }
+dialog.settings .usage-refusals .head th, dialog.settings .usage-refusals .rate td { font-weight: 500; }
+dialog.settings .usage-refusals .detail { font-size: var(--text-s); color: var(--muted); }
+dialog.settings .usage-refusals .detail th { padding-left: 22px; }
+
 /* each model a line of type with a hairline of its share under it, no colours to decode */
 /* by model: a ring of the shares beside its legend, in one card like the overview's */
 dialog.settings .usage-models { display: grid; grid-template-columns: 176px minmax(0, 1fr); align-items: center;
@@ -1861,6 +1877,9 @@ dialog.settings .usage-model .amount { text-align: right; font-size: var(--text-
   dialog.settings .usage-models { grid-template-columns: minmax(0, 1fr); justify-items: center;
     gap: 20px; padding: 20px 18px; }
   dialog.settings .usage-legend { width: 100%; }
+  dialog.settings .usage-refusals { padding-inline: 10px; }
+  dialog.settings .usage-refusals table { font-size: var(--text-s); }
+  dialog.settings .usage-refusals :is(th, td) { padding-inline: 4px; }
   dialog.settings .usage-chart .plot { margin: 0 18px; }
   dialog.settings .usage-head { flex-direction: column-reverse; padding: 18px 18px 0; }
   dialog.settings .usage-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); }

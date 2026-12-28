@@ -1049,6 +1049,37 @@ def test_terminal_expires_only_untouched_requests_and_keeps_the_editor(tmp_path,
         srv.close()
 
 
+def test_refusal_preserves_pending_terminal_questions_and_returns_unsent_followups(tmp_path):
+    release = threading.Event()
+
+    def decline(body):
+        release.wait(10)
+        return [{**say(""), "content": [{"type": "refusal", "refusal": "declined"}]}]
+
+    srv = FakeResponses([[ask()], decline])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        try:
+            drv.send("Add export\r")
+            wait_until(lambda: len(srv.requests) == 2)
+            request, = drv.app.questions.snapshot()
+            drv.send("queued follow-up\r")
+            wait_until(lambda: drv.app.queued)
+            release.set()
+            drv.wait_idle()
+            assert drv.app.agent.meta["status"] == "stopped_refusal" and "Previous request stopped" in drv.out
+            assert len(srv.requests) == 2 and not drv.app.queued
+            assert drv.app.questions.snapshot() == [request]
+            wait_until(lambda: drv.app.prompt.buffer.text == "queued follow-up")
+        finally:
+            release.set()
+            drv.send("\x03")
+            drv.quit()
+    finally:
+        srv.close()
+
+
 def test_terminal_wait_by_id_displays_the_original_titles_and_no_tool_json(tmp_path, isolated_home):
     retry = call("request_user_input", 2, questions=[{"title": "Format again?"}])
     srv = FakeResponses([[ask()], [retry], wait_for_first, [say("Done.")]])

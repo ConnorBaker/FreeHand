@@ -325,6 +325,64 @@ def test_a_cancel_just_after_the_reply_does_not_keep_the_connection(tmp_path):
     assert agent._cancel.is_set() and agent.provider._idle is None
 
 
+@pytest.mark.parametrize("error", ["invalid_prompt", "Invalid prompt: your prompt was flagged as potentially "
+                                   "violating our usage policy. Please try again with a different prompt: "
+                                   "https://platform.openai.com/docs/guides/reasoning#advice-on-prompting"])
+def test_declined_request_on_a_reused_socket_does_not_follow_the_next_message(tmp_path, error):
+    srv = FakeResponsesWS([[say("ready")], {"error": error}, [say("finished")]])
+    try:
+        _, agent = ws_agent(tmp_path, srv.url, stream_max_retries=0)  # no resend budget: decline stands at once
+        assert agent.submit("accepted") == ("replied", "ready")
+        idle = agent.provider._idle[0]
+        events = []
+        agent.observer = lambda kind, data: events.append(kind)
+        status, note = agent.submit("only in local history")
+        assert status == "stopped_refusal" and "different request here" in note
+        assert "could not be read" not in note and idle.closed
+        assert "retry" not in events and "transport_fallback" not in events
+        assert agent.submit("a different question") == ("replied", "finished")
+        assert len(srv.creates) == 3 and not srv.http and connections(agent) == ["new", "reused", "new"]
+        last = str(srv.creates[-1]["input"])
+        assert "only in local history" not in last and "a different question" in last and "accepted" in last
+    finally:
+        srv.close()
+
+
+def test_a_flagged_prompt_is_resent_and_can_succeed_on_the_socket(tmp_path):
+    flagged = ("Invalid prompt: your prompt was flagged as potentially violating our usage policy. "
+               "Please try again with a different prompt.")
+    srv = FakeResponsesWS([[say("ready")], {"error": flagged}, [say("recovered")], [say("finished")]])
+    try:
+        _, agent = ws_agent(tmp_path, srv.url)
+        assert agent.submit("accepted") == ("replied", "ready")
+        events = []
+        agent.observer = lambda kind, data: events.append((kind, data))
+        assert agent.submit("resend me") == ("replied", "recovered")
+        assert [e["reason"] for k, e in events if k == "retry"] == ["the provider rejected the prompt"]
+        assert agent.last_stop is None and "conversation_stop" not in agent.meta
+        assert agent.submit("a different question") == ("replied", "finished")
+        assert len(srv.creates) == 4 and not srv.http
+        assert "resend me" in str(srv.creates[1]["input"]) and "resend me" in str(srv.creates[2]["input"])
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("status", [400, 404, 503])
+def test_upgrade_policy_error_never_falls_back_to_http(tmp_path, status, monkeypatch):
+    mod, agent = ws_agent(tmp_path, "http://127.0.0.1:1")
+    ws = mod._providers._wsclient()
+    attempts = []
+
+    def declined(*args, **kwargs):
+        attempts.append(1)
+        raise ws.HandshakeError(status, '{"error":{"code":"invalid_prompt"}}', {})
+
+    monkeypatch.setattr(ws, "WebSocket", declined)
+    monkeypatch.setattr(mod._providers, "_post", lambda *args: pytest.fail("unexpected HTTP fallback"))
+    assert agent.submit("declined")[0] == "stopped_refusal"
+    assert attempts == [1] and not agent._ws_off
+
+
 @pytest.mark.parametrize("config", [{"stream_max_retries": 0}, {"retry_budget_s": 0}])
 def test_explicit_connection_limit_cannot_bypass_the_stream_or_wait_budget(tmp_path, config):
     srv = FakeResponsesWS([[say("ready")], {"error": "websocket_connection_limit_reached"}, [say("again")]])

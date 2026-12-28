@@ -522,6 +522,84 @@
     box.append(figure, legend);
     return box;
   }
+  function refusalTotals(calls) {
+    const n = { calls: calls.length, flags: 0, retries: 0, retried: 0, recovered: 0, exhausted: 0, not_retried: 0,
+      stopped: 0, legacy: 0, interrupted: 0, pending: 0, unknown: 0 };
+    let exhaustedAfterRetry = 0, known = 0;
+    for (const call of calls) {
+      n.flags += call.flags;
+      n[call.outcome]++;
+      if (call.outcome === "legacy" || call.retries == null) continue;
+      known++;
+      if (call.retries > 0) {
+        n.retries += call.retries;
+        n.retried++;
+        if (call.outcome === "exhausted") exhaustedAfterRetry++;
+      }
+    }
+    // Older stops count as terminal, but say nothing about retries. A zero budget can also end a call immediately.
+    const na = tr("N/A", "不适用");
+    const rate = (d) => d ? (n.recovered / d).toLocaleString(undefined, { style: "percent", maximumFractionDigits: 1 })
+      + ` (${n.recovered}/${d})` : na;
+    const knownStops = n.exhausted + n.not_retried + n.stopped;
+    n.terminal = knownStops + n.legacy;
+    n.retryRate = rate(n.recovered + exhaustedAfterRetry + n.stopped);
+    n.overall = rate(n.recovered + knownStops);
+    if (n.calls && !known) n.retried = n.retries = na;
+    return n;
+  }
+  function usageRefusals(calls) {
+    const box = el("div", "usage-refusals"), table = el("table");
+    const row = (target, title, values, cls = "") => {
+      const line = el("tr", cls);
+      line.append(el("th", "", title), ...values.map((v) => el(cls === "head" ? "th" : "td", "", v.toLocaleString())));
+      target.append(line);
+    };
+    const total = refusalTotals(calls), columns = [total];
+    if (calls.some((c) => c.worker)) {
+      row(table, tr("By role", "按角色"), [tr("Total", "合计"), tr("Lead", "主代理"), tr("Workers", "子代理")], "head");
+      columns.push(refusalTotals(calls.filter((c) => !c.worker)), refusalTotals(calls.filter((c) => c.worker)));
+    }
+    const stat = (label, key, cls) => row(table, label, columns.map((n) => n[key]), cls);
+    stat(tr("Retry recovery rate", "重试恢复率"), "retryRate", "rate");
+    stat(tr("Overall recovery rate", "总体恢复率"), "overall", "rate");
+    stat(tr("Affected calls", "受影响的调用"), "calls");
+    stat(tr("Flags and refusals", "标记与拒绝次数"), "flags");
+    stat(tr("Retried calls", "重试过的调用"), "retried");
+    stat(tr("Retry attempts", "重试次数"), "retries");
+    stat(tr("Recovered", "已恢复"), "recovered");
+    stat(tr("Terminal refusals", "最终拒绝"), "terminal");
+    stat(tr("Retry limit exhausted", "已用完重试次数"), "exhausted", "detail");
+    stat(tr("Not retried (ineligible)", "未重试（不可重试）"), "not_retried", "detail");
+    if (total.stopped) stat(tr("Other stops after retry", "重试后因其他拒绝停止"), "stopped", "detail");
+    if (total.legacy) stat(tr("Older stops", "旧版停止记录"), "legacy", "detail");
+    if (total.interrupted) stat(tr("Interrupted", "已中断"), "interrupted");
+    if (total.pending) stat(tr("In progress", "进行中"), "pending");
+    if (total.unknown) stat(tr("Unknown outcome", "结果未知"), "unknown");
+    box.append(table);
+    const models = new Map();
+    for (const call of calls) {
+      if (!models.has(call.model)) models.set(call.model, []);
+      models.get(call.model).push(call);
+    }
+    if (models.size > 1) {
+      const breakdown = el("table");
+      row(breakdown, tr("By model", "按模型"), [tr("Calls", "调用"), tr("Retries", "重试"), tr("Recovered", "恢复"),
+        tr("Stops", "停止")], "head");
+      for (const [name, group] of models) {
+        const n = refusalTotals(group);
+        row(breakdown, name || tr("Unknown model", "未知模型"), [n.calls, n.retries, n.recovered, n.terminal], "raw");
+      }
+      box.append(breakdown);
+    }
+    const note = tr("Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls "
+      + "and all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes.",
+      "按调用时间统计，仅计入提示被标记后的重试。恢复率分别以重试过的调用和所有受影响的调用为基数，"
+      + "不含已中断、未完成和结果未知的调用。");
+    box.append(text(note + (total.legacy ? tr(" Older stops lack retry history and are excluded from retry counts "
+      + "and both rates.", "旧版停止记录缺少重试历史，不计入重试次数和两项恢复率。") : ""), "lede fine-print"));
+    return box;
+  }
   const panels = {
     // Leave mounted controls in English for the observer. Rebuilding the drawer to change languages
     // would lose the selected folder, draft commit message or live preview.
@@ -1201,9 +1279,13 @@
       // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
       // service of the conversation in view (or the one a new conversation would use).
       // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
+      const refusals = data.items.flatMap((s) => s.refusals || []);
+      const local = new Set(data.items.find((s) => s.id === view.session)?.refusals);
+      let scope = "all";
       const known = data.items.some((s) => s.service);
       const current = known ? (view.state || view.overview || {}).service || "" : "";
-      const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
+      const services = [...new Set([current, ...data.items.map((s) => s.service),
+        ...refusals.map((r) => r.service)].filter(Boolean))];
       let service = selectedService ?? current, limitItems = [];
       body.languageOptions = () => ({ period, service });
       const mine = (s) => !service || s.service === service;
@@ -1276,10 +1358,25 @@
           m.cost += s.cost || 0; m.count += 1; m.priced = m.priced || s.cost_known !== false;
           models.set(s.model, m);
         }
-        if (!models.size) return;
-        result.append(el("h3", "", tr("By model")), modelRing(models, cost));
+        if (models.size) result.append(el("h3", "", tr("By model")), modelRing(models, cost));
         if (found.some((s) => s.cost_known === false)) {
           result.append(text(tr("Some models have no known price, so the totals leave them out.")));
+        }
+        // A conversation may have changed service or continued long after a flagged call.
+        const now = Date.now() / 1000, calls = refusals.filter((r) => r.ts >= from && r.ts <= now && mine(r));
+        if (calls.length) {
+          result.append(el("h3", "", tr("Refusals and retries", "拒绝与重试")));
+          if (view.session) {
+            const choices = [["all", tr("All projects", "所有项目")], ["here", tr("This conversation", "当前会话")]];
+            const group = seg(choices, scope, (v) => { scope = v; draw(); });
+            group.setAttribute("role", "group");
+            group.setAttribute("aria-label", tr("Refusal statistics", "拒绝统计"));
+            group.classList.add("refusal-scope");
+            result.append(group);
+          }
+          const visible = scope === "all" ? calls : calls.filter((r) => local.has(r));
+          result.append(visible.length ? usageRefusals(visible) : text(tr("No flags in this conversation for this "
+            + "period and service.", "此会话在所选时间和服务下没有标记。")));
         }
       };
       // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it

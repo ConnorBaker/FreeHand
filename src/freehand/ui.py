@@ -110,6 +110,7 @@ TAIL_LINES = 4                                         # of a running command's 
 WAIT_NOTE_S = 5.0                                      # seconds without a byte back before "Waiting for …"
 MCP_TIMEOUT_S = 30.0                                   # for a server to list its tools when /mcp asks
 PERMISSION_KEYS = ("project_instructions",)
+FLAG_NOTICE = "Request flagged by the provider."
 DIFF_LINES = 400                                       # of /diff before it says how to narrow it
 REPLAY_STEPS = 40                                      # of a resumed session drawn at first (ctrl+o: all of them)
 IRREGULAR = {
@@ -732,6 +733,8 @@ class Renderer:
 
     def __init__(self, console: Console, thinking: str = "titles", draw_spinner: bool = True, *, live: bool = False,
                  workdir: Path | None = None, theme: str | None = None) -> None:
+        import weakref
+
         self.c = console
         self.live = live
         self.workdir = Path(workdir) if workdir else Path.cwd()
@@ -766,6 +769,10 @@ class Renderer:
         self._tail: tuple[Any, list[str]] = (None, [])
         self.logc: Any = None                # the full screen's LogConsole: lets a retry take a cut reply back
         self.call_state: tuple[Any, ...] | None = None
+        # LogConsole owns live blocks: clearing the log for a replay also forgets those notices.
+        self.refusals: weakref.WeakValueDictionary[str, Renderer.Refusal] = weakref.WeakValueDictionary()
+        self.printed_refusals: set[str] = set()
+        self.call_refusals: list[str] = []
         self.set_theme(style.detect(theme))
 
     def paint_spinner(self, frame: str, words: str) -> str:
@@ -952,7 +959,15 @@ class Renderer:
         if self.call_state is not None:
             mark, self.printed, self.last_kind, self.in_reply, self.stream_chars = self.call_state
             if self.logc is not None:
+                # A receipt can arrive on either side of a retry, even after part of the failed reply.
+                notices = [self.refusals[key] for key in self.call_refusals if key in self.refusals]
                 self.logc.drop_from(mark)
+                if notices:
+                    for block in notices:
+                        self.gap("notice", aside=True)
+                        self.c.print(block)
+                    self.call_refusals.clear()
+                    self.call_state = (self.logc.mark(), self.printed, self.last_kind, self.in_reply, self.stream_chars)
                 streamed = False
         reason = str(data.get("reason") or "")
         status = (f"HTTP {data['status']}" if data.get("status") else "connection cut" if "cut" in reason
@@ -985,6 +1000,7 @@ class Renderer:
             self.in_reply = False
             self.retrying, self.heard = None, False
             self.phase, self.phase_t0 = "thinking", time.time()
+            self.call_refusals.clear()
             self.call_state = (self.logc.mark() if self.logc is not None else 0, self.printed, self.last_kind,
                                self.in_reply, self.stream_chars)
             self.spinner.start("thinking")
@@ -992,6 +1008,14 @@ class Renderer:
             self.phase = "background"
             if kind == "job_hold":
                 self.notice(data["note"], "warn")
+        elif kind == "provider_refusal":
+            self.refusal_notice(data)
+        elif kind == "provider_flag" and self.live and not data.get("incident"):
+            self.notice(FLAG_NOTICE, "warn")
+            # Redrawing a later partial response must not take the previous flag notice with it.
+            if self.logc and self.call_state:
+                self.call_refusals.clear()
+                self.call_state = (self.logc.mark(), *self.call_state[1:])
         elif kind == "retry":
             self.retry(data)
         elif kind == "transport_fallback":
@@ -1150,6 +1174,44 @@ class Renderer:
         self.gap("tool")
         first, rest = Text(BRANCH, style="rule") if self.in_turn else self.lead(), self.lead()
         self.c.print(Deferred(lambda: gutter(self.c, first, body, rest)))
+
+    class Refusal(Deferred):
+        def __init__(self, console: Console, lead: Text, message: str, pending: int | None) -> None:
+            self.pending = pending
+            self.text = text = Text(message, style="warn")
+            super().__init__(lambda: gutter(console, lead, text, lead.copy()))
+
+    def refusal_notice(self, data: dict[str, Any]) -> None:
+        key, retries = data["id"], data["retries"]
+        if key in self.printed_refusals:
+            return
+        outcome = data["outcome"]
+        pending = retries if outcome == "pending" else None
+        label = {"pending": "pending", "recovered": "recovered", "exhausted": "retries exhausted",
+                 "not_retried": "not retried", "stopped": "stopped", "interrupted": "interrupted"}.get(
+                     outcome, "outcome unknown")
+        count = f"{retries} retry" if retries == 1 else f"{retries} retries"
+        message = f"Request flagged by the provider · {count} · {label}"
+        if self.logc is None:
+            if pending is None:
+                self.notice(message, "warn")
+                self.printed_refusals.add(key)
+            return
+        block = self.refusals.get(key)
+        if block is not None:
+            if block.pending is None or (pending is not None and pending <= block.pending):
+                return
+            block.text.plain = message
+            block.pending = pending
+            block.changed()
+            return
+        self.close_line()
+        self.gap("notice", aside=True)
+        block = self.Refusal(self.c, self.lead(), message, pending)
+        self.refusals[key] = block
+        self.c.print(block)
+        if self.call_state:
+            self.call_refusals.append(key)
 
     def interrupted(self, *, goal: bool = False, background: bool = False) -> None:
         if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
@@ -1430,6 +1492,8 @@ class Renderer:
                     "images_before": entry.get("images_before"), "images_after": entry.get("images_after"),
                     "viewed": entry.get("viewed")}
             self.images_viewed(data) if data["viewed"] else self.context_edit(data)
+        elif k in ("provider_flag", "provider_refusal"):
+            self(k, entry)
         elif k == "goal":
             if entry["status"] in ("paused", "blocked", "budget_limited", "usage_limited") and self.in_turn:
                 self.close_turn(Text(clean(entry["note"]), style="warn"))
@@ -1568,6 +1632,7 @@ class Interactive:
         self.dir = session_dir
         self.run_overrides: dict[str, Any] = {}
         self.agent = Agent(session_dir)
+        self.agent.surface = "terminal"
         if session_dir not in self.question_boxes:
             self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
         self.questions = self.question_boxes[session_dir]
@@ -1885,8 +1950,23 @@ class Interactive:
             self.c.print()
         self.print_banner(self.c)
         self.renderer.printed, self.renderer.last_kind = True, "banner"
-        if self.resumed and self.agent.items:
+        self.resume_history()
+
+    def resume_history(self) -> None:
+        if not self.resumed:
+            return
+        if self.agent.items:
             self.replay()
+        # The first submission may have been declined before anything entered the transcript.
+        if self.agent.meta.get("conversation_stop") or self.agent.meta["status"] == "stopped_refusal":
+            self.stop_notice()
+
+    def stop_notice(self) -> None:
+        if self.agent.meta.get("conversation_stop"):
+            scope = "Conversation stopped. Local review only."
+        else:
+            scope = "Previous request stopped. A different request is possible."
+        self.renderer.notice(scope, "warn")
 
     def print_banner(self, c: Console) -> None:
         """The logo's f with the name and the slogan beside it, then what this session is: the model and the
@@ -2372,6 +2452,9 @@ class Interactive:
         except SessionChanged as exc:
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
+        if reason := session.conversation_stop(self.dir):
+            self.renderer.close_turn(Text(reason, style="warn"))
+            return False
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         session.apply_conversation_settings(self.agent)
         asked, at, sent = text, len(self.agent.items), time.time()
@@ -2443,6 +2526,10 @@ class Interactive:
             self.renderer.close_turn(Text(f"The conversation no longer fits: {summary}. /context opens the transcript so "
                                           "you can cut it down (the model's own edits work the same way), /new starts a "
                                           "fresh session, /model can switch to a model with a larger window.", style="err"))
+        elif status == "stopped_refusal":
+            self.fresh = not self.agent.items
+            self.renderer.close_turn(Text(clean(summary), style="warn"))
+            self.stop_notice()
         elif goal and status.startswith("stopped_"):
             self.renderer.close_turn(Text(clean(summary), style="warn"))
         elif status not in ("replied", "done"):
@@ -3074,6 +3161,11 @@ class Interactive:
             self.say(f"This session: {calls} model call{'s' * (calls != 1)} · in {m['input_tokens']:,}{cached} · "
                      f"out {m['output_tokens']:,}{cost}")
             self.say(self.agent.worker_summary())
+            from freehand import refusals
+            if records := refusals.records(self.dir):
+                self.say("Provider refusals and retries · this session")
+                for line in refusals.summary(records):
+                    self.say(line)
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":
@@ -3448,8 +3540,7 @@ class Interactive:
             self.c.print(Text("─" * max(self.c.width - 1, 10), style="rule"))
         self.print_banner(self.c)
         r.printed, r.last_kind = True, "banner"
-        if self.resumed and self.agent.items:
-            self.replay()
+        self.resume_history()
 
     def fork(self) -> None:
         """/fork (/branch): this conversation, up to now, copied into a new session that goes on from here; this
@@ -3928,13 +4019,15 @@ class JsonEvents:
                 self.emit({"type": name, "delta": data["data"].get("delta", "")})
         elif kind == "model_call":
             self.emit({"type": "model_call", "turn": data.get("turn")})
+        elif kind == "provider_refusal":
+            self.emit({"type": kind, **data})
         elif kind == "tool_start":
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
         elif kind == "tool_end":
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed", "job_hold"):
             self.emit({"type": kind, **data})
 
     def close_line(self) -> None:
@@ -4008,7 +4101,16 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                      Renderer(console, workdir=workdir,
                               theme=session.load_settings().get("theme")))
 
-    agent.observer = renderer
+    def observe(kind: str, data: dict[str, Any]) -> None:
+        if kind == "provider_refusal" and json_out is None and os.environ.get("FREEHAND_SESSION"):
+            return  # Plain worker stderr goes back to the parent model, not to a person.
+        if kind == "provider_flag":
+            if not data.get("incident") and not os.environ.get("FREEHAND_SESSION"):
+                console.print(Text(FLAG_NOTICE))
+            return
+        renderer(kind, data)
+
+    agent.observer = observe
     identity = {"invocation": invocation.id} if invocation else {}
     if json_out is not None:
         renderer.emit({"type": "session", **identity, "schema": JSON_SCHEMA, "id": session_dir.name,

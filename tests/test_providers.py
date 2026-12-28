@@ -185,6 +185,29 @@ def test_a_tool_call_cut_off_by_max_tokens_is_not_run(tmp_path, monkeypatch):
     assert "cut off" in result["content"] and "not run" in result["content"]
 
 
+def test_anthropic_disconnect_after_refusal_does_not_retry(tmp_path, monkeypatch):
+    srv = FakeAnthropic([([tool_use("bash", 1, command="echo discarded")], "refusal"), [text("unexpected")]])
+    read = httpx2.Response.iter_bytes
+
+    def broken_read(response):
+        yield from read(response)
+        if len(srv.requests) == 1:
+            raise httpx2.ReadError("lost connection after the decision")
+
+    monkeypatch.setattr(httpx2.Response, "iter_bytes", broken_read)
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, stream_max_retries=1)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        assert agent.submit("start")[0] == "stopped_refusal"
+        assert len(srv.requests) == 1 and "discarded" not in str(transcript(h))
+        saved = meta(h)
+        assert saved["model_calls"] == 1 and saved["tool_calls"] == 0 and saved["output_tokens"] == 40
+        assert saved["provider_stop"]["signal"] == "refusal"
+    finally:
+        srv.close()
+
+
 def test_a_refusal_ends_the_interactive_turn_with_an_explanation(tmp_path, monkeypatch):
     srv = FakeAnthropic([([], "refusal")])
     try:

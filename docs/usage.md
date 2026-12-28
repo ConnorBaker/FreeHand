@@ -225,6 +225,64 @@ the next response is committed can repeat a notice, not execute the command. Edi
 A rejected edit restores the last accepted history plus subsequent messages and completed exchanges.
 The usage meter and silence reminders are request-local, not part of the editable history.
 
+### Provider stops
+
+`freehand trace ID --stops` shows the latest recorded refusal. Add `--turn N` to select a turn. It reads local
+records, including request or response identifiers when available, direct workers linked to that submission and
+late job outcomes. If the final journal receipt is missing, the report labels the journal incomplete. It shows
+the current saved stop checkpoint or, after a later turn, any surviving refusal event for that turn. Neither
+fallback tries to link jobs or workers. Missing receipts do not establish success. No Support message is
+generated or sent.
+
+A flag during a [retry](config.md#retries-and-recovery) is not itself a terminal result. Check the final status.
+`stopped_refusal` stops the affected assignment. A rejected submission stays in local history only. If the
+service accepted the request but returned a refusal, the accepted input and valid usage counts remain; the
+refused response is not adopted and its tool calls do not run. Malformed token counts make the cost unknown,
+not zero, and do not turn a refusal into a retry. A different, permitted request can follow a request-level
+stop. A conversation-wide stop survives reopening, rewinding and forking; inspect locally instead. Account and
+quota errors are distinct from content decisions.
+
+If a provider declines a **request**, Freehand stops dispatching work. A top-level session automatically waits
+for its already-running managed background commands. There is nothing to enable. Each command keeps its original
+`timeout_s` from launch: a build with two minutes left still has two minutes left, not a fresh timeout. Commands
+without a timeout get up to 30 seconds from the hold. The deadlines run concurrently. The client remains busy
+through cleanup, which can take longer. Use `/ps` to inspect the jobs or `/stop ID` to stop one.
+
+This does not restart the turn or retry the declined request. Unsent follow-ups return to the composer. A goal
+stays blocked. Completed jobs leave exit receipts and logs to check, not evidence that the entire task succeeded.
+A conversation-wide stop, exhausted budget or explicit cancellation does not grant this wait. Linked workers
+cannot start another command or model request on the held lead's behalf. Already-running shell scripts can still
+have effects; this is not a sandbox.
+
+### Refusal statistics
+
+Repeated flags on one model call update **one notice** in the terminal and browser, for example
+`Request flagged by the provider · 2 retries · recovered`. Reopening the conversation shows the outcome.
+A recovery means that the same call returned a completed, non-refused answer or tool call. It doesn't mean
+that the task succeeded or that a later, independent message got an answer.
+
+- `/usage` shows this session's counts when there are flags or refusals.
+- `freehand stats --refusals` covers the last seven days across projects in this Freehand home. Add `--days 30`
+  or `--by-model`. Linked workers, including nested workers, are counted separately from lead sessions.
+- **Settings → Usage** filters these counts by service and period. Choose **All projects** or **This conversation**.
+  Unlike token estimates, a call counts on the date of its first flag or refusal, even if the session continues
+  later. Private model names outside the built-in pricing table appear as stable `custom-…` labels.
+
+An **affected call** counts once. **Flags and refusals** counts each provider decision, including the final
+refusal if there was one. **Retry attempts** counts when Freehand starts another provider attempt after a
+flag, not when it announces a wait. It doesn't count ordinary connection, rate-limit or server retries.
+An attempt isn't proof that a provider received or billed a request.
+
+**Retry recovery** is recovered calls divided by calls that were actually retried and then recovered or
+refused. **Overall recovery** also includes immediate refusals in the denominator. For example, two recoveries,
+one exhausted sequence and one immediate refusal give 2/3 (66.7%) and 2/4 (50%). Interrupted, pending and
+unknown outcomes are shown separately and excluded from both rates. No eligible calls means `N/A`, not 0%.
+
+The reports read local journal records, not request traces. A rewind doesn't undo a provider call. New forks
+show the copied history but don't count its calls again. Older records can establish a stop without proving
+how many retries ran; those stops count toward refusals, not retry attempts or rates. Deleted sessions and
+missing records can leave gaps. These statistics never initiate a retry or change the retry policy.
+
 ## What the model is given
 
 The first message of a session carries the environment (cwd, OS, shell, date, git root), your own

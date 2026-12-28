@@ -27,6 +27,7 @@ import getpass
 import hashlib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -89,6 +90,8 @@ RATE_LIMIT_DELAY_S = 5.0
 RATE_LIMIT_MAX_DELAY_S = 60.0
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
+HOLD_GRACE_S = 30
+CONVERSATION_STOP = _failures.CONVERSATION_STOP
 USAGE_LIMIT_CODE = _failures.USAGE_LIMIT_CODE
 NON_RETRYABLE_CODES = _failures.NON_RETRYABLE_CODES
 ModelError = _failures.ModelError
@@ -302,7 +305,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; "
                           "null = use retry counts and keep waiting for a lost network",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
-        "stream_max_retries": "stream retries per model call across transports (0-100, default 5)",
+        "stream_max_retries": "stream retries per model call across transports, including retryable prompt flags "
+                              "(0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
@@ -366,6 +370,8 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
 
 
 TOOLS: list[dict[str, Any]] = tool_specs("root")
+CONVERSATION_STOP_MESSAGE = ("The provider stopped this conversation. Review the request and earlier actions. "
+                             "Freehand will not send more requests in this conversation.")
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -801,6 +807,9 @@ class Agent:
         self.prompt: str = ""
         self.request_note = ""
         self.initial_meter = False
+        self._refusal: dict[str, Any] | None = None
+        self._resend_rejections = False   # set around the main-turn call only; summaries and titles never resend
+        self._cfg_before_ease: dict[str, Any] | None = None   # cfg saved while a chatgpt resend runs at low effort
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
@@ -821,6 +830,7 @@ class Agent:
         }
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
         self._pending_summaries: list[str] = []
+        self.source_stop: Callable[[], str | None] | None = None
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
         self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
@@ -838,6 +848,11 @@ class Agent:
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
+        self.surface = "runtime"
+        self.last_stop: dict[str, Any] | None = None
+        self._trace_incomplete = False
+        self._journal_incomplete = False
+        self._runtime_hash: str | None = None
         self._http_evidence: tuple[int | None, str | None, bool] | None = None
         self._last_transport = "http"
         self._compacting = False
@@ -850,6 +865,7 @@ class Agent:
         self._cache_t0 = 0.0
         self._last_cache_tokens = 0
         self._keepalive_off = False
+        self._cache_stop: ModelError | _AuxiliaryRefusal | None = None
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
@@ -1219,15 +1235,145 @@ class Agent:
         return added
 
     # ---- classifier refusals ------------------------------------------------------------------------------------- #
+    def _provider_evidence(self, error: ModelError | None = None, *, details: Any = None, http_error: bool = False,
+                           request_id: str | None = None, response_id: str | None = None,
+                           refresh: bool = False) -> dict[str, Any]:
+        # Use the wire status, not ModelError.status: the latter includes synthetic retry categories.
+        transport = "http" if refresh else self._last_transport
+        status = None
+        if transport == "copilot-sdk":
+            source = "sdk"  # The adapter also synthesizes status codes for failures without a response.
+        elif http_error and error:
+            source = "upgrade" if transport == "websocket" else "http_error"
+            status = error.status
+        elif refresh:
+            source = "json"
+        elif transport == "http" and self._http_evidence:
+            status, request_id, sse = self._http_evidence
+            source = "sse" if sse else "json"
+        else:
+            source = "stream" if transport == "websocket" else None
+        codes = error.codes if error else set()
+        recognized = (CONVERSATION_STOP, "cyber_policy", "content_policy_violation", "invalid_prompt")
+        code = next((name for name in recognized if name in codes), None)
+        if error:
+            signal = "policy_flag" if error.policy else "prompt_rejection"
+        else:
+            filtered = isinstance(details, dict) and details.get("type") == "content_filter"
+            signal = "content_filter" if filtered else "refusal"
+        model = self.cfg.get("model")
+        return {
+            "ts": round(now(), 3), "surface": self.surface, "provider": self.provider.name,
+            "model": model if isinstance(model, str) and model in PRICING else None,
+            "phase": "cache_refresh" if refresh else "compaction" if self._compacting else "request",
+            "transport": transport, "source": source,
+            "http_status": status if type(status) is int and 100 <= status <= 599 else None,
+            "code": code, "signal": signal, "scope": "conversation" if code == CONVERSATION_STOP else "request",
+            "request_id": _providers.request_id({"x-request-id": request_id}), "response_id": response_id,
+            "version": VERSION, "src_hash": self._runtime_hash,
+        }
+
+    def _refusal_event(self, outcome: str, *, decision: bool = False) -> None:
+        """One local ID per affected call. Each snapshot stands alone if a previous write was lost."""
+        if not self._admission:
+            return
+        call = self._refusal
+        if not call:
+            if not decision:
+                return
+            call = {"id": uuid.uuid4().hex, "flags": 0, "retries": 0}
+            self._refusal = call
+        if decision:
+            call["flags"] += 1
+        elif outcome == "pending":
+            # Only the first dispatch after a flag counts, not later network or HTTP retries.
+            if call["retries"] == call["flags"]:
+                return
+            call["retries"] += 1
+        if outcome != "pending":
+            self._refusal = None
+        with contextlib.suppress(Exception):  # Optional telemetry cannot decide the fate of a request.
+            model = str(self.cfg.get("model"))
+            # Keep unrecognized private deployment names distinct without recording them in diagnostics.
+            if model not in PRICING:
+                model = "custom-" + sha(model.encode())[:12]
+            self.journal("provider_refusal", **call, outcome=outcome, model=model,
+                         provider=self.provider.name, plan=self.meta.get("auth") == "chatgpt",
+                         route=sha(str(self.cfg.get("api_base") or "").rstrip("/").encode()))
+        self.observe("provider_refusal", turn=self.meta["turn"], **call, outcome=outcome)
+
+    def _report_flag(self, exc: _providers.HTTPStatusError | StreamFailure) -> None:
+        # Individual flags are not turn outcomes. Never set last_stop or a restart guard for one.
+        if not self._admission:
+            return
+        self._refusal_event("pending", decision=True)
+        self._flag_number += 1
+        if isinstance(exc, StreamFailure):
+            raw = self._provider_evidence(ModelError(200, exc.body, exc.code), response_id=exc.response_id)
+        else:
+            raw = self._provider_evidence(ModelError(exc.status, exc.body), http_error=True, request_id=exc.request_id)
+        turn = self.meta["turn"]
+        fields = {"provider_flag": raw, "number": self._flag_number, "incident": self._refusal["id"]}
+        with contextlib.suppress(OSError):
+            self.journal("provider_flag", **fields)
+        self.observe("provider_flag", turn=turn, **fields)
+
+    def _stop_evidence(self, error: ModelError | None = None, **fields: Any) -> None:
+        self.last_stop = self._provider_evidence(error, **fields)
+        # A cache refusal can precede the foreground exit by minutes. Even the trace and the terminal
+        # receipt can fail. A bare restart during that gap must not reissue the request.
+        if self._admission and (error is None or error.prompt_rejected()):
+            self.meta.update(status="stopped_refusal", finish_summary="Turn stopped. Check local receipts.",
+                             provider_stop=self.last_stop)
+            self.save_meta()
+            exhausted = error and self._resend_rejections and not fields.get("refresh") and error.resendable_rejection()
+            outcome = "exhausted" if exhausted else "stopped" if self._refusal else "not_retried"
+            self._refusal_event(outcome, decision=True)
+
+    def _record_refusal(self, summary: str, **fields: Any) -> None:
+        self.meta.update(status="stopped_refusal", finish_summary=summary)
+        if self._trace_incomplete:
+            fields["trace_incomplete"] = True
+        if self._journal_incomplete:
+            fields["journal_incomplete"] = True
+        self.journal("turn_end", status="stopped_refusal", summary=summary, provider_stop=self.last_stop,
+                     after_turn=self.turn_start_meta["turn"], invocation=self.invocation_id, **fields)
+
+    @contextlib.contextmanager
+    def _stop_log(self) -> Iterator[None]:
+        # Auxiliary logging is best-effort only after a stop. The actual checkpoint and turn_end
+        # must still succeed, and writes for ordinary responses must still surface their errors.
+        try:
+            yield
+        except OSError:
+            self._journal_incomplete = True
+
     def _account_response(self, resp: dict[str, Any]) -> str | None:
-        self.account(resp)
+        """Charge an accepted response once, including a refusal whose actions must be discarded."""
         details = _providers.refusal_details(resp)
         if details is None:
+            self.account(resp)
             return None
+        self._close_admission()
+        try:
+            self.account(resp, refused=details)
+        except Exception:
+            # The normal checkpoint includes the bill. If accounting itself failed before that save,
+            # keep the stop authoritative without issuing a second receipt or hiding the failure.
+            if self.last_stop is None:
+                self.run_cost_known = self.meta["cost_known"] = False
+                self._stop_evidence(details=details, response_id=_providers.response_id(resp))
+            raise
         category = details.get("category") if isinstance(details, dict) else None
-        self.journal("refusal", details=details, discarded_blocks=len(resp.get("output") or []))
-        self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
-        self.log(f"classifier refusal [{category or 'unknown'}] on {self.cfg['model']}: stopped")
+        with self._stop_log():
+            self.journal("refusal", details=details, provider_stop=self.last_stop,
+                         discarded_blocks=len(resp.get("output") or []))
+        try:
+            self.trace.note(self._req, "refusal", category=category, discarded_blocks=len(resp.get("output") or []))
+        except OSError:
+            self._trace_incomplete = True
+        with self._stop_log():
+            self.log(f"classifier refusal [{category or 'unknown'}] on {self.cfg['model']}: stopped")
         reason = "the provider declined this response" + (f" ({category})" if category else "")
         if isinstance(details, dict) and details.get("type") == "content_filter":
             reason = "the provider stopped this response (content_filter)"
@@ -1486,7 +1632,8 @@ class Agent:
         return min(100, max(0, int(default if value is None else value)))
 
     def _backoff(self, wait: float, reason: str, attempt: int, status: int | None = None, detail: str = "",
-                 *, layer: str = "stream", max_retries: int | None = None) -> bool:
+                 *, layer: str = "stream", max_retries: int | None = None,
+                 flag: _providers.HTTPStatusError | StreamFailure | None = None) -> bool:
         # An explicitly configured wait budget remains an additional cap on waits, not a request deadline.
         budget = self.cfg.get("retry_budget_s")
         if budget is not None and self._retry_waited + wait > float(budget):
@@ -1495,6 +1642,10 @@ class Agent:
         self.observe("retry", reason=reason, status=status, wait_s=wait, attempt=attempt + 1,
                      detail=detail[:2000], layer=layer, max_retries=max_retries,
                      retry_at=time.time() + wait, waiting_for_network=layer == "connection")
+        # Only after the budget check: a final refusal has its own receipt for this same response.
+        if flag is not None:
+            with contextlib.suppress(Exception):  # optional diagnostics can't change the request outcome
+                self._report_flag(flag)
         self._sleep(wait)
         self._retry_waited += wait
         if status == 429 or (status is not None and status >= 500):
@@ -1519,11 +1670,16 @@ class Agent:
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         self._check_cancel()
+        # Titles and suggestions have their own temporary sessions. The original may have
+        # stopped in another window during credential lookup or a previous attempt's backoff.
+        if self.source_stop and self.source_stop():
+            raise Cancelled()
         t1 = now()
         self._req, self._summary = None, ""
         self._pending_summaries = []
         self._response_started = False
         self._http_evidence = None
+        self._trace_incomplete = False
         self._last_transport = "http"
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
@@ -1634,6 +1790,13 @@ class Agent:
         env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
+        if CONVERSATION_STOP in exc.codes:
+            return (f"{host} stopped this conversation ({CONVERSATION_STOP}). "
+                    "Review the conversation and any earlier actions.")
+        if exc.prompt_rejected():
+            hint = (" Try another model with /model or --model on the next run."
+                    if exc.resendable_rejection() else "")
+            return f"{host} declined this request: {detail}{hint}"
         if exc.billing:
             return f"{host} reported a billing limit: {detail}"
         if "invalid_prompt" in exc.codes:
@@ -1676,26 +1839,86 @@ class Agent:
             if self._admission:
                 self._admission.close()
 
-    def check_provider_error(self, exc: _providers.HTTPStatusError | StreamFailure) -> ModelError:
+    def _stop_conversation(self) -> None:
+        if self.meta.get("conversation_stop") != CONVERSATION_STOP:
+            self.meta["conversation_stop"] = CONVERSATION_STOP
+            self.save_meta()
+
+    def check_provider_error(self, exc: _providers.HTTPStatusError | StreamFailure, *,
+                             defer: bool = False) -> ModelError:
         if isinstance(exc, StreamFailure):
             err = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.code)
         else:
             err = ModelError(exc.status, exc.body)
+        if defer and err.resendable_rejection():
+            # A usage-policy flag on the prompt is often a false positive: the caller resends the identical
+            # request within its retry budget. Admission, stop evidence and the raise wait until the
+            # resends are spent; only the cancel check runs in the meantime.
+            self._check_cancel()
+            return err
         if err.terminal:
             self._close_admission()
-        self._check_cancel()
+        if CONVERSATION_STOP in err.codes:
+            # Record the stop before cancellation, rollback or any subsequent metadata writes.
+            self._stop_conversation()
+        else:
+            self._check_cancel()
         if err.terminal:
+            if err.policy or "invalid_prompt" in err.codes:
+                if isinstance(exc, StreamFailure):
+                    self._stop_evidence(err, response_id=exc.response_id)
+                else:
+                    self._stop_evidence(err, http_error=True, request_id=exc.request_id)
             raise err from None
         return err
 
+    def _ease_rejected_request(self, kind: str) -> str:
+        """Lower the reasoning effort of a request the ChatGPT backend just rejected, and return what to
+        add to the retry warning. That backend rejects what the model wrote, not the prompt, so an
+        identical resend mostly fails the same way; with little reasoning the model tends to pick another
+        action (Swival eases the same way). An effort set through request_extra wins, and the configured
+        effort returns when the call ends."""
+        if kind != "chatgpt":
+            return ""
+        effort = self.cfg.get("reasoning_effort") or "medium"
+        if effort in ("none", "low"):
+            return ""
+        extra = self.cfg.get("request_extra")
+        if isinstance(extra, dict) and ("reasoning" in extra or "reasoning_effort" in extra):
+            return ""
+        if self._cfg_before_ease is None:
+            self._cfg_before_ease = self.cfg
+            self.cfg = {**self.cfg, "reasoning_effort": "low"}
+        return " at low reasoning effort"
+
+    def _resend_rejection(self, exc: _providers.HTTPStatusError | StreamFailure, retries: int,
+                          limit: int, kind: str) -> bool:
+        """Wait out one backoff before resending a prompt the provider flagged as a usage-policy violation.
+        The flag is frequently a false positive and the identical request can succeed, so the resend spends
+        the same stream budget as a reconnect; on the ChatGPT backend it runs at low reasoning effort
+        instead, because there the rejection is about what the model wrote. True: send again. When the
+        wait budget is spent the rejection stands: check_provider_error runs the terminal path (admission,
+        stop evidence) and raises."""
+        eased = self._ease_rejected_request(kind)
+        wait = exc.retry_after if exc.retry_after is not None else retry_delay(retries)
+        if self._backoff(wait, "the provider rejected the prompt" + eased, retries, None,
+                         error_detail(exc.body), max_retries=limit, flag=exc):
+            return True
+        self.check_provider_error(exc)
+        return False
+
     def call_model(self) -> dict[str, Any]:
-        """One model call with its transport retries."""
+        """One model call with its transport retries. While _resend_rejections is set (the main turn only), a
+        prompt the provider flagged as a usage-policy violation is also resent within the same stream budget,
+        at low reasoning effort on the ChatGPT backend; auxiliary calls (compaction summaries, titles) never
+        set it because they fall back instead."""
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         if persistent and not supports_persistent(self.cfg):
             raise ModelError(0, PERSISTENT_UNAVAILABLE)
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
+        resend = self._resend_rejections
         self._retry_waited = 0.0
         last: Exception | None = None
         while True:
@@ -1726,7 +1949,13 @@ class Agent:
                     raise last from None
                 reason, status = "the response could not be read", 200
             except _providers.HTTPStatusError as exc:
-                last = self.check_provider_error(exc)
+                last = self.check_provider_error(exc, defer=resend and retries < limit)
+                if last.resendable_rejection():
+                    # Only a rejection deferred above returns here; a spent budget raises below.
+                    if not self._resend_rejection(exc, retries, limit, kind):
+                        raise last from None
+                    retries += 1
+                    continue
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
@@ -1746,7 +1975,12 @@ class Agent:
                 raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
                                     "received it and charged for it. Freehand did not resend it.") from None
             except StreamFailure as exc:
-                last = self.check_provider_error(exc)
+                last = self.check_provider_error(exc, defer=resend and retries < limit)
+                if last.resendable_rejection():
+                    if not self._resend_rejection(exc, retries, limit, kind):
+                        raise last from None
+                    retries += 1
+                    continue
                 if (exc.code in NON_RETRYABLE_CODES
                         or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
@@ -1802,10 +2036,27 @@ class Agent:
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         self._check_admission()
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+        if self._refusal:
+            self._refusal_event("pending")
 
     def _outcome(self, ok: bool, *, failure: BaseException | None = None, **fields: Any) -> None:
-        if self._req is not None:
+        if self._req is None:
+            return
+        try:
             self.trace.response(self._req, ok, **fields)
+        except OSError:
+            # A secondary trace failure must not turn a provider stop into a transport retry or
+            # failed summary. Keep the usual error for an ordinary response with a broken trace.
+            if isinstance(failure, (_providers.HTTPStatusError, StreamFailure)):
+                terminal = ModelError(getattr(failure, "status", 200), failure.body,
+                                      getattr(failure, "code", None)).terminal
+            elif isinstance(failure, ModelError):
+                terminal = failure.terminal
+            else:
+                terminal = ok and _providers.refusal_details(fields) is not None
+            if not terminal:
+                raise
+            self._trace_incomplete = True
 
     def _rates(self, inp: int, table: bool = True, byok: bool = False) -> dict[str, float]:
         model = str(self.cfg.get("model"))
@@ -1836,7 +2087,7 @@ class Agent:
         except (TypeError, ValueError, OverflowError):
             return {}
 
-    def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
+    def account(self, resp: dict[str, Any], *, keepalive: bool = False, refused: Any = None) -> None:
         counters = _providers.UsageCounters(resp.get("usage"))
         u = counters.data
         inp = counters.count(u.get("input_tokens"))
@@ -1913,15 +2164,19 @@ class Agent:
         self.last_service_tier = served if isinstance(served, str) and served.isidentifier() else None
         if self.last_service_tier:
             tiers["service_tier"] = self.last_service_tier
-        self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
-                     **tiers,
-                     usage_checkpoint=self._usage_checkpoint(),
-                     **({"purpose": "compaction"} if self._compacting else {}),
-                     status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
-                     cache_write_tokens=written,
-                     output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
-                     latency_s=round(float(resp.get("_latency_s") or 0), 1),
-                     incomplete=resp.get("incomplete_details"))
+        if refused is not None:
+            # Save the usage and restart guard together before any refusal diagnostics can fail.
+            self._stop_evidence(details=refused, response_id=_providers.response_id(resp))
+        with self._stop_log() if refused is not None else contextlib.nullcontext():
+            self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                         **tiers,
+                         usage_checkpoint=self._usage_checkpoint(),
+                         **({"purpose": "compaction"} if self._compacting else {}),
+                         status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
+                         cache_write_tokens=written,
+                         output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
+                         latency_s=round(float(resp.get("_latency_s") or 0), 1),
+                         incomplete=resp.get("incomplete_details"))
 
     def _budget_stop(self) -> str | None:
         limit = self.cfg.get("max_cost_usd")
@@ -2000,7 +2255,8 @@ class Agent:
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
                 if refused:
                     reason = "While summarizing history, " + refused
-                    self.compaction_event("compaction_failed", error=reason)
+                    with self._stop_log():
+                        self.compaction_event("compaction_failed", error=reason)
                     raise _AuxiliaryRefusal(reason)
                 _, calls, reply = self.provider.digest(resp, False)
                 problem = _summary_problem(resp, calls, reply, cap)
@@ -2012,7 +2268,11 @@ class Agent:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
             if isinstance(exc, ModelError) and exc.terminal:
+                if self.last_stop is None and (exc.policy or "invalid_prompt" in exc.codes):
+                    self._stop_evidence(exc)
                 raise  # Do not fall through to another request after a terminal error.
+            if self.last_stop is not None:
+                raise  # A failed refusal checkpoint must never permit fallback to the original history.
             # Keep the error out of model context; the person's original history remains authoritative.
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
             self.compaction_event("compaction_failed", error=error)
@@ -2177,6 +2437,14 @@ class Agent:
             if cancelled:
                 self._kill_bash(p)
             result = self._wait_bash(p, timeout, cmd, outfile, t1)
+        except (Cancelled, KeyboardInterrupt):
+            if not (self._cache_stop and self.meta["status"] == "stopped_refusal" and op and "exit_code" in op):
+                raise
+            # Cancellation still ends the jobs, but the refresh already decided the turn. Return the
+            # recorded exit so the batch pairs every call and reports that refusal, not an interrupt.
+            if not self._cancel.is_set():  # direct KeyboardInterrupt, not cancel()
+                self.cancel()
+            result = self.recovered_output(outfile.stem, op)
         finally:
             with self._cancel_lock:
                 self._proc = None
@@ -2329,10 +2597,10 @@ class Agent:
     def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
         wire, refresh = self._last_wire, self.provider.keepalive
-        response, status = None, None
+        response, status, error, request_id = None, None, None, None
 
         def send() -> None:
-            nonlocal response, status
+            nonlocal response, status, error, request_id
             try:
                 token, _ = self.credentials()
                 if token:
@@ -2340,6 +2608,10 @@ class Agent:
                     response = refresh(self, token, wire, tracker)
             except Exception as exc:  # noqa: BLE001 -- don't log provider error bodies or fail the command
                 status = getattr(exc, "status_code", None)
+                if isinstance(status, int):
+                    body = getattr(exc, "body", None)
+                    error = ModelError(status, json.dumps(body) if isinstance(body, (dict, list)) else str(body or ""))
+                    request_id = _providers.request_id(getattr(getattr(exc, "response", None), "headers", None))
 
         self._cache_t0 = time.monotonic()
         with _providers._SocketTracker(self) as tracker:
@@ -2357,8 +2629,20 @@ class Agent:
         if response is None:
             self._last_wire = None
             self._keepalive_off = status in (400, 404, 422)
+            if error and error.terminal:
+                self._close_admission()
+                self._cache_stop = error
+                if CONVERSATION_STOP in error.codes:
+                    self._stop_conversation()
+                if error.policy or "invalid_prompt" in error.codes:
+                    self._stop_evidence(error, refresh=True, http_error=True, request_id=request_id)
             self.journal("cache_keepalive", ok=False, status=status)
             return
+        if (details := _providers.refusal_details(response)) is not None:
+            self._close_admission()
+            self._last_wire = None
+            self._cache_stop = _AuxiliaryRefusal("The provider declined the prompt cache refresh.")
+            self._stop_evidence(details=details, refresh=True)
         self.account(response, keepalive=True)
 
     @contextlib.contextmanager
@@ -2424,14 +2708,22 @@ class Agent:
         if self.provider.name == _providers.COPILOT:
             self.provider.apply_window(self)
         self.load_prompt()
-        self.meta["src_hash"] = src_hash(RUNTIME_DIR)
+        # A later reload under the session lock can restore another client's metadata.
+        self._runtime_hash = self.meta["src_hash"] = src_hash(RUNTIME_DIR)
         return resumed
 
     def run(self, on_cancel: Callable[[], None] | None = None) -> int:
         """Headless: work on task.md until the model replies with no tool calls or pending background jobs,
         or a stop condition is reached."""
         with self._session_lock():
+            self.last_stop = None
             resumed = self.start()
+            # A bare runtime restart has no new user input, even after a request-only refusal.
+            if self.meta.get("conversation_stop") or self.meta["status"] == "stopped_refusal":
+                self.turn_start_meta = self.meta.copy()
+                if self.meta.get("conversation_stop"):
+                    self.meta.update(status="stopped_refusal", finish_summary=CONVERSATION_STOP_MESSAGE)
+                return 1
             if not resumed:
                 tf = self.h / "task.md"
                 task = tf.read_text(encoding="utf-8") if tf.exists() else "No task given."
@@ -2460,6 +2752,9 @@ class Agent:
                                      finish_summary="harness process crashed; see .state/last_error.txt")
                 self.save_meta()
                 raise
+            if status == "stopped_refusal":
+                # A job may have made a valid edit while finishing. Don't overwrite it with the pre-hold copy.
+                self.load_transcript_if_edited(when="mid-turn")
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -2600,7 +2895,7 @@ class Agent:
 
     def can_resume(self, turn: int) -> bool:
         failed = self.meta.get("failed_request")
-        return (bool(self.items) and self.meta["status"] == "error"
+        return (bool(self.items) and self.meta["status"] == "error" and not self.meta.get("conversation_stop")
                 and isinstance(failed, dict) and failed.get("turn") == self.meta["turn"] == turn
                 and failed.get("transcript_sha") == self.transcript_sha
                 and (not failed.get("deadline") or self.cfg.get("reasoning_effort") == "persistent"))
@@ -2628,6 +2923,12 @@ class Agent:
             started = False
             try:
                 self._resume_locked()
+                # Check under ownership before appending user input or starting a goal. A blocked
+                # invocation has known zero usage, distinct from a failure before loading the session.
+                if self.meta.get("conversation_stop"):
+                    self.last_stop = None
+                    self.turn_start_meta = self.meta.copy()
+                    return "stopped_refusal", CONVERSATION_STOP_MESSAGE
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
@@ -2676,7 +2977,8 @@ class Agent:
             except (OSError, SessionBusy, SessionChanged, _recovery.RecoveryError):
                 raise
             except Exception as exc:
-                if not started:
+                # A failed receipt write must not turn a durable stop into a retryable error.
+                if not started or self.meta["status"] == "stopped_refusal" or self.meta.get("conversation_stop"):
                     raise
                 status, summary = "error", f"The turn failed unexpectedly ({type(exc).__name__})."
             finally:
@@ -2721,6 +3023,7 @@ class Agent:
             self._interactive = interactive
             if self.user_input is not None:
                 self.load_prompt()
+        self.meta.pop("provider_stop", None)
         self.meta.pop("failed_request", None)
         self._turn_deadline = retry_deadline
         # Keep session-wide turn numbers while giving each run its own loop budget.
@@ -2732,24 +3035,33 @@ class Agent:
         self.turn_start_meta["journal_position"] = self.meta["journal_position"]
         start_turn = self.meta["turn"]
         self._admission = _workers.Admission(self.h, self.meta)
+        self._cache_stop = None
+        self.last_stop = None
+        self._journal_incomplete = False
+        self._trace_incomplete = False
         self._http_evidence = None
         waiting = False
         if unaccepted is None:
             unaccepted = []
+        hold = None
         try:
             while True:
                 try:
                     outcome = self._run_turn(interactive, start_turn, waiting, unaccepted)
                 except _AuxiliaryRefusal as exc:
+                    self._record_refusal(str(exc))
                     self.save_state()
                     outcome = "stopped_refusal", str(exc)
                 except ModelError as exc:
-                    if USAGE_LIMIT_CODE in exc.codes:
+                    if exc.policy or "invalid_prompt" in exc.codes:
+                        outcome = self._declined_prompt(exc, unaccepted)
+                    elif USAGE_LIMIT_CODE in exc.codes:
                         return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's "
                                                        f"share of it). Manage usage: {_auth.USAGE_URL}")
-                    if exc.terminal:
+                    elif exc.terminal:
                         return "error", self.failure_text(exc)
-                    raise
+                    else:
+                        raise
                 except Cancelled:
                     with self._cancel_lock:
                         if self.active_goal or not (interactive and self._keep_background and self._background):
@@ -2759,11 +3071,25 @@ class Agent:
                     self.observe("background_interrupt")
                     waiting = True
                     continue
+                if outcome[0] == "stopped_refusal":
+                    hold = outcome[1]
                 return outcome
         finally:
-            self._finish_jobs()
+            if self._refusal:
+                self._refusal_event("unknown")
+            self._finish_jobs(hold, start_turn)
 
-    def _finish_jobs(self) -> None:
+    def _stop_at(self, job: BackgroundJob, deadline: float) -> None:
+        # A cancellation during a request hold preempts even a job with an explicit timeout.
+        while job.thread.is_alive() and job.process.poll() is None and not self._cancel.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            job.thread.join(min(.05, left))
+        if job.process.poll() is None:
+            self._kill_bash(job.process)
+
+    def _finish_jobs(self, hold: str | None, start_turn: int) -> None:
         # Close admission before waiting. A nested worker does not own the caller's permit and
         # cannot give itself extra time. Keep live handles available to /ps and /stop until joined.
         self._close_admission()
@@ -2772,14 +3098,77 @@ class Agent:
             if not self._background:
                 return
             jobs = self._background.copy()
-        for job in jobs.values():
-            if job.process.poll() is None:
-                self._kill_bash(job.process)
-        for job in jobs.values():
-            job.thread.join()
-        with self._inbox_lock:
-            self._background.clear()
-            self._finished.clear()
+        started = time.monotonic()
+        guards: list[threading.Thread] = []
+        try:
+            remaining: dict[str, int] = {}
+            if (hold is not None and not self.meta.get("parent_operation") and not self.meta.get("conversation_stop")
+                    and not self._cancel.is_set() and not self._budget_stop()
+                    and self.meta["turn"] - start_turn < int(self.cfg.get("max_turns") or 10**9)
+                    and not (self.active_goal and self.active_goal.limit())):
+                for key, job in jobs.items():
+                    if job.process.poll() is None:
+                        left = HOLD_GRACE_S if job.deadline is None else job.deadline - started
+                        remaining[key] = max(0, math.ceil(left))
+            if remaining:
+                self.meta.update(status="stopped_refusal", finish_summary=hold)
+                # A job's own watcher still enforces its original timeout. Only untimed jobs need a
+                # fallback deadline. Arm cancellation before notifying a potentially blocked display.
+                for key in remaining:
+                    job = jobs[key]
+                    cutoff = started + HOLD_GRACE_S if job.deadline is None else math.inf
+                    guard = threading.Thread(target=self._stop_at, args=(job, cutoff),
+                                             name="freehand-hold", daemon=True)
+                    guard.start()
+                    guards.append(guard)
+                if self.active_goal:
+                    self.active_goal.state.update(status="blocked", reason=hold)
+                    self.save_goal(self.active_goal.snapshot())
+                self.save_meta()
+                self.journal("job_hold", jobs=remaining)
+                durations = ", ".join(f"{key} (up to {seconds}s)" for key, seconds in remaining.items())
+                note = f"Request declined. Waiting for {durations}. No further requests."
+                if self._interactive:
+                    note += " /stop ID to stop a job."
+                self.observe("job_hold", jobs=remaining, note=note)
+                for guard in guards:
+                    guard.join()
+        finally:
+            # A checkpoint or thread-start failure cancels any remaining grace. Do not release the
+            # session lock until the final writes and all owners of the live handles are done.
+            for job in jobs.values():
+                if job.process.poll() is None:
+                    self._kill_bash(job.process)
+            for job in jobs.values():
+                job.thread.join()
+            for guard in guards:
+                guard.join()
+            with self._inbox_lock:
+                self._background.clear()
+                self._finished.clear()
+
+    def _declined_prompt(self, exc: ModelError, unaccepted: list[dict[str, Any]]) -> tuple[str, str]:
+        if CONVERSATION_STOP in exc.codes:
+            self._stop_conversation()
+        # Keep local history and the trace, not the unaccepted input in every future model request.
+        # Never match by text: an earlier, accepted message may have exactly the same words.
+        remaining = [item for item in self.items if not any(item is new for new in unaccepted)]
+        removed = len(self.items) - len(remaining)
+        if removed:
+            self._edit_tail = [item for item in self._edit_tail if not any(item is new for new in unaccepted)]
+            self.items = remaining
+            self.save_state()
+        note = self.failure_text(exc)
+        if removed:
+            note += " Unaccepted input stays in local history only."
+        if not exc.prompt_rejected():
+            return "error", note
+        if CONVERSATION_STOP not in exc.codes:
+            note += " Earlier work is preserved. You can send a different request here."
+        if self.last_stop is None:
+            self._stop_evidence(exc)
+        self._record_refusal(note, local_only=removed)
+        return "stopped_refusal", note
 
     def _clock_intact(self, deadline: dict[str, Any]) -> bool:
         if not self.active_goal:
@@ -2880,6 +3269,7 @@ class Agent:
                 if rollback[1]:
                     rollback[2].extend(arrivals)
             m["turn"] += 1
+            self._flag_number = 0
             self.recovery.output_turn = max(self.recovery.output_turn + 1, m["turn"])
             if rollback is None:
                 # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.
@@ -2933,11 +3323,22 @@ class Agent:
                 if candidate is not None:
                     self.items = candidate
                 try:
+                    # A flagged prompt is resent within the transport budget; compaction summaries and
+                    # titles never set the flag because they fall back instead. Transport retries see the
+                    # same note, later calls do not.
+                    self._resend_rejections = True
                     resp = self.call_model()
-                except BaseException:
+                except BaseException as failure:
+                    if self._refusal:
+                        cancelled = isinstance(failure, (Cancelled, KeyboardInterrupt))
+                        self._refusal_event("interrupted" if cancelled else "unknown")
                     self.items = original
                     raise
                 finally:
+                    self._resend_rejections = False
+                    if self._cfg_before_ease is not None:
+                        self.cfg = self._cfg_before_ease   # the configured effort returns after the eased call
+                        self._cfg_before_ease = None
                     self.request_note = ""
                     self.initial_meter = False
             except ModelError as exc:
@@ -3018,6 +3419,7 @@ class Agent:
                 checkpoint = _compaction.usage_checkpoint(self)
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             if refused:
+                self._record_refusal(refused)
                 self.commit_batch(receipts)
                 return "stopped_refusal", refused
             if persistent and (resp.get("incomplete_details") or {}).get("reason") == "reasoning_deadline_exceeded":
@@ -3038,6 +3440,10 @@ class Agent:
                 if goal and "persistent_deadline" not in goal.state:
                     goal.state["persistent_deadline"] = deadline
                     self.save_goal(goal.snapshot())
+            if self._refusal:
+                # A new call after an empty or cut-off reply is not a successful retry of this one.
+                usable = resp.get("status", "completed") == "completed" and (calls or reply.strip())
+                self._refusal_event("recovered" if usable else "unknown")
             if _providers.context_exhausted(resp):
                 # The input was accepted and billed, but no partial assistant output is safe to replay or run.
                 if isinstance(transformations, list) and self.provider.name == _providers.RESPONSES:
@@ -3146,6 +3552,10 @@ class Agent:
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.recovery.reply(key, result)
                 self.observe("tool_end", name=name, args=args, result=result)
+                if self._cache_stop:
+                    # A refresh stops new actions, not collection of the running command's receipt.
+                    self.recovery.pair_remaining(self, response_start)
+                    break
                 if goal:
                     command = args.get("command", name) if isinstance(args, dict) else name
                     outcomes.append((str(command), result))
@@ -3166,6 +3576,8 @@ class Agent:
                 self.journal("status_line", text=meter)
             self.commit_batch(receipts)
             delivering.clear()
+            if self._cache_stop:
+                raise self._cache_stop
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             if goal:
                 self._check_cancel()
