@@ -260,6 +260,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
+    "retry_unconfirmed_websocket": False,
     "unbounded_connection_retries": True,
     "stream_idle_timeout_ms": 300000,
     "_doc": {
@@ -307,6 +308,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "request_max_retries": "HTTP request retries (0-100, default 4)",
         "stream_max_retries": "stream retries per model call across transports, including retryable prompt flags "
                               "(0-100, default 5)",
+        "retry_unconfirmed_websocket": "retry unconfirmed WebSocket requests despite possible duplicate charges; "
+                                       "disabled with max_cost_usd",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
@@ -1972,8 +1975,11 @@ class Agent:
                 # cannot assume the lost response was free, even after restart before the metadata save.
                 self.run_cost_known = self.meta["cost_known"] = False
                 self.journal("usage_unknown", request=self._req, transport="websocket")
-                raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
-                                    "received it and charged for it. Freehand did not resend it.") from None
+                if self.cfg.get("retry_unconfirmed_websocket") is not True or self._budget_stop():
+                    raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
+                                        "received it and charged for it. Freehand did not resend it.") from None
+                reason = "the WebSocket request was not confirmed; a retry may incur a duplicate charge"
+                last = StreamInterrupted(reason)
             except StreamFailure as exc:
                 last = self.check_provider_error(exc, defer=resend and retries < limit)
                 if last.resendable_rejection():
@@ -2024,7 +2030,7 @@ class Agent:
             if not self._backoff(wait, reason, retries, status, detail, max_retries=limit):
                 break
             retries += 1
-            # For an acknowledged but interrupted stream, spend the last allowed retry on HTTP.
+            # For a retryable WebSocket interruption, spend the last allowed retry on HTTP.
             # A change of transport must never reset the limit or bypass the wait budget.
             if (retries == limit and isinstance(last, StreamInterrupted)
                     and self._last_transport == "websocket" and not self._ws_off):

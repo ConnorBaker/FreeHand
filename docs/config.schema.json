@@ -214,8 +214,12 @@
       "type": "integer", "minimum": 0, "maximum": 100, "default": 4
     },
     "stream_max_retries": {
-      "description": "Retries for interrupted responses per transport.",
+      "description": "Retries for interrupted responses per model call, shared across transports.",
       "type": "integer", "minimum": 0, "maximum": 100, "default": 5
+    },
+    "retry_unconfirmed_websocket": {
+      "description": "Retry unconfirmed WebSocket requests despite possible duplicate charges. Off with a cost cap.",
+      "type": "boolean", "default": false
     },
     "unbounded_connection_retries": {
       "description": "Keep waiting for a lost remote network until stopped.", "type": "boolean", "default": true
