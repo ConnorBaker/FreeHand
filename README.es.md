@@ -18,6 +18,8 @@
 
 # Freehand
 
+> Los instaladores publicados son de Microsoft. [Cómo ejecutar esta variante](README.md#run-this-fork).
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand forma parte de la serie AgentOpt**, que cubre cada parte de un sistema de agentes: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. Consulta la [página de la serie AgentOpt](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->

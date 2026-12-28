@@ -1,7 +1,8 @@
 # Browser and desktop interface
 
-The browser and desktop share the same interface. These controls are for the person using Freehand; they do not
-add model tools, change messages, or introduce automatic agent workflows.
+The browser and desktop share the same interface. Appearance and navigation controls do not add model tools.
+In this fork, explicitly starting a [goal](usage.md#session-goals) gives the model goal tools and lets it continue
+across replies. Use `/goal pause` to pause it and `/ps` to list [managed jobs](usage.md#managed-jobs-and-recovery).
 
 ## Composer and appearance
 
@@ -76,6 +77,9 @@ add model tools, change messages, or introduce automatic agent workflows.
   page has a title and a line on what it is for; its settings are rows grouped into cards, a name on the left and
   the control on the right. Settings opens on General once a model is connected, on Models before. Small windows
   use a section picker above the content.
+- **Settings → Usage** includes [refusals and retries](usage.md#refusal-statistics) when recorded in the selected
+  period and service. Switch between **All projects** and **This conversation** to compare the two. The
+  conversation shows one updating notice per affected call, not one per retry.
 
 - **Conversations** lists sessions without a project directly, separate from **Projects**, which contains only
   folders and their sessions. Its **+** starts a conversation without selecting a folder. Archived conversations
@@ -96,9 +100,9 @@ add model tools, change messages, or introduce automatic agent workflows.
 - While the model works, its Working line stays at the foot of the turn and what it says comes in above it, the
   words at an even pace; when the turn ends, that folds into the line, which heads the turn as Worked for…, and
   the answer glides into place under it.
-- When **Settings → General → Progress updates** is enabled, bash requires a brief description, shown as the
-  running status instead of Working and in Activity. It does not depend on reasoning summaries; the command and
-  output are still available by expanding the work. The latest description stays through subsequent model calls,
+- Interactive Bash calls require a brief description even if **Settings → General → Progress updates** is off.
+  It appears as the running status instead of Working and in Activity. Expand the work for the command and
+  output. It does not depend on reasoning summaries. The latest description stays through subsequent model calls,
   until another description or the turn ends; turns without descriptions keep the usual fallback.
 - Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
   bash descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
@@ -186,9 +190,9 @@ cannot pass just because calling its JavaScript `.click()` would work. New menus
 contracts instead of only getting a test of their action handler. Slow requests use controlled promises,
 not timing guesses.
 
-The dedicated `ui` CI job installs a browser, runs these suites and uploads its report, light/dark review images,
-and failure screenshots with operation/focus metadata. Screenshots contain test fixtures only. Startup failures stop
-the job; they are not retried until green. State failures are captured before closing the test browser when possible.
+The [Browser CI jobs](ci.md) check browser startup, run the selected suites and upload per-shard reports.
+Where available, the artifacts include review images and failure screenshots with operation/focus metadata.
+Screenshots contain test fixtures only. Browser startup failures are not retried.
 
 Screenshots are review artifacts, not automatic pixel comparisons. Geometry and interaction assertions catch mechanical
 regressions; visual review still checks hierarchy, menu density, hover surprises, labels and empty/loading/error states.

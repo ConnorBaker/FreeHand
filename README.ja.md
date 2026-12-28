@@ -18,6 +18,8 @@
 
 # Freehand
 
+> 公開版のインストーラーは Microsoft 版用です。[このフォークの実行方法](README.md#run-this-fork)。
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand は AgentOpt シリーズの一つです**。シリーズはエージェントシステムの各部分を扱います：[SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**。詳しくは [AgentOpt シリーズのページ](https://microsoft.github.io/SkillOpt/agentopt/) をご覧ください。
 <!-- agentopt-series-line:end -->

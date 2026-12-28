@@ -11,6 +11,9 @@ that uses only its own personal skills. Trusted project skills are still availab
 | `AGENTS.md` | your own instructions, given to the model at the start of every session |
 | `skills/` | your skills (see [Skills](usage.md#skills)) |
 | `sessions/` | one directory per session |
+| `agents/` | [named Markdown roles](usage.md#named-agents) for new headless sessions |
+| `trace/` | per-session model call traces |
+| `supervision/` | per-invocation [headless receipts](usage.md#headless-runs) |
 | `workspaces/` | persistent working directories for No project sessions; kept when conversations are deleted |
 | `models.json` | cached model list and context windows |
 | `history` | what you typed, for the up arrow |
@@ -62,15 +65,16 @@ own `config.json`.
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
-| `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
+| `bash_timeout_s` | seconds | `120` | foreground default; managed background jobs have no default timeout |
+| `goal_progress_interval_s` | integer ≥ 0 | `300` | silence before a goal reminder; `0` disables reminders |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
 | `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
-| `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
+| `stream_max_retries` | 0–100 | `5` | shared stream retry count per model call, even across transports |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
 | `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
-| `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
+| `retry_budget_s` | seconds or `null` | `null` | per-call cap on retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
 
@@ -118,6 +122,16 @@ connection's credential, and the default for new conversations stays as it was. 
 the two connections speak different API formats, and reasoning that the new service cannot read is left out. A pick
 made while the model works takes effect when the turn is over. A connection without a usable credential is refused
 and the conversation stays where it is.
+
+If a switch between API formats is interrupted, reopen the session. Recovery uses the saved session
+`config.json` to decide whether to restore the original transcript or finish the conversion. It does not
+repeat commands. If the transcript changed independently during recovery, Freehand stops rather than
+overwriting that change. Keep the session directory, including `.state/`, together when making a backup.
+
+If another client moves this session, reopen it in the stale client before sending more messages. The check
+covers the saved connection ID, endpoint, authentication, key variable, gateway and account routing even when
+both services use the same API. A stale browser service may need restarting; reloading a tab can reuse the same
+controller. Temporary `--model` and `--effort` choices alone do not change the connection.
 
 **Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
 last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
@@ -232,28 +246,44 @@ Authentication differences (official documentation checked 2026-12-03; no live i
 
 Requests use exponential backoff starting at 200 ms with ±10% jitter. Server `Retry-After` seconds or HTTP dates
 are respected without shortening a long delay. After HTTP retries, only server advice permits another batch of
-5xx requests. Typed rate limits and interrupted streams use the stream retry count; quota, authentication and
-invalid-request errors stop. An expired ChatGPT access token is refreshed once.
+5xx requests. Transient HTTP 429s, including bare and numeric gateway errors, use the stream budget and
+start near five seconds, capped at 60 seconds after jitter unless the server gives its own delay. HTTP 408
+and 409 use short backoff. An expired ChatGPT token can be refreshed once. Structured policy stops, billing
+and quota limits take precedence over retries, transcript repair, compaction and fallback.
+
+A completed response with no assistant text or tool calls is different from a transport failure. Freehand can
+try two more model calls, waiting 200 ms before each, then stops with an error. These attempts count toward
+usage and applicable limits.
+
+The experimental branch retains the original main-turn exception for a textual prompt flag without a
+structured policy stop, billing or quota code or an image rejection. It can resend within the existing stream
+and wait budgets (five stream retries by default). With ChatGPT sign-in the retry can temporarily use low
+effort, unless already low or off or explicitly overridden in request extras. The selected effort is restored
+after that call. ChatGPT sign-in requests omit previous reasoning items and the encrypted-reasoning request;
+local history remains intact. Summaries and titles do not use this exception. See [stops](usage.md#provider-stops).
 
 When a remote connection cannot be established, the default is to keep the turn alive: after request retries,
 wait 5, 10, 20, 40, then 60 seconds between new batches. Stop interrupts the wait immediately. Set
 `unbounded_connection_retries` to `false` for bounded unattended runs. A refused local endpoint stops after
-three attempts so the missing server can be fixed. A configured `retry_budget_s`, including an older session's
-300-second default, remains an additional cap on waits; it is not a wall-clock deadline. Existing sessions keep
-their saved configuration; Settings → Endpoint & gateway sets defaults for new conversations.
+at most three attempts so the missing server can be fixed. A configured `retry_budget_s` is an additional
+cap on accumulated backoff **per model call**, not a wall-clock deadline for the run. Existing sessions keep
+their saved configuration; changing defaults in Settings applies to new conversations.
 
-WebSocket failures can fall back to HTTPS; the interface announces the switch. Browser/desktop and terminal
-show retry counts, waits and diagnostics. Browser reconnections restore the live retry state. Failed streamed
-blocks are removed together before a new attempt; completed tool results stay. Final errors keep the provider's
-details. **Try again** retries the failed model request with the saved conversation, including completed tool
-results. It does not rewind the conversation or files, resend your message, or add a new one.
+Interactive Responses calls can reuse a clean WebSocket. Failure before sending can fall back to HTTP.
+After sending, a disconnect without confirmation stops the turn with unknown spending. An acknowledged
+but interrupted stream can spend its last retry on HTTP; changing transport does not renew the budget.
+The browser, desktop and terminal show retry counts, waits and diagnostics. Reconnecting the browser restores
+the live retry state. A new attempt removes failed streamed blocks but keeps completed tool results.
+[Refusal statistics](usage.md#refusal-statistics) distinguish retries that started from scheduled waits.
+For retryable errors, **Try again** in the browser resumes the failed model request with the saved conversation,
+including completed tool results. It does not rewind the conversation or files or add another user message.
 
 ### Reasoning effort
 
-For providers with an effort field, Freehand sends the selected `reasoning_effort` unchanged. It does not
-upgrade or downgrade levels to fit a model. An unsupported level can return a provider error; choose a supported
-level explicitly. Provider-specific field names still differ. Models with only a thinking on/off switch do not
-have a numeric or named effort control. For Chat Completions, `request_extra` remains an explicit wire override.
+For providers with an effort field, Freehand normally sends the selected `reasoning_effort` unchanged.
+See [retry behavior](#retries-and-recovery) for the sign-in exception. An unsupported level can return a provider
+error; choose a supported level explicitly. Provider-specific field names still differ. Models with only a thinking
+on/off switch do not have a named effort. Chat Completions honors explicit `request_extra` overrides.
 
 ### Persistent
 
@@ -281,15 +311,16 @@ new, open and resumed conversations. A turn already in progress finishes with it
 sessions read these preferences from `~/.freehand/config.json` rather than their saved session copies. Changing a
 preference does not rewrite session files. To turn off progress updates, set `"progress_updates": false`.
 
-When enabled, the runtime also adds a reminder to an existing continuation request after five consecutive responses
-without assistant text, or after at least one such response and 60 seconds without an update. A reminder re-arms both
-thresholds; at most three are sent until the next assistant update. Each user turn starts fresh. Tool output and
-reasoning do not count as progress reports. Reminders do not start extra model calls, interrupt running tools or
-force the model to continue after a final reply. A long-running tool can delay the next opportunity to remind it.
+When enabled, ordinary turns get a reminder after five consecutive responses without assistant text, or at least
+one such response and 60 seconds of silence. During a goal, `goal_progress_interval_s` replaces both thresholds:
+by default the model must be silent for 300 seconds and have returned at least one response without text.
+Set it to `0` to suppress goal reminders. Each reminder restarts the timer; at most three are sent until the
+next assistant update. Tool output and reasoning do not count as updates. Reminders ride existing continuation
+requests; they never start a new call, interrupt a tool or force another turn.
 
-The bash tool's schema always has a required `description` string, whether or not progress updates are on: a
-brief, user-facing title in the person's language. The field asks for clear active voice, no repeated command text,
-flags or paths, brief descriptions for simple commands and enough context for pipes or unfamiliar options. Web and
+In interactive sessions the Bash tool requires a `description` whether or not progress updates are on.
+Headless runs omit this field. It is a short, user-facing title in the person's language. It should use active
+voice, not repeat command text, flags or paths, and explain pipes or unfamiliar options. Web and
 desktop show it during execution and in Activity. Older calls without a description still fall back to Working or the
 actual command. Inside expanded work, each step also uses the description as its title; opening that step
 reveals the full original command and output. Described steps start collapsed; failures still open automatically.
@@ -385,8 +416,10 @@ to its first 2,000 characters. File paths and operations are retained through th
 arbitrary shell commands. Unsuccessful, refused, incomplete, non-shrinking or cancelled summaries do not replace
 the original context. With compaction enabled, a context-overflow error can trigger one compaction and retry;
 a sole oversized message or history with no safe removable prefix can still overflow. If the service rejects the
-compacted history as invalid, Freehand restores the pre-compaction conversation and stops the turn rather than
-paying to summarize it again.
+compacted history in the same turn and input repair cannot fix it, Freehand restores the pre-compaction history,
+stops, and remembers the rejected summary input across restarts to avoid repeating the charge. If a goal pauses
+before the service accepts the summary, a later rejection can still restore the last accepted transcript with
+messages and completed tool exchanges that followed it.
 
 Before replacement, the entire original transcript is archived under
 `<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active
@@ -509,7 +542,7 @@ these settings. An active item outside the recent list replaces the last row rat
 Each session directory has a `config.json` with the settings it runs with, copied from the above when it is
 created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
 ([`runtime/agent.py`](../src/freehand/runtime/agent.py)): among them `max_turns`, `max_cost_usd`,
-`pricing_per_token`, `context_window`, `tool_output_max_chars` and `writable_roots`. Edit it between runs to change
+`pricing_per_token`, `context_window` and `tool_output_max_chars`. Edit it between runs to change
 one session only.
 
 `max_turns` limits agent loop iterations per run or user message, not across the whole session. Headless sessions

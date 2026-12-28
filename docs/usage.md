@@ -17,15 +17,18 @@ freehand check            # a few small live requests that confirm the sign-in w
 freehand --provider anthropic        # Claude through the Anthropic API (ANTHROPIC_API_KEY)
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model <id> --api-key-env OPENROUTER_API_KEY
 freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
+freehand agent list       # named Markdown roles available here
+freehand trace ID --stops # inspect a provider stop and linked operations locally
 freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
 freehand web              # the same sessions in a browser window (see below)
 freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
+freehand stats --refusals --days 7 --by-model  # local Freehand calls only, across projects
 freehand doctor           # offline environment and security self-check (no API calls)
 freehand gc               # reclaim disk space under ~/.freehand (--days 30, --dry-run)
-freehand update           # upgrade with whichever tool installed Freehand
+freehand update           # upstream releases only; for the fork see Updates below
 ```
 
 Without a ChatGPT sign-in, the OpenAI API key is used: `OPENAI_API_KEY`, or the one saved with
@@ -53,6 +56,51 @@ first-party harness scoring higher.
 `~/.freehand/auth.json`, which only your account can read; a key in the environment is passed on to commands.
 Every setting is in [config.md](config.md).
 
+### Mistral 5 Flash and Nano
+
+To keep an existing ChatGPT sign-in and default model, omit `--default`. Save a Mistral API key when
+prompted (or set `MISTRAL_API_KEY`), then start a **new** session on the Mistral connection:
+
+```bash
+freehand login mistral
+freehand --provider openai-chat --api-base https://api.mistral.ai/v1 \
+  --api-key-env MISTRAL_API_KEY --model mistral-5-flash --effort max
+```
+
+Use `mistral-5-nano` for Nano. The versioned IDs `mistral-5-0-flash` and `mistral-5-0-nano` work too.
+Both support `/effort low` for speed, `high` (the service default) or `max` for more reasoning. The optional
+[Astra and Mistral profile](astra.md#per-model-budgets) selects `max` and a 400k compaction threshold for
+both. The one-off command above leaves the saved OpenAI default unchanged. Remove any earlier
+`request_extra.reasoning_effort` workaround if you want the picker and `--effort` to control it. In a
+session saved with an unsupported level, use `/effort high` before sending. To run a **billable** connection
+check instead of starting a session, use `freehand check mistral --model mistral-5-flash --effort max`.
+
+The [Flash](https://docs.mistral.ai/models/mistral-5-flash) and
+[Nano](https://docs.mistral.ai/models/mistral-5-nano) model cards list 1M context and up to 256K output.
+Freehand's offline defaults are 1,048,576 total tokens and a suggested output limit of 256,000. **Input and
+output share that window.** Allow room for the reply, tool definitions and results. A service-reported limit,
+a synced catalog or your own settings may give you a different local window. That changes the context meter
+and when compaction can run, not the [price per token](#mistral-5-api-prices).
+
+**Flash loop recovery is automatic**, including on resume. Flash can repeat earlier commands even after
+receiving their results. Freehand checks complete, ordered batches of foreground Bash calls. A new user
+message, a background launch, a different tool or an incomplete exchange separates them. There are two checks:
+
+- When both the visible text and all the call arguments match, Freehand keeps the latest assistant reply.
+  The batches need not be adjacent. Changed and truncated results stay with their calls. Identical output
+  and exit status (ignoring elapsed time) can share a receipt such as “3 matching executions, including this
+  one.” This does not mean the command had no side effects.
+- When consecutive batches have the same arguments and Flash copies most of a long reasoning trace,
+  Freehand also withholds that reasoning from later requests, **including the latest copy**. The visible
+  wording can differ. This check compares neighbors both before and after redundant batches are removed.
+  It does not change reasoning effort, add a prompt or remove fresh reasoning from unrelated work.
+
+**Every requested command still runs normally.** This reduces repetition in Flash's input; it cannot
+prevent the first repeat or guarantee that the loop will stop. It does not hide displayed replies or rewrite
+the transcript, journal, output files or charges. The `flash_replay` call trace note counts older batches
+removed (`collapsed`), older batches kept for distinct results (`retained`) and remaining assistant messages
+whose copied reasoning was withheld (`withheld`). Nano and other models do not use this filter.
+
 ## In a session
 
 The conversation scrolls up: your messages, the model's replies as rendered Markdown, a run of commands as one line
@@ -79,7 +127,7 @@ without a desktop the address is copied instead. With `/mouse` off, clicks belon
 | Alt+Enter, Ctrl-J | new line (Shift+Enter too, in terminals that tell it apart) |
 | Ctrl-G, Ctrl-X Ctrl-E | write the message in `$VISUAL` or `$EDITOR`; what is saved comes back to send |
 | Ctrl-Z | suspend to the shell; `fg` brings it back |
-| Esc, Ctrl-C | stop the turn (the model call and the running command); the model keeps what it had written |
+| Esc, Ctrl-C | interrupt the model and foreground command; outside goals, managed jobs can still wake the model |
 | Esc Esc | clear the input (↑ brings it back), or rewind to before one of your messages |
 | Ctrl-V | paste an image (or drag an image file in); Cmd+V too where the terminal sends a paste without text, as VS Code does |
 | Ctrl-O | show the commands' output in full (a running one as it comes), and fold it again |
@@ -112,7 +160,7 @@ sharing.
 | `/vim` | vim keys in the input, or the usual ones again (`editor_mode` in config) |
 | `/mouse` | leave selection and scrolling to the terminal, or take them back (`mouse` in config) |
 | `/export` | save the session as a self-contained web page |
-| `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
+| `/status`, `/usage` | model, credentials, context, tokens, [refusal stats](#refusal-statistics), MCP and skills |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
 | `/mcp` | your MCP servers; pick one to list its tools (`/mcp NAME`) |
 | `/login` | continue with ChatGPT or paste an API key (typed unseen) |
@@ -287,8 +335,9 @@ missing records can leave gaps. These statistics never initiate a retry or chang
 
 The first message of a session carries the environment (cwd, OS, shell, date, git root), your own
 `~/.freehand/AGENTS.md` if you keep one, every `AGENTS.md` from the repository root down to the current directory
-(`CLAUDE.md` where a directory has no `AGENTS.md`), and one line per skill. The system prompt is
-[`src/freehand/prompt.md`](../src/freehand/prompt.md): seven lines.
+(`CLAUDE.md` where a directory has no `AGENTS.md`), and the available skills, roles and MCP servers.
+The system prompt is
+[`src/freehand/prompt.md`](../src/freehand/prompt.md).
 
 ## Skills
 
@@ -496,8 +545,10 @@ after ten minutes with nothing running and no window open.
 ## Headless runs
 
 `freehand -p TASK` works on one task and prints the model's summary on stdout; what it does on the way goes to
-stderr. The exit status is 0 when the run ended normally, 1 on an error or a reached usage limit, 2 when it could
-not start (no credentials, no task) and 130 when interrupted.
+stderr. Exit 0 means a completed result is available to review, not that the assignment was verified. Errors,
+refusals, missing results and exhausted limits are held (nonzero). Startup errors use 2; Ctrl-C uses 130.
+The launcher records the invocation in `$FREEHAND_HOME/supervision/` (default `~/.freehand/supervision/`).
+A plain reply is not the final result while [managed jobs](#managed-jobs-and-recovery) are still pending.
 
 - `-p -` reads the task from standard input. Standard input is read only when asked for like this.
 - `-c -p TASK` sends TASK as the next message of the most recent session in this directory, and
@@ -512,21 +563,48 @@ With `--json`, stdout carries one JSON object per line instead:
 
 | `type` | Fields | When |
 |---|---|---|
-| `session` | `schema`, `id`, `path`, `version`, `resumed` | first |
+| `session` | `schema`, `id`, `path`, `version`, `resumed`, `invocation` | first |
 | `model_call` | `turn` | before each request to the model |
 | `text`, `reasoning` | `delta` | as the reply or a reasoning summary streams |
 | `tool_start` | `name`, `args` | before a tool runs |
-| `tool_end` | `name`, `result` | after it |
+| `tool_end` | `name`, `result` | after the tool returns; a background launch is **not** a command exit |
+| `job_hold` | `jobs`, `note` | waiting for already-running commands after a request-level stop |
+| `transport_fallback` | `message`, `detail` | switching from WebSocket to HTTP |
 | `context_edit` | counts before and after, `when` | the model (or you) edited the transcript |
 | `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
-| `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
-| `result` | `status`, `summary`, `session`, `model`, `usage` | last |
+| `retry` | `reason`, `status`, `wait_s`, `attempt` | a retry is scheduled |
+| `provider_refusal` | `id`, `turn`, `flags`, `retries`, `outcome` | cumulative snapshot for one affected call |
+| `result` | `status`, `summary`, `session`, `model`, `usage`, `run_usage`, `invocation` | last |
 
-An interrupted run ends with `status: interrupted` and exit code 130. For a startup failure after argument
-parsing, `result` has `status: error`, `summary` and `error_code` instead of model and usage fields. It includes
-`session` only if the stream started with a `session` event. Otherwise `result` is the only event. For example,
-`session_not_found` means no session matched, `session_not_unique` means several did, and `session_busy` means
-another process is using the session.
+For `provider_refusal`, keep the last snapshot per local `id`; **don't sum the snapshots**. `pending` is
+provisional. Final outcomes are `recovered`, `exhausted` (retry budget spent), `not_retried` (ineligible),
+`stopped` (a different refusal after retry), `interrupted` or `unknown`. The final `result` still reports the
+invocation's outcome. See [refusal statistics](#refusal-statistics).
+
+Use `--resume ID --fork -p TASK` or `-c --fork -p TASK` to continue in a copy. It shares the **working directory**,
+not the session ID. The copy inherits prior usage and the session cost cap, not an active goal. A busy source
+needs a stable checkpoint: a fork during a provider conversion can fail rather than copy mismatched settings
+and history. An idle full fork keeps unverified edits separate from the last accepted transcript. Resolve
+those edits before branching from an earlier reply; a rollback must not bring back discarded messages.
+A worker launching a headless fork gets credit only for the copy's new work and its descendants.
+
+Check the process exit and final status (`done` or `replied` for review). Match `invocation` to
+`supervision/<invocation>.json` and inspect `decision`, `reason`, `worker_exit` and `cli_exit`. A hold does not
+automatically stop an independent sibling. `usage` is cumulative, including copied history. Sum `run_usage`
+once per invocation across forks and resumes instead. Neither field includes separate child sessions.
+When spending is uncertain, the affected field and its corresponding receipt use `"cost_usd": null` and
+`"cost_known": false`, not a zero charge. Token counts still reflect the valid counters. A later invocation
+can have a numeric `run_usage.cost_usd` even when the cumulative `usage.cost_usd` is still unknown.
+
+An interrupted run normally ends with `status: interrupted`. A handled signal exits with 128 plus the signal
+number (Ctrl-C: 130; on Linux, SIGTERM: 143 and SIGHUP: 129). Interrupting a refusal hold keeps
+`stopped_refusal` and the signal-derived exit code.
+
+For a startup failure after argument parsing, `result` has `status: error`, `summary` and `error_code` instead
+of model and usage fields. It includes `session` only if the stream started with a `session` event. Otherwise
+`result` is the only event. `session_not_found` means no session matched and `session_not_unique` means several
+did. `session_busy` means another process owns the session, including with `--refresh-config`.
+`session_changed` means the client must reopen the saved connection before continuing.
 
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.
@@ -593,11 +671,18 @@ when the working directory is your home directory.
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
 | `~/.agents/skills/`, `~/.freehand/skills/` | your skills |
-| `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
+| `~/.freehand/sessions/` | one directory per session: transcript, journal, recovery state and snapshot list |
+| `~/.freehand/trace/` | per-session model call traces, separate from editable history |
+| `~/.freehand/supervision/` | per-invocation headless receipts |
+| `~/.freehand/agents/` | optional named Markdown roles |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
 
 ## Updates
+
+**For this fork**, update the `experiment/freehand-next` checkout and rebuild or reinstall from it. Do not use
+`freehand update` to select a fork revision: the pip fallback installs Microsoft FreeHand. See
+[Run this fork](../README.md#run-this-fork).
 
 Interactive terminals check PyPI in the background at startup and during long sessions. Terminals sharing a
 Freehand home make at most one request every 24 hours, even if several are open. A check never interrupts the
@@ -646,8 +731,8 @@ when its five-minute lifetime ends. By default it repeats the last cached reques
 start, with `max_tokens: 0`. It never generates a reply or sends refreshes while waiting for you.
 
 Each refresh is a paid request. Reported usage counts toward the session total and is logged as `cache_keepalive`
-in `log/journal.jsonl`. Freehand skips refreshes when prices are unknown or the cache has already expired, and
-stops refreshing that request on a miss or error. It also stops if the next read would use up the savings or exceed
+in `log/journal.jsonl`. Freehand skips refreshes if pricing or the original bill is unknown, or the cache has
+expired. It stops on a miss, incomplete bill or error, or if the next read would use up the savings or exceed
 `max_cost_usd`. Set `cache_keepalive_s` to `0` or `null` to turn it off, or `cache_keepalive_max` to limit refreshes
 per command.
 
@@ -658,6 +743,31 @@ The cost shown to you and to the model comes from a built-in table of list price
 change prices; when the table is out of date, set `pricing_per_token` in a session's `config.json`. A model the table
 does not know shows no cost rather than a wrong one. With a ChatGPT sign-in the figure is what the tokens would cost
 at API prices, not what you are charged.
+
+### Mistral 5 API prices
+
+[Mistral's standard API pricing](https://docs.mistral.ai/inference/pricing) on 2026-12-25 lists the following
+USD rates per million tokens. **No separate long-context tier is listed** for either model. In particular,
+[Astra's 272,000-input-token price threshold](astra.md) does not apply here.
+
+| Model | Uncached input | Cached input | Output |
+| --- | ---: | ---: | ---: |
+| Mistral 5 Flash | $0.21 | $0.025 | $0.60 |
+| Mistral 5 Nano | $0.105 | $0.0125 | $0.30 |
+
+You pay for tokens processed per request, not for the configured window. A Flash call with 500,000 input
+and 10,000 output tokens costs about **$0.111** uncached. If 400,000 of those input tokens are cache hits,
+it costs **$0.037**: $0.021 fresh + $0.010 cached + $0.006 output. Nano costs half as much. Thinking tokens
+included in completion usage count once. A higher effort can produce more tokens, not a higher unit price.
+
+Each tool follow-up or new turn can send the history again. On the direct Mistral API, Freehand includes a
+stable `prompt_cache_key` for these models unless disabled in the session's `config.json`. This can help
+[reuse a shared prefix](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching); only
+reported cache hits get the discount. They still occupy context. If an enterprise request is actually
+[served as Priority](https://docs.mistral.ai/inference/priority-tier), the estimate uses 1.75× the standard
+cost after cache discounts. Freehand doesn't request Priority by default. Gateways may price differently;
+for these models a reported charge takes precedence over list rates. Explicit `pricing_per_token` rates
+still override estimates. Check the provider's usage report for actual charges.
 
 ## Steering a running response
 

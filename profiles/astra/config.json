@@ -1,0 +1,60 @@
+{
+  "model": "gpt-6.3-astra",
+  "model_options": {
+    "gpt-6.3-astra": {
+      "reasoning_effort": "max",
+      "context_window": 872000,
+      "service_tier": "priority"
+    }
+  },
+  "connections": {
+    "mistral": {
+      "name": "Mistral",
+      "models": ["mistral-5-flash", "mistral-5-nano"],
+      "config": {
+        "provider": "openai-chat",
+        "api_base": "https://api.mistral.ai/v1",
+        "api_key_env": "MISTRAL_API_KEY",
+        "auth": "api_key",
+        "model": "mistral-5-flash",
+        "model_options": {
+          "mistral-5-flash": {"reasoning_effort": "max", "context_window": 1048576},
+          "mistral-5-0-flash": {"reasoning_effort": "max", "context_window": 1048576},
+          "mistral-5-nano": {"reasoning_effort": "max", "context_window": 1048576},
+          "mistral-5-0-nano": {"reasoning_effort": "max", "context_window": 1048576}
+        }
+      }
+    }
+  },
+  "compaction": {
+    "enabled": true,
+    "model_overrides": {
+      "openai-responses/gpt-6.3-astra": {
+        "threshold_tokens": 784800,
+        "reserve_tokens": 87200,
+        "keep_recent_tokens": 50000
+      },
+      "openai-chat/mistral-5-flash": {
+        "threshold_tokens": 400000,
+        "reserve_tokens": 65536,
+        "keep_recent_tokens": 150000
+      },
+      "openai-chat/mistral-5-0-flash": {
+        "threshold_tokens": 400000,
+        "reserve_tokens": 65536,
+        "keep_recent_tokens": 150000
+      },
+      "openai-chat/mistral-5-nano": {
+        "threshold_tokens": 400000,
+        "reserve_tokens": 65536,
+        "keep_recent_tokens": 150000
+      },
+      "openai-chat/mistral-5-0-nano": {
+        "threshold_tokens": 400000,
+        "reserve_tokens": 65536,
+        "keep_recent_tokens": 150000
+      }
+    }
+  },
+  "theme": "dark"
+}

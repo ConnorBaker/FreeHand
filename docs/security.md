@@ -10,10 +10,10 @@ boundary around Freehand, and inside it every decision is the model's.
 - **For code you do not trust, use a container or a VM.** [container.md](container.md) has a Dockerfile
   and the commands to run Freehand in it on your project, signed in, without the rest of your home directory.
 - **Repository content is untrusted input.** The first time you start Freehand in a folder it asks whether you trust
-  it. `AGENTS.md` (or `CLAUDE.md`) and project skills are loaded into the first message of a session **only** in a
-  folder you have trusted. The model still reads whatever files and command output it asks for, and a hostile file
-  or web page can try to steer it (prompt injection); without a sandbox, a steered model can do anything a command
-  can.
+  it. Project instructions, skills and [named agents](usage.md#named-agents) are discovered only in trusted
+  folders. A worker role is an instruction, not a permission boundary. The model can still read files and
+  command output. A hostile file or web page can try to steer it (prompt injection); without a sandbox, a
+  steered model can do anything a command can.
 - **Opening a folder runs nothing from it.** Freehand reads a folder (git's file list for `@` mentions, the snapshots
   `/undo` uses, the Git panel and header as they open and refresh) without running hooks, content filters, signature
   checks or other commands a repository's own `.git/config` names. A file a filter would have to convert is shown
@@ -34,8 +34,8 @@ boundary around Freehand, and inside it every decision is the model's.
 - **Local files.** On macOS and Linux, Freehand uses mode `0700` for `~/.freehand` and `0600` for `auth.json`
   (sign-in data and saved API keys). On [Windows](windows.md), access depends on the folder's permissions. If you
   set `FREEHAND_HOME`, choose a private folder, not a shared location. Commands run as you and can read these files.
-  Sessions in `~/.freehand/sessions/` are plain text and contain everything the model saw, including any secret a
-  command printed.
+  Sessions and [call traces](usage.md#files) are separate, private local records. Both can contain sensitive
+  messages or command output, including content removed from the editable transcript. Inspect before sharing.
 - **The browser interface is local.** `freehand web` listens on 127.0.0.1 and answers only requests that carry the
   token in the address it prints. Whoever has that address while it runs can run commands as you.
 - **MCP servers are yours.** They come from your own `config.json` or, in ACP sessions, from the connected client,
@@ -61,7 +61,9 @@ boundary around Freehand, and inside it every decision is the model's.
     selected release and its dependencies in that environment after sessions exit.
     Set `"auto_update": false` for [notices only](usage.md#updates);
   - installed desktop releases check GitHub Releases for updates (disabled in development builds).
-- **Safety refusals stop the turn.** When a provider's safety classifier stops a response, nothing from that response
-  is kept or run, and the request is not retried on another model.
+- **Provider stops.** A refused response does not enter the accepted transcript and its tool calls do not run.
+  Local history, traces, usage and stop evidence can remain. A terminal refusal stops new dispatch; already-started
+  work may still have effects. A conversation-wide stop also blocks later requests in that conversation. See
+  [stop handling](usage.md#provider-stops) and how [retryable flags](config.md#retries-and-recovery) differ.
 
 To report a vulnerability, see [SECURITY.md](../SECURITY.md).

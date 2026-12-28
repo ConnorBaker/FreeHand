@@ -17,6 +17,10 @@
 
 # Freehand
 
+> **Experimental fork: `experiment/freehand-next`.** Based on Microsoft FreeHand `5052c5e`.
+> [Run this fork](#run-this-fork) from the checkout. The PyPI package, published desktop installers and
+> benchmark results below are upstream's. Both builds report `0.2.0`; `freehand agent list` identifies the fork.
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->
@@ -28,9 +32,9 @@
 
 **An agent harness that leaves the decisions to the model.**
 
-Freehand gives a frontier model a runtime description of about 200 words, one `bash` tool, and control over its own
-context. Against Codex, Claude Code, Gemini CLI, OpenCode, Pi and DeepSeek Harness, on five benchmarks with three model
-families, it scored highest and cost least in every setting we ran, and it was fastest on average.
+In the upstream benchmarks, Freehand gave the model a short runtime description, one `bash` tool and control
+of its own context. It scored highest and cost least across the reported settings, and was fastest on average.
+This fork adds controls for long-running tasks without requiring a separate agent runtime.
 
 **Use it with a frontier model.** Freehand leaves the decisions to the model, so it pays off when the model can make
 them well: with weaker models, traditional harnesses still do better ([Results](#results)).
@@ -53,7 +57,38 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 - **[2026.12]** ⭐ Thank you to everyone who starred Freehand! See them all on the [stargazers page](https://microsoft.github.io/FreeHand/stargazers/).
 - **[2026.12]** 📄 Released the [Freehand paper](https://arxiv.org/abs/2612.02442) and open-sourced `freehand-ai` on [PyPI](https://pypi.org/project/freehand-ai/).
 
+## Run this fork
+
+From a checkout of `experiment/freehand-next` (not `main`), choose **one** of these ways to try it:
+
+```bash
+nix run . -- agent list    # Nix on Linux or Apple Silicon macOS
+uv run freehand agent list # or uv from the repository root
+```
+
+An empty list is normal before adding roles. For an isolated trial, set `FREEHAND_HOME` to a fresh private
+folder **before** starting Freehand. To use the CLI from other projects, run `nix profile install .` or
+`uv tool install --python 3.12 .` from this checkout. Rebuild or reinstall from the checkout to update the fork.
+
+- **[Goals](docs/usage.md#session-goals):** `/goal --steps 30 Verify the changes and run the tests` starts
+  an explicit objective. `/goal pause` stops work; `/goal resume` continues it. Budgets limit the lead only.
+- **[Managed jobs](docs/usage.md#managed-jobs-and-recovery):** the model can keep working while a command runs.
+  `/ps` shows jobs in this client; `/stop ID` stops one. Completion wakes the model without polling.
+- **[Named agents](docs/usage.md#named-agents):** `freehand agent list` shows Markdown roles. Check the
+  [headless result and invocation receipt](docs/usage.md#headless-runs) before relying on a worker's answer.
+- **[Retries](docs/config.md#retries-and-recovery) and [provider stops](docs/usage.md#provider-stops):**
+  `/usage` shows this session's [retry results](docs/usage.md#refusal-statistics). For all projects use
+  `freehand stats --refusals` or **Settings → Usage**. `freehand trace ID --stops` inspects a stop locally.
+
+The [Astra and Mistral profile](docs/astra.md) is optional. It installs four roles, replaces global instructions
+and changes model, tier, theme and compaction settings. Preview changes with `nix run .#install-config -- --dry-run`,
+then run `nix run .#install-config` to install or update the configuration. See the
+[integration notes](docs/fork-maintenance.md) for the upstream baseline and changes intentionally left out.
+
 ## Install
+
+The release instructions here install **Microsoft FreeHand**, not this fork. For the fork, use the
+[checkout instructions above](#run-this-fork).
 
 Supported platforms: **macOS, Linux and Windows (Preview)** (also Linux under WSL2). Desktop builds target
 macOS (Apple Silicon and Intel), Linux (x64) and Windows (x64); see [desktop/README.md](desktop/README.md) for details.
@@ -157,7 +192,7 @@ For weaker models these presets are a crutch; for frontier models they become a 
        alt="Mainstream harnesses (Codex, Claude Code, Gemini CLI, DeepSeek Harness, OpenCode, Pi) give the model detailed instructions, 20+ preset tools, runtime reminders and auto-compaction at a fixed threshold. Freehand gives it a runtime description of about 200 words and one bash tool with model-set timeouts, and the model prunes its own history.">
 </p>
 
-| Decision | Typical harness | Freehand |
+| Decision | Typical harness | Freehand in the upstream evaluation |
 |---|---|---|
 | How to approach the task (strategy) | rules, workflows and reminders in a long system prompt | a purely descriptive runtime prompt, with no rules |
 | What tools to use (execution) | dozens of pre-designed tools | one `bash` tool, from which the model builds what the task needs |
@@ -170,8 +205,9 @@ While it is off, a last-resort fallback summarizes only when the context would n
 a small model does not end its turn there.
 Its implementation is adapted from [pi](https://github.com/badlogic/pi-mono).
 
-Before the task begins the model sees about 0.35K tokens and one tool. After every turn it also sees its own meter:
-context size, tokens (with the cached share), cost and elapsed time.
+The single-tool description refers to the evaluation setup. Interactive sessions can also ask the person questions
+and give progress updates. An authorized goal adds goal tools. [Persistent](docs/config.md#persistent) uses the
+provider's clock. In this fork the usage meter is sent with requests, not stored in the editable transcript.
 
 The model-facing side stays this small on purpose. The human-facing side is complete: the desktop app (beta), a
 browser interface (`freehand web`) and a terminal interface, with streaming Markdown, interrupt, sessions and resume,
@@ -226,6 +262,7 @@ See [Benchmark runs](docs/benchmarks.md) for setup and configuration.
 |---|---|
 | OpenAI (default) | `freehand login`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key |
 | Anthropic | `freehand login anthropic`, then `freehand --provider anthropic` |
+| Mistral 5 Flash and Nano | [Set up a Mistral key and choose a model](docs/usage.md#mistral-5-flash-and-nano) |
 | GitHub Copilot (experimental) | [Install the optional SDK](docs/copilot.md), then `freehand login copilot` |
 | Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |
 | Azure OpenAI, Claude in Microsoft Foundry | `freehand login azure` or `freehand login azure-claude`, with an API key, the resource and the deployment |
@@ -242,10 +279,8 @@ boundary around Freehand, and inside it every decision is the model's.
 
 - Commands run as you, with your files, network, credentials and environment variables.
 - For code you do not trust, use a container or VM: [docs/container.md](docs/container.md).
-- Repository content is untrusted input. `AGENTS.md` and project skills load only in folders you have trusted.
-- No telemetry. Freehand talks only to the model service and MCP servers you configure (in the web and desktop
-  interfaces, public web links in replies also load site favicons from Google's favicon service; see
-  [docs/security.md](docs/security.md)).
+- Project instructions, skills and named roles load only in trusted folders. A role is not a sandbox.
+- Freehand sends no telemetry. See [the security model](docs/security.md) for network requests and local records.
 
 The full model, including undo, local files and the browser interface, is in [docs/security.md](docs/security.md). To
 report a vulnerability, see [SECURITY.md](SECURITY.md).
@@ -253,10 +288,10 @@ report a vulnerability, see [SECURITY.md](SECURITY.md).
 ## Development
 
 ```bash
-git clone https://github.com/microsoft/FreeHand.git && cd FreeHand
+# From this checkout
 uv sync --extra dev
-uv run pyflakes src tests
-uv run pytest -q
+uv run pyflakes src tests .github/scripts
+uv run --no-sync python .github/scripts/ci.py parallel --shards 3 -- uv run --no-sync pytest -q --suite=core
 ```
 
 The code layout and the rules for a change are in [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).

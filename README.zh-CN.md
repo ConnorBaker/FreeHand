@@ -18,6 +18,8 @@
 
 # Freehand
 
+> 已发布的安装包是 Microsoft 版本。[如何运行此分支](README.md#run-this-fork)。
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand 属于 AgentOpt 系列**，覆盖智能体系统的各个部分：[SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**。详见 [AgentOpt 系列主页](https://microsoft.github.io/SkillOpt/agentopt/)。
 <!-- agentopt-series-line:end -->

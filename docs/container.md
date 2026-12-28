@@ -13,6 +13,8 @@ the model writes into the folder is there when you open it on your machine (revi
 
 ## The image
 
+The example installs **upstream** by default. For this fork, use a published Git URL pinned to the fork
+revision with `--build-arg FREEHAND_SPEC=...` or use a local checkout as described below.
 Save this as `Dockerfile` in an empty folder:
 
 ```dockerfile
@@ -39,6 +41,16 @@ the model does not have to install it on every run.
 ```bash
 docker build -t freehand .
 ```
+
+To build an unpublished local commit, replace the `ARG FREEHAND_SPEC` and `RUN pip install` lines with:
+
+```dockerfile
+COPY . /src
+RUN pip install --no-cache-dir /src
+```
+
+From the fork's root, extract `git archive HEAD` into an empty directory. Place the modified Dockerfile
+there and run `docker build -t freehand .` there. This keeps untracked files out of the build context.
 
 ## Signing in
 

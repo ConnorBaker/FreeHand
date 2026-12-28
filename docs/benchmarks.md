@@ -80,7 +80,8 @@ Set `TASK_DIR` to the Harbor task directory and `API_BASE` to the proxy URL as a
 authentication, leave `OPENAI_API_KEY` unset inside the task container.
 
 ```bash
-pip install git+https://github.com/microsoft/FreeHand harbor
+# From the checkout being evaluated. Installing microsoft/FreeHand would benchmark upstream instead.
+pip install . harbor
 harbor run -p "$TASK_DIR" -a freehand.integrations.harbor:FreehandAgent -m gpt-6-astra \
   --ak reasoning_effort=high --ak api_base="$API_BASE"
 ```

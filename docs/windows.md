@@ -6,6 +6,9 @@ behaves exactly like Linux; this page is about the native version.
 Native Windows needs Freehand 0.2.0 or later. Install the [desktop app](#desktop-installation-x64), or the
 [CLI and web interface](#cli-and-web-installation) from PyPI. You do not need to install both.
 
+The downloads above are upstream builds. For this fork, run `.\install.ps1` in a checkout of
+`experiment/freehand-next` for the CLI and web, or [build the desktop app](#build-the-desktop-app) there.
+
 ## What you need
 
 - [Git for Windows](https://git-scm.com/download/win) (`winget install --id Git.Git -e`). Freehand runs commands
@@ -113,6 +116,6 @@ To install from a checkout instead, run `.\install.ps1` in its root.
 
 ## Stopping a command
 
-A command and everything it started are ended together when you stop a turn or when the command's time runs out,
-as on macOS and Linux. A program the model deliberately left running in the background (`nohup ... &`) keeps
-running after the session ends.
+Stopping a foreground command or reaching its timeout requests cleanup of its process tree.
+Outside an active goal, terminal Esc preserves [managed jobs](usage.md#managed-jobs-and-recovery);
+use `/ps` and `/stop ID` to stop one. Detached programs are not managed jobs.

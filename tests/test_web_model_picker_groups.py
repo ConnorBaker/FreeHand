@@ -7,6 +7,7 @@ import threading
 import time
 
 from freehand import ui
+import test_astra_profile as profile
 import test_connections as connections
 import test_web_e2e as e2e
 import test_web_model_picker as mp
@@ -15,6 +16,7 @@ from test_web_layout import click_control, press_enter
 from test_web_workbench import start
 
 client = wb.client
+install = profile.install
 chrome_page = e2e.chrome_page
 CLAUDE, DEEPSEEK = mp.CLAUDE, mp.DEEPSEEK
 A_BASE, B_BASE = "https://a.example/v1", "https://b.example/v1"
@@ -903,4 +905,31 @@ def test_a_conversation_moves_to_another_connections_model(client, chrome_page, 
     assert mp.picker(page) == [*DEEPSEEK, "shared"]              # the conversation's own list is B's now
     page.wait_for(f"Boolean({SWITCH})")
     assert page.eval(f"{CURRENT}.title") == DEEPSEEK[1]
+    clean(page)
+
+
+def test_astra_profile_offers_mistral_without_replacing_the_open_session(client, chrome_page, monkeypatch, install):
+    from test_astra_profile import FLASH, MODEL, NANO
+    from freehand import session
+
+    install()
+    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [MODEL])
+    page = chrome_page
+    sid = wb.create(client)
+    start(page, client, sid)
+    new_page(page)
+    assert mp.picker(page) == [MODEL]
+    page.wait_for(f"Boolean({SWITCH})")
+    browse(page, "mistral")
+    page.wait_for(f"{ROWS}.length === 2")
+    assert page.eval(ROWS) == [FLASH, NANO]
+    assert session.read_settings()["active_connection"] == "current"
+    page.eval(f"{option('mistral', NANO)}.click()")
+    page.wait_for(f"pickerConnection() === 'mistral' && modelNow() === {NANO!r}")
+    assert page.eval("effortNow()") == "max"
+    choose_group(page, "current", MODEL)
+    assert page.eval("effortNow()") == "max"
+    assert session.read_settings()["active_connection"] == "current"
+    original = client.hub.controller(sid).agent
+    assert original.cfg["model"] == MODEL and original.meta["model_calls"] == 0
     clean(page)
