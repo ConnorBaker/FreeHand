@@ -184,13 +184,18 @@ def test_only_current_meter_is_sent_and_new_user_input_stays_last():
     provider = providers.Responses()
     meter = ("[harness] turn 4 | context 10 / 100,000 tokens | total in 1,000 (cached 40) out 35 | "
              "$1.00 | 0.5 min elapsed")
-    a = SimpleNamespace(cfg={}, request_note=meter, initial_meter=True)
     note = provider.note(meter)
     advice = provider.note("[harness] turn 4 | context 10 tokens | read the test results")
     quoted = provider.user([{"type": "input_text", "text": meter}])
     before = [provider.note(meter + "\n" + progress.REMINDER), advice, quoted]
+    a = SimpleNamespace(cfg={"model": "gpt-6.3-astra", "api_base": provider.api_base}, prompt="fixed", tools=[],
+                        items=before, meta={"session_id": "same"}, request_note=meter, initial_meter=True)
     assert progress.old_note(note) and not progress.old_note(quoted)
     assert progress.for_request(a, provider, before) == [advice, note, quoted]
+    for plan in (True, False):
+        body = provider.body(a, plan)
+        assert body["instructions"] == "" and body["input"] == [provider.note(a.prompt), advice, note, quoted]
+        assert ("include" in body) is not plan
     assert progress.REMINDER in str(before[0])
 
 
