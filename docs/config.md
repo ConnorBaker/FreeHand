@@ -415,6 +415,9 @@ only an overflow error triggers it), or when the service reports an overflow. A 
 otherwise end as *context full*; a model that keeps its own context short never reaches it. Small models with short
 windows are the case it is for.
 
+An HTTP 413 without a context or token-limit error means the request is too large in bytes. Freehand reports the
+error without summarizing or resending. Earlier images count toward the limit; try fewer or smaller attachments.
+
 Summaries are **lossy** and incur additional model usage, included in normal totals and marked as `compaction`
 in the model-call journal. Thinking blocks are excluded from summary input; each older tool result is limited
 to its first 2,000 characters. File paths and operations are retained through the summary, not inferred from
