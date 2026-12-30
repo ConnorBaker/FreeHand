@@ -481,8 +481,9 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   **Split** compares old/new side by side; **Wrap** wraps long lines. Files can fold independently, and live
   refresh keeps the reading position. Panels can be resized by dragging their separators (arrow keys also work).
   Beside a narrow window's conversation the diff takes the sidebar's place; a click beside it closes it.
-- **Going back.** Hover one of your messages: "back to here" rewinds the conversation, the files, or both, and
-  puts the message back in the input with its images (the terminal's Esc Esc), to change and send again.
+- **Going back.** Hover one of your messages: "back to here" rewinds the conversation by default, without
+  waiting for a file scan or adding a note to the model. You can also preview and restore the files. The
+  message goes back in the input with its images (the terminal's Esc Esc), to change and send again.
 - **The model's context.** "Look inside the model's context" in the session's menu (`…`, which also says how full
   the context is and what the session has cost) opens the transcript the model reads and edits, item by item with
   its share of the tokens. It is for looking; nothing there changes it.
@@ -653,6 +654,10 @@ A turn can capture up to 100 MiB of changed regular file contents across its sta
 The initial scan can count the whole folder, except unchanged files borrowed from a project's Git history.
 If the limit is exceeded or disk space is low, Freehand skips the file checkpoint rather than offering a partial
 undo. This does not limit files the agent can work on.
+
+When sessions overlap in one working folder, Freehand cannot tell which one made each edit. It refuses to
+undo ambiguous changes, even with force, and keeps that protection when the other session's checkpoints
+expire. Use separate worktrees for concurrent edits. Rewinding only the conversation does not restore files.
 
 Each session keeps up to 100 file checkpoints. After 30 days without a new file checkpoint or recorded turn end,
 its file history expires. Older file diffs and restores may no longer be available; your conversations and working

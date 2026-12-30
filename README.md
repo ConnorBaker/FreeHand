@@ -17,9 +17,9 @@
 
 # Freehand
 
-> **Experimental fork: `experiment/freehand-next`.** Based on Microsoft FreeHand `5052c5e`.
+> **Experimental fork: `experiment/freehand-next`.** Based on Microsoft FreeHand `80ebbba`.
 > [Run this fork](#run-this-fork) from the checkout. The PyPI package, published desktop installers and
-> benchmark results below are upstream's. Both builds report `0.2.0`; `freehand agent list` identifies the fork.
+> benchmark results below are upstream's. Both builds report `0.2.2`; `freehand agent list` identifies the fork.
 
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
@@ -81,7 +81,8 @@ folder **before** starting Freehand. To use the CLI from other projects, run `ni
   `freehand stats --refusals` or **Settings → Usage**. `freehand trace ID --stops` inspects a stop locally.
 
 The [Astra and Mistral profile](docs/astra.md) is optional. It installs four roles, replaces global instructions
-and changes model, tier, theme and compaction settings. Preview changes with `nix run .#install-config -- --dry-run`,
+and enables retries of unconfirmed WebSocket requests, which may incur duplicate charges. It also changes model,
+tier, theme and compaction settings. Preview changes with `nix run .#install-config -- --dry-run`,
 then run `nix run .#install-config` to install or update the configuration. See the
 [integration notes](docs/fork-maintenance.md) for the upstream baseline and changes intentionally left out.
 

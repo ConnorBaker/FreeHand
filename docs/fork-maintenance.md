@@ -1,12 +1,19 @@
 # Maintaining the execution fork
 
 Keep `main` a fast-forward-only mirror of [Microsoft FreeHand](https://github.com/microsoft/FreeHand).
-`experiment/freehand-next` is rebased onto `5052c5e`. `experiment/freehand-goals` at `38ef64e` is the reference
+`experiment/freehand-next` is rebased onto `80ebbba`. `experiment/freehand-goals` at `38ef64e` is the reference
 for the prior implementation, not a branch to merge. Compare future changes from the common ancestor with
 `git diff upstream/main...HEAD`. Keep local instructions and profiles opt-in.
 
-- Upstream owns the context UI, snapshots and file reversion, export and attachment numbering, session picker,
-  catalog, Persistent reasoning, and browser drafts. Integrate goal and job commands into those paths.
+- Keep upstream's context UI, bounded snapshots, export and attachment numbering, session picker, language
+  catalogs, Persistent reasoning and browser drafts. Integrate goal and job commands into those paths.
+- Keep progress updates, structured questions and next-question suggestions global. For unconfirmed WebSocket
+  sends, inherit only a missing session preference; never override an explicit opt-out or a spending cap.
+- Browser conversation-only rewind can proceed during a pending text checkpoint without adding a model note.
+  Serialize message records with late callbacks. Keep file restoration exclusive, and preserve overlap evidence
+  when a peer's file history rotates. Child workers must not open independent undo boundaries in the same folder.
+- An accepted context-exhausted response counts toward usage but must not dispatch partial calls. Preserve
+  steered input, concurrent edits, Persistent deadlines and operation receipts through compaction or restart.
 - Preserve structured headless errors and `--fork -p`. Keep attribution, verified process exits, and invocation
   usage separate from session totals. A fork must not duplicate a goal or inherit the source's parent. A new
   headless fork belongs to its caller; subtract copied usage from worker totals, not from the session cost cap.
@@ -40,21 +47,17 @@ are not resumable here.
 These contributor patches were adapted in the original fork. The last column identifies the original local
 integration, not commits to apply again. Keep the source revisions pinned even when a contributor rebases.
 
-### Upstream status at `5052c5e` (2026-12-27)
+### Upstream status at `80ebbba` (2026-12-30)
 
-Of the 24 PRs below, 19 were open (including drafts [#687][pr687] and [#748][pr748]). None of the 29 commits
-since the previous base `6812004` merged a listed PR.
+Of the 24 PRs below, 16 were open (including drafts [#687][pr687] and [#748][pr748]). The 90 upstream commits
+since `5052c5e` include the Astra instruction prefix, question guidance and HTTP 413 distinction. Use upstream's
+implementations with the fork's ChatGPT reasoning and provider-specific overflow handling, not the old backports.
 
-- **Merged before the previous base:** [#901][pr901] (`8692b99`), [#957][pr957] (`c692cea`),
-  [#966][pr966] (`5bd17b2`) and [#975][pr975] (`217ec77`).
-- **Closed without merging:** [#906][pr906]. Upstream addressed the rejected-continuation problem in
-  [#1041](https://github.com/microsoft/FreeHand/pull/1041) (`330a7ef`), also before the previous base.
-- **Open with newer heads:** [#639][pr639] (`4261ab0`) has the same `runtime/transcript.py` as this fork.
-  [#607][pr607] (`b9285a8`) includes Windows test adjustments. [#773][pr773] (`2afe10c`) limits `--agent`
-  to new headless sessions as we do, but drops the agent list from the initial context; we retain it.
-  [#894][pr894] (`2e5b4af`) synced main; we still use only the per-invocation counters from that patch.
-  [#269][pr269] (`d7a50c7`) requires an explicit Persistent opt-in for `check`, unlike our selected-effort path.
-  These head revisions are comparisons, not new patches applied by the rebase.
+- **Merged:** [#901][pr901] (`8692b99`), [#957][pr957] (`c692cea`), [#966][pr966] (`5bd17b2`) and
+  [#975][pr975] (`217ec77`).
+- **Closed without merging:** [#604][pr604], [#906][pr906], [#773][pr773] and [#894][pr894]. We retain named
+  headless agents and per-invocation usage. See [#700](https://github.com/microsoft/FreeHand/issues/700) and
+  [#893](https://github.com/microsoft/FreeHand/issues/893).
 
 ### Original sources
 
