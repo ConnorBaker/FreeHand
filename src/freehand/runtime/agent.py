@@ -1111,6 +1111,19 @@ class Agent:
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
         self.cfg = cfg
+        self._websocket_retry_setting(data)
+
+    def _websocket_retry_setting(self, saved: dict[str, Any]) -> None:
+        # Pre-option sessions must not need a migration. Only the owning Freehand home can opt them in;
+        # standalone runtimes must not pick up spending preferences from the machine running them.
+        key = "retry_unconfirmed_websocket"
+        if key in saved:
+            self.cfg[key] = saved[key] is True
+        elif self.h.parent.name == "sessions" and self.h.parent == _auth.home() / "sessions":
+            self.cfg[key] = False
+            with contextlib.suppress(OSError, ValueError, RecursionError):
+                settings = read_json(self.h.parent.parent / "config.json", {})
+                self.cfg[key] = isinstance(settings, dict) and settings.get(key) is True
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -1507,7 +1520,7 @@ class Agent:
 
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
-        self.session_config()
+        self._websocket_retry_setting(self.session_config())
         disk = read_json(self.state_dir / "meta.json", {})
         if (self.recovery.path.exists() or self.provider.open_calls(self.items) or not isinstance(disk, dict)
                 or disk.get("conversation_stop") != self.meta.get("conversation_stop")
@@ -2048,6 +2061,10 @@ class Agent:
     def _outcome(self, ok: bool, *, failure: BaseException | None = None, **fields: Any) -> None:
         if self._req is None:
             return
+        if isinstance(failure, _providers.WebSocketUnconfirmed):
+            fields.update(ws_phase=failure.phase, ws_error_type=failure.cause_type)
+            if failure.close_code is not None:
+                fields["ws_close_code"] = failure.close_code
         try:
             self.trace.response(self._req, ok, **fields)
         except OSError:

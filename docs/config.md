@@ -267,8 +267,8 @@ When a remote connection cannot be established, the default is to keep the turn 
 wait 5, 10, 20, 40, then 60 seconds between new batches. Stop interrupts the wait immediately. Set
 `unbounded_connection_retries` to `false` for bounded unattended runs. A refused local endpoint stops after
 at most three attempts so the missing server can be fixed. A configured `retry_budget_s` is an additional
-cap on accumulated backoff **per model call**, not a wall-clock deadline for the run. Existing sessions keep
-their saved configuration; changing defaults in Settings applies to new conversations.
+cap on accumulated backoff **per model call**, not a wall-clock deadline for the run. Retry counts and wait
+budgets stay with the session; changing their defaults affects new conversations.
 
 Interactive Responses calls can reuse a clean WebSocket. Failure before sending can fall back to HTTP.
 If the connection drops after sending starts but before the service confirms the request, Freehand marks
@@ -277,6 +277,14 @@ instead, keeping background jobs running. **The service may charge for both atte
 `max_cost_usd` set still stops because Freehand cannot enforce the cap when spending is unknown.
 These retries share `stream_max_retries` and `retry_budget_s` with interrupted streams. The last allowed
 retry uses HTTP; changing transport does not renew the budget.
+
+A session's own `retry_unconfirmed_websocket` value wins, including `false`. If the key is missing, managed
+sessions read it from the owning Freehand home's `config.json` at open and between turns, without rewriting
+saved settings. Only the JSON boolean `true` opts in. If neither file sets the key, retries remain off for
+unconfirmed sends. Restart old clients to load the updated runtime. The failed response in the call trace
+records `ws_phase` (`send` or `receive`), `ws_error_type` and, when available, the numeric `ws_close_code`,
+not the peer's free-form close reason.
+
 The browser, desktop and terminal show retry counts, waits and diagnostics. Reconnecting the browser restores
 the live retry state. A new attempt removes failed streamed blocks but keeps completed tool results.
 [Refusal statistics](usage.md#refusal-statistics) distinguish retries that started from scheduled waits.

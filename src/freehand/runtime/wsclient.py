@@ -34,6 +34,10 @@ class HandshakeError(Exception):
 class Closed(Exception):
     """The connection ended (a close frame, or the socket went away)."""
 
+    def __init__(self, message: str, *, close_code: int | None = None) -> None:
+        super().__init__(message)
+        self.close_code = close_code
+
 
 def _proxy_for(scheme: str, host: str) -> str | None:
     """Return an HTTP(S) proxy URL for *host* when configured and not bypassed by NO_PROXY."""
@@ -207,8 +211,10 @@ class WebSocket:
             if op == 0xA:
                 continue
             if op == 0x8:
-                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 0
-                raise Closed(f"closed by the server ({code}) {payload[2:].decode('utf-8', 'replace')}".strip())
+                # A peer can put arbitrary request data in the free-form reason. Keep only its numeric code.
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
+                message = "closed by the server" + (f" ({code})" if code is not None else "")
+                raise Closed(message, close_code=code)
             if op in (0x1, 0x2):
                 opcode = op
             message += payload

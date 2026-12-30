@@ -3,7 +3,7 @@ a list of output items, or {"output": [...], "hold": True, "continue": [...]} fo
 seconds) for a `response.steer`, accepts it, ends, and is continued in a new response with the "continue" output (or
 not continued when "continue" is None, as the service does after a tool call; "accept": False leaves the steer
 unanswered). {"error": code} answers with an `error` event, {"drop": True} hangs up on the request unanswered,
-{"stall": True} sends only pings.
+{"stall": True} sends only pings. A drop may include a close frame.
 Connections stay open across requests, as the service keeps them; drop() hangs up on every one."""
 from __future__ import annotations
 
@@ -118,6 +118,10 @@ class FakeResponsesWS:
                     spec = entry if isinstance(entry, dict) else {"output": entry}
                     if spec.get("drop"):
                         srv.dropped.append(msg)
+                        if spec.get("close_code"):
+                            data = struct.pack("!H", spec["close_code"]) + b"private close detail"
+                            self.wfile.write(bytes([0x88, len(data)]) + data)
+                            self.wfile.flush()
                         self.connection.shutdown(socket.SHUT_RDWR)
                         return
                     srv.creates.append(msg)

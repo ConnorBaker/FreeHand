@@ -208,6 +208,8 @@ def test_no_replay_after_a_transmitted_create_loses_its_reply(tmp_path, monkeypa
         records = list(map(json.loads, agent.trace.requests.read_text().splitlines()))
         failed, = [r for r in records if r.get("kind") == "response" and not r["ok"]]
         assert failed["n"] == 2 and failed["error_type"] == "WebSocketUnconfirmed"
+        assert failed["ws_phase"] == "receive" and failed["ws_error_type"] in ("Closed", "ConnectionResetError")
+        assert not failed["error"] and "ws_close_code" not in failed
         assert agent.submit("different question") == ("replied", "Next.")
         assert agent.run_cost_known and not agent.meta["cost_known"]
     finally:
@@ -217,7 +219,7 @@ def test_no_replay_after_a_transmitted_create_loses_its_reply(tmp_path, monkeypa
 def test_an_unconfirmed_send_blocks_capped_spending_even_if_the_meta_save_failed(tmp_path, monkeypatch):
     srv = FakeResponsesWS([[say("One.")], {"drop": True}])
     try:
-        mod, agent = ws_agent(tmp_path, srv.url, max_cost_usd=10)
+        mod, agent = ws_agent(tmp_path, srv.url, max_cost_usd=10, retry_unconfirmed_websocket=True)
         agent.submit("one")
         monkeypatch.setattr(agent, "save_meta", lambda: None)
         assert agent.submit("two")[0] == "error"
@@ -292,6 +294,9 @@ def test_a_failed_send_does_not_redial_or_fall_back_to_https(tmp_path, monkeypat
         agent.provider._idle[0].sock.shutdown(socket.SHUT_WR)
         assert agent.submit("two")[0] == "error"
         assert agent.provider._idle is None
+        records = map(json.loads, agent.trace.requests.read_text().splitlines())
+        failed, = [r for r in records if r.get("kind") == "response" and not r["ok"]]
+        assert failed["ws_phase"] == "send" and failed["ws_error_type"] and not failed["error"]
     finally:
         srv.close()
     assert srv.handshakes == 1 and len(srv.creates) == 1 and not srv.http

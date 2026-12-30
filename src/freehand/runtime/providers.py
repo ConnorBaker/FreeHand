@@ -197,7 +197,15 @@ def refusal_details(resp: dict[str, Any]) -> Any:
 
 
 class WebSocketUnconfirmed(Exception):
-    """Sending response.create began but no reply confirmed the outcome. Not safe to replay."""
+    """Sending response.create began but no reply confirmed the outcome. Replay may be billed twice."""
+
+    def __init__(self, phase: str, cause: Exception) -> None:
+        # Never include str(cause): a peer-supplied reason or bad JSON can contain private data.
+        super().__init__()
+        self.phase = phase
+        self.cause_type = type(cause).__name__
+        code = getattr(cause, "close_code", None)
+        self.close_code = code if type(code) is int and 0 <= code <= 65535 else None
 
 
 class StreamInterrupted(Exception):
@@ -642,7 +650,7 @@ class Responses:
             except (ws.Closed, OSError) as exc:
                 agent._check_cancel()
                 if agent._response_started:
-                    raise WebSocketUnconfirmed() from None
+                    raise WebSocketUnconfirmed("send", exc) from None
                 # A proxy may block the upgrade before a response.create can be sent.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
         self.close()                                          # a kept WebSocket has no use over HTTP
@@ -746,7 +754,7 @@ class Responses:
                         d = ws.recv_json()
                     except (ws_mod.Closed, OSError, ValueError) as exc:
                         if not state["current"]:
-                            raise WebSocketUnconfirmed() from None
+                            raise WebSocketUnconfirmed("receive", exc) from None
                         if watch.fired:
                             raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None

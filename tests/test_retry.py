@@ -257,15 +257,19 @@ def test_failed_reasoning_does_not_return_after_reloading_history(runner):
     assert [r["text"] for r in records if r["kind"] == "reasoning"] == ["accepted thought"]
 
 
-def test_retry_settings_validate_and_apply_to_new_sessions_only(tmp_path):
+def test_retry_settings_preserve_snapshots_and_inherit_missing_websocket_policy(tmp_path):
+    from fake_ws import FakeResponsesWS
+    from fakes import say
     from freehand import session
     from test_server import Client
 
     client = Client(tmp_path / "project")
     values = {"request_max_retries": 0, "stream_max_retries": 2, "unbounded_connection_retries": False,
               "stream_idle_timeout_ms": 60000, "retry_budget_s": None}
+    srv = FakeResponsesWS([{"drop": True, "close_code": 1012}, [say("Recovered.")]])
     try:
-        existing = session.create(client.hub.cwd, interactive=True)
+        existing = session.create(client.hub.cwd, interactive=True, overrides={
+            "provider": "openai-responses", "auth": "none", "api_base": srv.url, "mid_turn_steering": True})
         before = (existing / "config.json").read_bytes()
         assert client.request("/api/workbench/advanced", {"values": values})[0] == 200
         new = session.create(client.hub.cwd, interactive=True)
@@ -284,7 +288,35 @@ def test_retry_settings_validate_and_apply_to_new_sessions_only(tmp_path):
                            ("unbounded_connection_retries", "false")]:
             assert client.request("/api/workbench/advanced", {"values": {key: value}})[0] == 400
         assert {k: session.read_settings().get(k) for k in values} == values
+
+        # A managed session created before the option existed inherits it, not the other retry settings.
+        key = "retry_unconfirmed_websocket"
+        a = session.Agent(existing)
+        a.start()
+        assert not a.cfg[key]
+        session.save_setting(key, True)
+        a.steerable = True
+        a._sleep = lambda seconds: None
+        assert a.submit("hello") == ("replied", "Recovered.")
+        a.close_transport()
+        assert a.cfg[key] is True and a.cfg["stream_max_retries"] == 5
+        assert srv.handshakes == 2 and srv.creates[0]["input"] == srv.dropped[0]["input"] and not srv.http
+        assert not a.meta["cost_known"]
+        trace = a.trace.requests.read_text(encoding="utf-8")
+        failed, = [r for r in map(json.loads, trace.splitlines()) if r.get("error_type") == "WebSocketUnconfirmed"]
+        assert (failed["ws_phase"], failed["ws_error_type"], failed["ws_close_code"]) == ("receive", "Closed", 1012)
+        assert "private close detail" not in trace
+        assert (existing / "config.json").read_bytes() == before
+        for explicit in (False, True):
+            h = session.create(client.hub.cwd, interactive=True, overrides={key: explicit})
+            session.save_setting(key, not explicit)
+            saved = session.Agent(h)
+            saved.start()
+            assert saved.cfg[key] is explicit
+        a.start()
+        assert not a.cfg[key] and (existing / "config.json").read_bytes() == before
     finally:
+        srv.close()
         client.close()
 
 
