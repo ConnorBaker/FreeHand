@@ -136,6 +136,8 @@ class CheckpointGate:
         self.deadline: float | None = None
         self.expired = False
         self.recorded = False
+        self.commit: str | None = None
+        self._text_only = False
 
     def wait(self, timeout: float) -> bool:
         # The agent polls so Stop still works. Parallel calls and repeated polls share one deadline.
@@ -154,10 +156,21 @@ class CheckpointGate:
                 self.finish(None)
         return True
 
+    def finish_text(self) -> None:
+        # The reply and the file scan can finish in either order. Only the last one closes the boundary.
+        with self.lock:
+            self._text_only = True
+            commit = self.commit
+        if commit:
+            self.snapshots.finish(commit, commit)
+
     def finish(self, commit: str | None) -> None:
         self.recorded = True
+        self.commit = commit
         try:
             self.then(commit)
+            if commit and self._text_only:
+                self.snapshots.finish(commit, commit)
         finally:
             if self.expired:  # A timed-out command must not wait for the worker to unwind.
                 self.done.set()

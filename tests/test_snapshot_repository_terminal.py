@@ -31,3 +31,11 @@ def test_terminal_reports_the_protected_repository_without_exiting(project, monk
     assert contents(c.cwd) == before and app.snaps.entries() == entries
     assert app.agent.items == transcript and app.messages() == messages and app.agent.notes == notes
     assert app.agent.meta["model_calls"] == 0
+    if action == "undo":
+        unfinished = app.snaps.checkpoint("interrupted")
+        peer = c.cwd / "from-other-session.txt"
+        peer.write_text("not mine")
+        monkeypatch.setattr(app, "select", lambda *args, **kwargs: 1)
+        app.undo()
+        assert "no recorded turn end" in " ".join(output.getvalue().split())
+        assert peer.read_text() == "not mine" and app.snaps.has_checkpoint(unfinished)

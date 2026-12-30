@@ -1016,46 +1016,25 @@ class Controller:
         asked = text if isinstance(text, str) else "Try again"
         at, sent = len(self.agent.items), time.time()
         tools_before = self.agent.meta["tool_calls"]
-        entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}
-        slot: int | None = None
-        snap: dict[str, str | None] = {}
+        gate = None
 
-        def record(commit: str | None) -> None:
-            with self.lock, session.message_index(self.dir):
-                snap["commit"] = commit
-                # A retry has its own file boundary for offline edits, but no new rewindable message.
-                if slot is None:
-                    if not resuming:
-                        self.save_messages(self.messages() + [{**entry, "commit": commit}])
-                    return
-                # The reply finished first. Only fill in its own placeholder, never a later message's.
-                if commit and not resuming:
-                    records = self.messages()
-                    if slot < len(records) and records[slot] == entry:
-                        records[slot]["commit"] = commit
-                        self.save_messages(records)
-            if commit:
-                self.snaps.finish(commit, commit)
+        def start(before: int) -> None:
+            nonlocal gate, tools_before
+            tools_before = self.agent.meta["tool_calls"]
+            # A retry has its own file boundary but no new rewindable message.
+            record = (lambda commit: None) if resuming else session.reserve_message(self.dir, asked, before, sent)
+            gate = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record, after=self._last_snap)
+            self._last_snap = gate.done
+            self.agent.tools_gate = gate
 
-        def finish_text() -> None:
-            # Whichever finishes last closes the checkpoint. No command ran, so later edits are never this turn's.
-            nonlocal slot
-            with self.lock, session.message_index(self.dir):
-                if "commit" not in snap:
-                    # Session ordering and rewind need this message as soon as the reply goes idle.
-                    records = self.messages()
-                    slot = len(records)
-                    if not resuming:
-                        self.save_messages(records + [entry])
-                commit = snap.get("commit")
-            if commit:
-                self.snaps.finish(commit, commit)
+        def finish_snapshot() -> None:
+            if gate is None:
+                return
+            if self.agent.meta["tool_calls"] > tools_before and gate.done.is_set():
+                self.report_changes(gate.commit)
+            else:
+                gate.finish_text()
 
-        # Consecutive replies may finish before their checkpoints. Keep the records in message order without
-        # delaying the next model call; commands still wait for their own checkpoint.
-        gate = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record, after=self._last_snap)
-        ready = self._last_snap = gate.done
-        self.agent.tools_gate = gate
         parts = []
         for _, data in images:
             export.store_image(self.dir, data)
@@ -1080,21 +1059,16 @@ class Controller:
             self._submission_after = self.agent.meta["turn"]
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
-                                                on_cancel=stopped, **({"goal": goal} if goal else {}))
+                                                on_cancel=stopped, on_start=start, **({"goal": goal} if goal else {}))
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
-            # Never block stop on an unfinished initial snapshot, and skip diffing when no tool ran in this turn.
-            if ready.is_set() and self.agent.meta["tool_calls"] > tools_before:
-                self.report_changes(snap.get("commit"))
-            else:
-                finish_text()
+            finish_snapshot()
             paused = goal and self.agent.read_goal().get("status") == "paused"
             summary = "Goal paused · /goal resume to continue" if paused else ""
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": summary,
                                        "kept": kept}
             return False
         except SessionBusy:
-            ready.wait()
             # taken by another process just now: the message was not sent, and goes back to the input
             self.elsewhere = True
             unsent = [] if resuming else [asked]
@@ -1103,24 +1077,19 @@ class Controller:
                                   "your message was not sent."})
             return False
         except Exception as exc:  # noqa: BLE001
-            ready.wait()
-            self.report_changes(snap.get("commit"))
+            finish_snapshot()
             self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
             return False
         finally:
             self.agent.tools_gate = None
             self.questions.finish_turn(status in ("replied", "done"))
-        if self.agent.meta["tool_calls"] > tools_before:
-            ready.wait()
-            self.report_changes(snap.get("commit"))
-        else:
-            finish_text()
+        finish_snapshot()
         if status == "stopped_refusal":
             self.fresh = not self.agent.items
         elapsed_s = round(time.time() - t0, 1)
         self.emit({"type": "turn_end", "status": status, "turn": self.agent.meta["turn"],
                    "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s, "snapshot_warning": self.snaps.disabled if gate.expired else None})
+                   "elapsed_s": elapsed_s, "snapshot_warning": self.snaps.disabled if gate and gate.expired else None})
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if (status in ("replied", "done") and not self.stopping and not self.closed

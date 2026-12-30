@@ -1379,6 +1379,26 @@ def message_index(d: Path) -> contextlib.AbstractContextManager[None]:
     return _file_lock(d, "messages.lock", blocking=True)
 
 
+def reserve_message(d: Path, text: str, at: int, sent: float) -> Callable[[str | None], None]:
+    """Called under session ownership. A delayed checkpoint may fill its own slot but never append one."""
+    path = d / "messages.json"
+    entry = {"items": at, "commit": None, "text": text[:4000], "time": sent}
+    with message_index(d):
+        records = read_json(path, [])
+        slot = len(records)
+        _atomic_write_json(path, [*records, entry])
+
+    def record(commit: str | None) -> None:
+        if not commit:
+            return
+        with message_index(d):
+            records = read_json(path, [])
+            if slot < len(records) and records[slot] == entry:
+                records[slot]["commit"] = commit
+                _atomic_write_json(path, records)
+    return record
+
+
 @contextlib.contextmanager
 def rewinding(agent: Agent, conversation: bool, *, pending_text: bool = False) -> Iterator[None]:
     """Hold ownership through file restoration, history and message indexes. Standalone runtime directories

@@ -2460,15 +2460,18 @@ class Interactive:
         session.apply_conversation_settings(self.agent)
         asked, at, sent = text, len(self.agent.items), time.time()
 
-        def record(commit: str | None) -> None:
-            with self.snap_lock, session.message_index(self.dir):
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        gate = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                           after=self._last_snap)
-        ready = self._last_snap = gate.done
-        self.agent.tools_gate = gate
+        gate = None
+        tools_before = self.agent.meta["tool_calls"]
+
+        def start(before: int) -> None:
+            nonlocal gate, tools_before
+            tools_before = self.agent.meta["tool_calls"]
+            record = session.reserve_message(self.dir, asked, before, sent)
+            label = tui.fit((asked.strip().splitlines() or [""])[0], 80)
+            gate = self.snaps.checkpoint_async(label, record, after=self._last_snap)
+            self._last_snap = gate.done
+            self.agent.tools_gate = gate
+
         parts = []
         for _, data in images or []:
             export.store_image(self.dir, data)
@@ -2485,34 +2488,36 @@ class Interactive:
         status = ""
         try:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False,
-                                                on_cancel=stopped, goal=goal)
+                                                on_cancel=stopped, goal=goal, on_start=start)
         except (Cancelled, KeyboardInterrupt):
-            self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted(goal=bool(goal) and self.agent.read_goal().get("status") == "paused")
             self.return_pending()
             return False
         except (SessionBusy, SessionChanged) as exc:
-            ready.wait()
-            self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
         except Exception as exc:  # noqa: BLE001
-            ready.wait()
-            self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
             return False
         finally:
+            self.agent.tools_gate = None
             self.questions.finish_turn(status in ("replied", "done"))
-        ready.wait()
-        self.agent.tools_gate = None
-        self.finish_snapshot()
-        if self.snaps.disabled and (gate.expired or not self.snap_warned):
+            if gate is not None:
+                if not status and not gate.done.is_set():
+                    gate.finish_text()  # No command passed the gate. Do not block Stop on the file scan.
+                else:
+                    gate.done.wait()
+                    if self.agent.meta["tool_calls"] > tools_before:
+                        _finish_snapshot(self.snaps, gate.commit)
+                    else:
+                        gate.finish_text()
+        if self.snaps.disabled and (not self.snap_warned or (gate and gate.expired)):
             self.renderer.notice(self.snaps.disabled, "warn")
             self.snap_warned = True
         self.wait_stage()                                 # a context edit just before the end plays out first
@@ -2732,15 +2737,6 @@ class Interactive:
         if self.agent.items:
             self.replay(resumed=False, every=every)
 
-    def finish_snapshot(self) -> None:
-        """The turn's end, as the browser records it: undo and rewind then take back only the turn's own edits."""
-        entries = [] if self.snaps.disabled else self.snaps.entries()
-        if entries and not entries[-1].get("end"):
-            try:
-                self.snaps.finish(entries[-1]["commit"], self.snaps.diff(entries[-1]["commit"], max_chars=0)["to"])
-            except SnapshotError:
-                pass
-
     def overwrite_ok(self, exc: SnapshotConflict) -> bool:
         self.say(str(exc), "warn")
         # No first: Enter by habit must not overwrite the person's own work
@@ -2804,11 +2800,11 @@ class Interactive:
             return
         try:
             try:
-                _, done = self.snaps.undo() or (None, [])
+                _, done = self.snaps.undo(require_end=True) or (None, [])
             except SnapshotConflict as exc:
                 if not self.overwrite_ok(exc):
                     return
-                _, done = self.snaps.undo(force=True) or (None, [])
+                _, done = self.snaps.undo(require_end=True, force=True) or (None, [])
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
@@ -4073,7 +4069,7 @@ def _headless_message(session_dir: Path, text: str, at: int, commit: str | None,
     session._atomic_write_json(session_dir / "messages.json", records)
 
 
-def _headless_finish(snaps: Snapshots, commit: str | None) -> None:
+def _finish_snapshot(snaps: Snapshots, commit: str | None) -> None:
     if not commit:
         return
     try:
@@ -4187,7 +4183,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 _headless_message(session_dir, text, at, commit, time.time())
             yield
         finally:
-            _headless_finish(snaps, commit)
+            _finish_snapshot(snaps, commit)
 
     # Workers share their caller's working tree. Do not open an overlapping undo boundary for each child.
     if not invocation or not invocation.record.get("parent_session"):

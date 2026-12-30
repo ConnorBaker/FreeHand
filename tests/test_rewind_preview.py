@@ -230,10 +230,16 @@ def test_rewind_only_captures_owned_paths_and_rechecks_conflicts(project, monkey
 def test_late_checkpoint_does_not_reinstate_a_withdrawn_message(project, monkeypatch):
     from fakes import FakeResponses, say
 
-    server = FakeResponses([[say('First answer')], [say('Second answer')], [say('New answer')]])
+    import io
+    from rich.console import Console
+    from freehand import ui
+
+    server = FakeResponses([[say('First answer')], [say('Second answer')], [say('Terminal')], [say('New answer')]])
     session.save_setting('api_base', server.url)
     c = conversation(project)
     release = threading.Event()
+    release_terminal, submitted = threading.Event(), threading.Event()
+    thread = None
     checkpoint = c.snaps.checkpoint
     monkeypatch.setattr(c.snaps, 'checkpoint', lambda label: release.wait(15) and checkpoint(label))
     try:
@@ -241,10 +247,29 @@ def test_late_checkpoint_does_not_reinstate_a_withdrawn_message(project, monkeyp
             c.send(text)
             c.worker.join(5)
             assert not c.busy and not c._last_snap.is_set()
+        # A second client can finish a turn while the browser is still waiting for the first scan.
+        # Its late callback must not append a record after both messages have been withdrawn.
+        terminal = ui.Interactive(c.dir, c.cwd, console=Console(file=io.StringIO()))
+        scan, submit = terminal.snaps.checkpoint, terminal.agent.submit
+
+        def submit_then_signal(*args, **kwargs):
+            result = submit(*args, **kwargs)
+            submitted.set()
+            return result
+
+        monkeypatch.setattr(terminal.snaps, 'checkpoint', lambda label: release_terminal.wait(15) and scan(label))
+        monkeypatch.setattr(terminal.agent, 'submit', submit_then_signal)
+        thread = threading.Thread(target=terminal.send, args=('Terminal question',))
+        thread.start()
+        assert submitted.wait(5) and not terminal._last_snap.is_set()
+        assert [r['text'] for r in c.messages()] == ['First question', 'Withdrawn question', 'Terminal question']
         status, data = project.request(f'/api/sessions/{c.dir.name}/rewind', {'n': 1, 'what': 'conversation'})
         assert status == 200 and data['text'] == 'Withdrawn question' and not c._last_snap.is_set()
         release.set()
         assert c._last_snap.wait(10)
+        release_terminal.set()
+        thread.join(5)
+        assert not thread.is_alive()
         assert [r['text'] for r in c.messages()] == ['First question']
         assert c.messages()[0]['commit'] == c.snaps.entries()[0]['commit']
         c.send('New question')
@@ -252,8 +277,12 @@ def test_late_checkpoint_does_not_reinstate_a_withdrawn_message(project, monkeyp
         sent = str(server.requests[-1]['input'])
         assert 'First question' in sent and 'New question' in sent
         assert 'Withdrawn question' not in sent and 'rewound the conversation' not in sent
+        assert 'Terminal question' not in sent
     finally:
         release.set()
+        release_terminal.set()
+        if thread:
+            thread.join(5)
         c.worker.join(5)
         c._wait_snapshot()
         server.close()

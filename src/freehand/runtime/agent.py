@@ -2958,7 +2958,7 @@ class Agent:
 
     def submit(self, text: str | Resume, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, interactive: bool = True,
-               goal: str | None = None) -> tuple[str, str]:
+               goal: str | None = None, on_start: Callable[[int], None] | None = None) -> tuple[str, str]:
         """Submit a new message or resume a failed call. Returns (status, summary or reply text).
         A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
@@ -3003,6 +3003,9 @@ class Agent:
                 if not resuming:
                     unaccepted = [self.items[-1]]
                 started = True
+                # Reserve the UI's rewind position before another window can cut or continue this history.
+                if on_start is not None:
+                    on_start(before)
                 checkpoint = self.headless_checkpoint if not interactive and not resuming else None
                 with checkpoint(text, before) if checkpoint else contextlib.nullcontext():
                     status, summary = self.run_turn(interactive=interactive, on_cancel=on_cancel, unaccepted=unaccepted,
