@@ -2128,6 +2128,7 @@ function showEvent(ev) {
     case "user":
       // The server can accept and finish a turn before its HTTP acknowledgement reaches this tab.
       if (!view.replaying && ev.submission && view.sending === ev.submission) {
+        acceptFirstDraft(ev.submission);
         view.sending = false;
         view.relist = true;
         loadOverview().catch(() => {});
@@ -4727,6 +4728,15 @@ function saveDrafts({ accepted } = {}) {
     return true;
   } catch { return false; }
 }
+// Either the correlated event or the HTTP reply can arrive first. Retire only our own recovery copy,
+// before a follow-up draft can be saved with the already accepted attachments.
+function acceptFirstDraft(submission) {
+  if (!firstSendDraft || firstSendDraft.submission !== submission) return;
+  const accepted = firstSendDraft, key = accepted.key;
+  firstSendDraft = null;
+  if (accepted.savedKey === key && recall("freehand.drafts", {})[key] === accepted.savedText) draftsTouched.add(key);
+  saveDrafts({ accepted });
+}
 function canSaveForUpdate() {
   return !!view.overview && !view.state?.busy && !view.sending && !view.waiting.length &&
     !attachmentReads.length && !firstSendDraft &&
@@ -5852,15 +5862,7 @@ async function send(mode = "steer") {
   } finally {
     clearTimeout(delay);
     first?.querySelector(".starting")?.remove();
-    if (firstSendDraft && firstSendDraft.submission === submission) {
-      const accepted = firstSendDraft;
-      firstSendDraft = null;
-      // Only clear our own recovery text, not a newer draft from another tab.
-      if (accepted.savedKey === key && recall("freehand.drafts", {})[key] === accepted.savedText) {
-        draftsTouched.add(key);
-      }
-      saveDrafts({ accepted });
-    }
+    acceptFirstDraft(submission);
     if (view.sending === submission) view.sending = false;
   }
 }

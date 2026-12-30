@@ -1056,6 +1056,10 @@ class Agent:
                     self.observe("delivered", text=text, images=images, queue_id=queue_id)
         return True
 
+    def has_queued_input(self) -> bool:
+        with self._inbox_lock:
+            return bool(self._inbox)
+
     def take_inbox(self) -> list[str]:
         """The terminal interface's text-only inbox."""
         return [text for text, _ in self.take_pending()]

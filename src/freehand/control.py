@@ -648,7 +648,9 @@ class Controller:
     def can_evict(self) -> bool:
         """Under the controller lock: don't lose state that cannot be rebuilt from disk."""
         return not (self.busy or self.elsewhere or self.listeners or self.pending_returns or self._file_reverts
-                    or self.questions.pending or (self._last_snap and not self._last_snap.is_set())
+                    or self.snaps.overwritten or self.agent.notes or self.agent.has_queued_input() or self.mcp_refresh
+                    or self.shell_proc is not None or self.questions.pending
+                    or (self._last_snap and not self._last_snap.is_set())
                     or self.suggestions.saved.get("status") == "pending")
 
     def watch(self) -> None:

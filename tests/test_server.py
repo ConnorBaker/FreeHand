@@ -2370,10 +2370,16 @@ def test_cache_pressure_preserves_live_sessions_and_unacknowledged_returns(clien
     working.busy = True
     pending = hub.create(None)
     pending.pending_returns["unsaved"] = {"text": "follow-up"}
+    shell = hub.create(None)
+    shell.agent.queue_message("shared shell output")
+    undo = hub.create(None)
+    undo.snaps.overwritten = ("checkpoint", ["mine.txt"])
+    notes = hub.create(None)
+    notes.agent.notes.append("model switch")
     idle = hub.create(None)
     hub.create(None)
     assert idle.closed
-    for c in (live, working, pending):
+    for c in (live, working, pending, shell, undo, notes):
         assert hub.controller(c.dir.name) is c and not c.closed
     working.busy = False
 

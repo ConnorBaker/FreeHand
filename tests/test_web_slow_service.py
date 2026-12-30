@@ -237,9 +237,14 @@ def test_first_message_is_visible_through_opening_and_echoed_only_once(page, tmp
     page.wait_for("Boolean(window.ack)")
     assert page.eval("bubble.isConnected && !log.querySelector('.welcome')")
     assert page.eval("asked.filter(path => path === '/api/sessions').length") == 1
-    echo = "show({type:'user', n:0, text:firstBody.text, images:1})"
+    echo = "show({type:'user', n:0, text:firstBody.text, images:1, submission:firstBody.submission})"
     if echo_first:
+        page.eval("saveDrafts()")
         page.eval(echo)
+        page.eval("input.value = 'follow-up'; grow(); saveDrafts()")
+        assert page.eval("JSON.parse(localStorage.getItem('freehand.drafts'))[view.session]") == "follow-up"
+        for field in ("draftFiles", "draftImages"):
+            assert not page.eval(f"JSON.parse(localStorage.getItem('freehand.{field}') || '{{}}')[view.session]")
     page.eval("ack()")
     page.wait_for("!view.sending")
     assert page.eval("log.querySelectorAll('.you').length") == 1
