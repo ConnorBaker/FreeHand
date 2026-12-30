@@ -614,9 +614,11 @@ class Snapshots(_Store):
     def _save(self, entries: list[dict[str, Any]]) -> None:
         """Through a temporary file: an interrupted write must not leave a truncated index that reads as no
         checkpoints at all (which silently drops the file history of every turn)."""
+        entries = entries[-MAX_CHECKPOINTS:]
+        self._remember_legacy(entries)
         tmp = self.index.with_name(f".{self.index.name}.{os.getpid()}.tmp")
         try:
-            tmp.write_text(json.dumps(entries[-MAX_CHECKPOINTS:], indent=1) + "\n", encoding="utf-8")
+            tmp.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
             osutil.replace(tmp, self.index)
         except BaseException:
             with contextlib.suppress(OSError):  # Cleanup must not hide the original write error.
@@ -695,6 +697,10 @@ class Snapshots(_Store):
         try:
             commit = self._commit(f"before: {label[:200]}", list_left_out=True)
         except SnapshotError as exc:
+            # A skipped boundary can still introduce changes during a peer's turn. Keep the original
+            # failure if even the small ownership record cannot be written.
+            with contextlib.suppress(OSError), self._locked():
+                self._begin_boundary(None)
             with gate.lock if gate else contextlib.nullcontext():
                 if gate and gate.expired:
                     return None
@@ -710,8 +716,10 @@ class Snapshots(_Store):
             with gate.lock if gate else contextlib.nullcontext():
                 if gate and gate.expired:
                     return None
+                self._begin_boundary(commit)
                 entries.append({"commit": commit, "label": label[:200], "time": time.time(),
-                                "owner": self.index.parent.name, "bytes": getattr(self._worker, "bytes_read", 0)})
+                                "owner": self.index.parent.name, "overlapped": False,
+                                "bytes": getattr(self._worker, "bytes_read", 0)})
                 self._save(entries)
                 self._consecutive_timeouts = 0
                 self.disabled = None
@@ -726,8 +734,68 @@ class Snapshots(_Store):
             kept = [entry for entry in entries if entry.get("commit") != commit]
             if len(kept) == len(entries):
                 return False
+            self._end_boundary(commit)
             self._save(kept)
             return True
+
+    def _remember_legacy(self, kept: list[dict[str, Any]]) -> None:
+        # Old clients did not mark overlaps at the time of the edit. Before the first bounded writes
+        # evict their evidence, retain just the lost intervals, never a Git ref, file or prompt. New
+        # turns carry their own verdict and never accumulate in this compatibility record.
+        try:
+            previous = json.loads(osutil.read_text(self.index))
+        except (FileNotFoundError, ValueError):
+            return
+        owner = self.index.parent.name
+        remaining = {e["commit"] for e in kept}
+        lost = {e["commit"]: [owner, e["time"], e.get("end_time", time.time())] for e in previous
+                if e.get("owner") == owner and "overlapped" not in e and e["commit"] not in remaining}
+        if lost:
+            path = self.git_dir / "legacy-turns.json"
+            try:
+                history = json.loads(osutil.read_text(path))
+            except FileNotFoundError:
+                history = {}
+            history.update(lost)
+            session._atomic_write_json(path, history)
+
+    def _open_boundaries(self) -> dict[str, dict[str, Any]]:
+        # Only open turns share this small record under the folder lock. Do not scan every session
+        # on every turn, or keep expired Git objects alive just to prove that two turns overlapped.
+        try:
+            active = json.loads(osutil.read_text(self.git_dir / "open-turns.json"))
+            if isinstance(active, dict) and all(isinstance(v, dict) for v in active.values()):
+                return active
+        except (FileNotFoundError, ValueError, RecursionError):
+            pass
+        return {}
+
+    def _begin_boundary(self, commit: str | None) -> None:
+        owner = self.index.parent.name
+        now = time.time()
+        active = self._open_boundaries()
+        # Multiple checkpoints from the same session can be open at once. A late callback must
+        # close only its own boundary, not a newer one, and neither is evidence of a second writer.
+        overlap = False
+        for key, turn in list(active.items()):
+            peer, started = turn.get("owner"), turn.get("time")
+            if (type(started) not in (int, float) or started < now - RETENTION_DAYS * 86400
+                    or not isinstance(peer, str) or Path(peer).name != peer
+                    or not (self.index.parent.parent / peer).is_dir()):
+                del active[key]
+            elif peer != owner:
+                turn["overlapped"] = overlap = True
+        if commit:
+            active[commit] = {"owner": owner, "time": now, "overlapped": overlap}
+        session._atomic_write_json(self.git_dir / "open-turns.json", active)
+
+    def _end_boundary(self, commit: str) -> bool:
+        active = self._open_boundaries()
+        if active.get(commit, {}).get("owner") != self.index.parent.name:
+            return True  # A lost boundary cannot establish sole ownership.
+        turn = active.pop(commit)
+        session._atomic_write_json(self.git_dir / "open-turns.json", active)
+        return turn.get("overlapped") is not False
 
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
@@ -736,9 +804,52 @@ class Snapshots(_Store):
             for entry in entries:
                 if entry["commit"] == commit:
                     entry.update(end=end, end_time=time.time())
+                    # Keep ambiguity with this checkpoint through forks, peer eviction and deletion.
+                    if self._end_boundary(commit) and commit != end:
+                        entry["overlapped"] = True
             self._save(entries)
         from freehand import snapshot_gc
         snapshot_gc.schedule(self.git_dir)
+
+    def _overlaps(self, entries: list[dict[str, Any]]) -> bool:
+        # Also check older clients' boundaries. They do not update the shared ownership record.
+        first, last = entries[0], entries[-1]
+        commits = {e["commit"] for e in entries}
+        try:
+            history = json.loads(osutil.read_text(self.git_dir / "legacy-turns.json"))
+            for commit, (owner, start, end) in history.items():
+                if owner != self.index.parent.name and commit not in commits:
+                    if start < last["end_time"] and end > first["time"]:
+                        return True
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            return True
+        root = self.index.parent.parent
+        indexes = root.glob("*/snapshots.json")
+        if root == session.sessions_dir():
+            indexes = itertools.chain(indexes, (root.parent / "trash").glob("*/snapshots.json"))
+        for index in indexes:
+            if index == self.index:
+                continue
+            try:
+                cfg = json.loads(osutil.read_text(index.parent / "config.json"))
+                if Path(cfg.get("workdir") or "/").resolve() != self.workdir.resolve():
+                    continue
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            try:
+                others = json.loads(osutil.read_text(index))
+                if not isinstance(others, list):
+                    return True
+                for other in others:
+                    if other.get("owner") != index.parent.name or other.get("commit") in commits:
+                        continue
+                    if other.get("time", 0) < last["end_time"] and other.get("end_time", float("inf")) > first["time"]:
+                        return True
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                return True  # A known peer's unreadable history cannot rule out overlap.
+        return False
 
     def plan(self, entries: list[dict[str, Any]]) -> tuple[str, list[tuple[str, str, Any, str]]] | None:
         """What going back before *entries* (oldest first) does to each file they changed, as (path, how, result,
@@ -756,25 +867,10 @@ class Snapshots(_Store):
             "diff", "--name-status", "--no-renames", "-z", e["commit"], e["end"]))})
         if not owned:
             return last["end"], []
-        # Checkpoints can overlap across processes. A whole-folder snapshot cannot establish authorship then.
-        root = self.index.parent.parent
-        for index in root.glob("*/snapshots.json"):
-            if index == self.index:
-                continue
-            try:
-                others = json.loads(osutil.read_text(index))
-                cfg = json.loads(osutil.read_text((index.parent / "config.json")))
-            except (OSError, ValueError):
-                continue
-            if Path(cfg.get("workdir") or "/").resolve() != self.workdir.resolve():
-                continue
-            for other in others:
-                if other.get("owner") != index.parent.name or other.get("commit") in {e["commit"] for e in entries}:
-                    continue
-                if other.get("time", 0) < last["end_time"] and other.get("end_time", float("inf")) > first["time"]:
-                    raise SnapshotError("Another session overlapped this turn in the same folder. Authorship is "
-                                        "ambiguous; review the diff and restore individual changes in Git, or use "
-                                        "separate worktrees for parallel work.")
+        if any(e.get("overlapped") for e in entries) or self._overlaps(entries):
+            raise SnapshotError("Another session overlapped this turn in the same folder. Authorship is "
+                                "ambiguous; review the diff and restore individual changes in Git, or use "
+                                "separate worktrees for parallel work.")
         now = self._commit("before safe restore", paths=owned)
         trees = {c: self._tree(c, owned) for c in {now, *(e[k] for e in entries for k in ("commit", "end"))}}
         out = []

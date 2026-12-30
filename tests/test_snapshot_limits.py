@@ -92,10 +92,21 @@ def test_history_bound_idle_expiry_and_live_branch(store, monkeypatch):
     assert snapshots.MAX_CHECKPOINTS == 100 and snapshots.RETENTION_DAYS == 30
     monkeypatch.setattr(snapshots, "MAX_CHECKPOINTS", 2)
     path = store.workdir / "file"
+    other = Snapshots(session.create(store.workdir, interactive=True), store.workdir)
+    overlap = other.checkpoint("concurrent")
     for value in ["a", "b", "c"]:
         start = store.checkpoint(value)
         path.write_text(value)
         finish(store, start)
+        if value == "a":
+            finish(other, overlap)
+            # Simulate another existing fork from before overlap markers. Neither old session can
+            # depend on the peer retaining its full history after this upgrade.
+            legacy = Snapshots(session.create(store.workdir, interactive=True), store.workdir)
+            for source, target in ((other, legacy), (store, store)):
+                records = source.entries()
+                records[0].pop("overlapped")
+                target._save(records)
     assert [e["label"] for e in store.entries()] == ["b", "c"]
     branch = Snapshots(session.create(store.workdir, interactive=True), store.workdir)
     shutil.copy2(store.index, branch.index)
@@ -107,6 +118,12 @@ def test_history_bound_idle_expiry_and_live_branch(store, monkeypatch):
     assert not store.entries() and len(branch.entries()) == 2
     assert cli.main(["gc"]) == 0
     assert not store.entries() and path.read_text() == "c"
+    with pytest.raises(snapshots.SnapshotError, match="overlapped"):
+        other.undo(require_end=True, force=True)
+    assert path.read_text() == "c" and other.has_checkpoint(overlap)
+    with pytest.raises(snapshots.SnapshotError, match="overlapped"):
+        legacy.undo(require_end=True, force=True)
+    assert path.read_text() == "c" and legacy.has_checkpoint(overlap)
     assert branch.undo(require_end=True)[1] == [("M", "file")]
     assert path.read_text() == "b"
 
@@ -161,12 +178,17 @@ def test_gc_reclaims_old_blobs_without_touching_another_session(store, monkeypat
 def test_turn_shares_one_budget_and_never_falls_back_to_unsafe_undo(store, monkeypatch):
     monkeypatch.setattr(snapshots, "MAX_TURN_BYTES", 10)
     path = store.workdir / "note"
+    other = Snapshots(session.create(store.workdir, interactive=True), store.workdir)
+    overlap = other.checkpoint("concurrent")
     path.write_bytes(b"before")
     start = store.checkpoint("before and after")
     path.write_bytes(b"after")
     with pytest.raises(snapshots.SnapshotLimit, match="budget"):
         finish(store, start)
     assert not store.has_checkpoint(start) and store.undo(force=True) is None
+    finish(other, overlap)
+    with pytest.raises(snapshots.SnapshotError, match="overlapped"):
+        other.undo(require_end=True)
     assert path.read_bytes() == b"after" and store.checkpoint("recovered")
 
 
