@@ -84,7 +84,8 @@ COMMAND_GROUPS = [
     }),
     ("Setup", {
         "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
-        "/logout": "remove the ChatGPT sign-in or a saved API key",
+        "/account": "switch ChatGPT accounts (/account ID), add or sign in again, set default or round-robin",
+        "/logout": "sign out of a ChatGPT account or remove a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
         "/add-dir": "add a folder to @ file completion",
@@ -1560,8 +1561,9 @@ class Interactive:
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
                  overrides: dict[str, Any] | None = None) -> None:
         self.cwd = cwd
-        # /new keeps --model and --effort, not a one-off premium tier from a different session.
-        self.overrides = {k: v for k, v in (overrides or {}).items() if k != "service_tier"}
+        # /new keeps --model and --effort, not another conversation's account or a one-off premium tier.
+        self.overrides = {k: v for k, v in (overrides or {}).items() if k not in ("service_tier", "chatgpt_account")}
+        self.account_notice = ""
         self.hidden_steps = 0                            # of a resumed session, not drawn (ctrl+o draws them)
         # in a terminal the session runs on one fixed full screen: what it prints goes to a log
         # shown above the input, which stays at the bottom; scrolling moves through the log, never the terminal
@@ -1600,7 +1602,7 @@ class Interactive:
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
         self.pastes: dict[int, str] = {}
         self.prefill = ""
-        self.model_cache: dict[tuple[Any, Any], list[str]] = {}
+        self.model_cache: dict[tuple[str, ...], list[str]] = {}
         self.resumed = False
         self.context_estimate: tuple[float, Any] | None = None
         self.hold_lock = threading.RLock()
@@ -2030,10 +2032,11 @@ class Interactive:
         def work() -> None:
             try:
                 cfg = agent.cfg.copy()
-                if (not session.models_stale() or cfg.get("gateway") or not plan_signs(cfg)
+                if (not session.models_stale() or not session.chatgpt_available(cfg) or not plan_signs(cfg)
                         or str(cfg.get("api_base")).rstrip("/") != auth.RESOURCE):
                     return
-                session.refresh_models(auth.Store().access_token(), auth.RESOURCE)
+                account = session.account_id(cfg)
+                session.refresh_models(_model_store(cfg, account).access_token(), auth.RESOURCE)
                 model = cfg["model"]
                 window = session.model_changes(cfg, model)["context_window"]
                 if not window or window == cfg.get("context_window"):
@@ -2042,8 +2045,8 @@ class Interactive:
                     saved = agent.session_config()
                     # A model selected for this run must not change the saved model's window. Nor may an
                     # in-flight refresh overwrite a newer choice made by another window.
-                    keys = ("model", "api_base", "context_window", "model_options", "model_defaults")
-                    if any(agent.cfg.get(k) != cfg.get(k) for k in keys):
+                    keys = ("model", "api_base", "context_window", "model_options", "model_defaults", "chatgpt_account")
+                    if session.account_id(agent.cfg) != account or any(agent.cfg.get(k) != cfg.get(k) for k in keys):
                         return
                     if all(saved.get(k) == cfg.get(k) for k in keys):
                         session._atomic_write_json(agent.h / "config.json", {**saved, "context_window": window})
@@ -2058,6 +2061,8 @@ class Interactive:
             sys.stdout.write("\x1b[?1049h")    # the alternate screen, left once at the end
             sys.stdout.flush()
         self.banner()
+        if self.account_notice:
+            self.renderer.notice(self.account_notice, "warn")
         available = updates.notice()
         if available:
             self.renderer.notice(available)
@@ -2227,6 +2232,9 @@ class Interactive:
                 return None
             try:
                 return self.command(stripped)
+            except auth.AuthError as exc:
+                self.say(str(exc), "err")
+                return None
             except session.SettingsError as exc:      # config.json broke while the session was open
                 self.say(f"Not saved as a default: {exc}", "err")
                 return None
@@ -2848,13 +2856,13 @@ class Interactive:
         """Every credential Freehand could use, by name only: the sign-in, and keys saved or in the environment;
         the one this session signs with is marked."""
         store = auth.Store()
-        acct = store.active()
-        found = []
-        chatgpt = self.agent.meta.get("auth") == "chatgpt" or plan_signs(self.agent.cfg)
+        current = session.account_id(self.agent.cfg)
+        accounts = store.accounts()
+        found = [f"ChatGPT {name} ({detail})" for name, detail in cli.account_rows(accounts, current)]
+        if current and not any(a["id"] == current for a in accounts["items"]):
+            found.append("Assigned ChatGPT account unavailable: /account")
+        chatgpt = bool(current) or plan_signs(self.agent.cfg)
         env = str(self.agent.cfg.get("api_key_env") or "")
-        if acct and acct.get("refresh_token"):
-            found.append(f"ChatGPT sign-in ({acct.get('email') or acct.get('subject')})"
-                         + ("" if acct.get("plan_usage") else ", plan usage not enabled") + (" (in use)" * chatgpt))
         from freehand.runtime import copilot
         if copilot.ready():
             found.append("GitHub Copilot (official runtime)")
@@ -2878,7 +2886,9 @@ class Interactive:
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
         grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
         grid.add_row("Account", plan_text(self.agent))
-        grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
+        credentials = self.credentials()
+        grid.add_row("Credentials", Text(" · ".join(credentials)) if credentials
+                     else Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
         grid.add_row("This session", f"model calls {m['model_calls']} · tool calls {m['tool_calls']} · context edits "
                                      f"{m['transcript_edits']}")
@@ -2978,8 +2988,7 @@ class Interactive:
                     # a typed name was asked for as it is: not asked about again
                     arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
                     if isinstance(pick, str):
-                        self.model_cache.setdefault(
-                            (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base")), []).append(pick)
+                        self.model_cache.setdefault(models_key(self.agent.cfg), []).append(pick)
                 else:
                     self.say("/model NAME switches to another model.", "dim")
             elif arg != self.agent.cfg.get("model"):
@@ -3165,10 +3174,15 @@ class Interactive:
                     self.say(line)
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
+        elif cmd == "/account":
+            self.account(arg)
         elif cmd == "/login":
-            self.login()
+            if arg:
+                self.login_chatgpt(arg)
+            else:
+                self.login()
         elif cmd == "/logout":
-            self.logout()
+            self.logout(arg or None)
         elif cmd == "/mcp":
             self.mcp(arg)
         elif cmd == "/diff":
@@ -3182,6 +3196,69 @@ class Interactive:
         return {k: self.agent.cfg.get(k) for k in PERMISSION_KEYS if k in self.agent.cfg}
 
     # ---- signing in and out ---------------------------------------------------------------------------------------- #
+    def account(self, arg: str) -> None:
+        """Select for this conversation, or manage registrations without moving the conversation."""
+        if self.busy:
+            self.say("Wait for this turn to finish before changing accounts.", "warn")
+            return
+        store = auth.Store()
+        accounts = store.accounts()
+        current = session.account_id(self.agent.cfg)
+        if not arg:
+            items = accounts["items"]
+            rows = cli.account_rows(accounts, current)
+            actions = [("add", "Add a ChatGPT account")]
+            if items:
+                actions += [("login", "Sign in again…"), ("logout", "Sign out…"), ("default", "Set default…")]
+            mode = "off" if accounts["round_robin"] else "on"
+            actions.append((f"round-robin {mode}", f"Turn round-robin {mode}"))
+            rows.extend((label, "") for _, label in actions)
+            selected = next((i for i, item in enumerate(items) if item["id"] == current), 0)
+            pick = self.select("ChatGPT accounts", rows, initial=selected,
+                               subtitle=cli.ACCOUNT_WARNING + "\nDefault and round-robin: new conversations only.")
+            if pick is None:
+                return
+            arg = items[pick]["id"] if pick < len(items) else actions[pick - len(items)][0]
+        action, _, value = arg.partition(" ")
+        value = value.strip()
+        if action == "add" and not value:
+            self.login_chatgpt(new_account=True)
+            return
+        if action == "round-robin":
+            if value not in ("on", "off"):
+                self.say("Usage: /account round-robin on|off", "err")
+                return
+            store.set_round_robin(value == "on")
+            self.say(f"Round-robin: {value} (new independent conversations only).")
+            return
+        if action in ("login", "logout", "default"):
+            if not value:
+                rows = cli.account_rows(accounts, current)
+                if not rows:
+                    self.say("No ChatGPT accounts saved. Use /account add.", "dim")
+                    return
+                title = {"login": "Sign in again", "logout": "Sign out", "default": "Default ChatGPT account"}
+                pick = self.select(title[action], rows)
+                if pick is None:
+                    return
+                value = accounts["items"][pick]["id"]
+            if action == "login":
+                self.login_chatgpt(value)
+            elif action == "logout":
+                self.logout(value)
+            else:
+                store.set_default(value)
+                self.say(f"Default ChatGPT account: {store.accounts()['default']} (new conversations only).")
+            return
+        try:
+            selected = session.switch_account(self.agent, arg)
+        except (auth.AuthError, session.SettingsError, SessionBusy, SessionChanged) as exc:
+            self.say(str(exc), "err")
+            return
+        if selected != current:
+            self.say(cli.ACCOUNT_WARNING, "warn")
+        self.say(f"ChatGPT account for this conversation: {selected}.", "ok")
+
     def login(self) -> bool:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
@@ -3225,7 +3302,7 @@ class Interactive:
             else:
                 self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
         elif pick == 0:
-            self.login_chatgpt()
+            self.login_chatgpt(session.account_id(self.agent.cfg))
         elif pick in (1, 2):
             self.login_key(("openai", "anthropic")[pick - 1])
         ready = self.adopt_credentials() if pick is not None else not missing
@@ -3233,8 +3310,7 @@ class Interactive:
             self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
         return ready
 
-    def login_chatgpt(self) -> None:
-        store = auth.Store()
+    def login_chatgpt(self, selector: str | None = None, *, new_account: bool = False) -> None:
         hint = cli.remote_sign_in()
 
         def notify(text: str) -> None:
@@ -3249,21 +3325,25 @@ class Interactive:
                 self.say(hint, "warn")
 
         try:
+            store = cli.registration(selector)
             done, got = self.wait("Waiting for the sign-in in your browser",
-                                  lambda: auth.login(store, notify=notify,
+                                  lambda: auth.login(store, notify=notify, new_account=new_account,
                                                      open_browser=(lambda url: None) if hint else None))
         except auth.AuthError as exc:
             self.say(f"Sign-in failed: {exc}", "err")
             return
         if not done:
-            self.say("Stopped waiting for the browser; nothing was changed.", "dim")
+            self.say("Stopped waiting for the browser. /account shows completed sign-ins.", "dim")
             return
         acct, first = got
         if not acct.get("plan_usage"):
-            self.say("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. "
-                     "/login again and allow it, or save an API key.", "warn")
+            self.say("Plan usage was not granted. Use /account to sign in again and allow it, or save an API key.",
+                     "warn")
             return
-        self.say(f"Signed in with ChatGPT as {acct.get('email') or acct.get('subject')}.", "ok")
+        who = cli.account_email(acct)
+        self.say("Signed in with ChatGPT" + (f" as {who}" if who else "") + ".", "ok")
+        if new_account:
+            self.say("Use /account to choose a saved ChatGPT account.", "dim")
         if first:
             self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
                      f"usage. Manage usage: {auth.USAGE_URL}", "bold")
@@ -3347,7 +3427,8 @@ class Interactive:
         provider gives way to a session for the provider new sessions now use, in the same folder."""
         if session.credentials_problem(self.agent.cfg) is None:
             return True
-        if self.agent.items or self.busy:
+        # Never replace a pinned session with an unrelated registration after an unsuccessful sign-in.
+        if self.agent.items or self.busy or "chatgpt_account" in self.agent.cfg:
             return False
         before = self.dir
         d = session.create(self.cwd, interactive=True, overrides=self.permissions())
@@ -3359,35 +3440,46 @@ class Interactive:
             self.say(f"This session now uses {cfg.get('model')} ({cfg.get('provider')}).", "dim")
         return usable
 
-    def logout(self) -> None:
+    def logout(self, selector: str | None = None) -> None:
         """Remove a credential: the one there is, or the one picked when there are several."""
         store = auth.Store()
-        acct = store.active()
-        found: list[tuple[str, str, str]] = []            # (what to remove, label, detail)
-        if acct and acct.get("refresh_token"):
-            found.append(("chatgpt", "ChatGPT sign-in", str(acct.get("email") or "")))
-        for name in sorted(store.api_keys()):
+        target = store.resolve(selector, ready=False) if selector is not None else None
+        accounts = store.accounts()
+        current = session.account_id(self.agent.cfg)
+        rows = cli.account_rows(accounts, current)
+        found: list[tuple[bool, str, str, str]] = []     # (ChatGPT or key, ID, label, detail)
+        for item, (name, detail) in zip(accounts["items"], rows):
+            if item["signed_in"] and (target is None or target == item["id"]):
+                found.append((True, item["id"], f"ChatGPT {name}", detail))
+        if target is not None and not found:
+            self.say("Not signed in to that ChatGPT account.", "dim")
+            return
+        for name in sorted(store.api_keys()) if target is None else []:
             service = next((v[0] for v in cli.KEY_SERVICES.values() if v[2] == name), None)
-            found.append((name, f"{service} API key" if service else f"API key {name}", f"saved as {name}"))
+            found.append((False, name, f"{service} API key" if service else f"API key {name}", f"saved as {name}"))
         if not found:
             self.say("Nothing to remove: no ChatGPT sign-in and no saved API key."
                      + (" A key in the environment is not Freehand's to remove." if self.credentials() else ""), "dim")
             return
         chosen = found
-        if len(found) > 1:
-            rows = [(label, detail) for _, label, detail in found]
-            rows.append(("All of them", "the sign-in and every saved key"))
+        if target is None and (len(found) > 1 or len(accounts["items"]) > 1 or (current and current != found[0][1])):
+            rows = [(label, detail) for _, _, label, detail in found]
+            if len(found) > 1:
+                rows.append(("All of them", "all sign-ins listed here and every saved key"))
             pick = self.select("Remove which credential?", rows, filterable=False,
-                               subtitle="It is removed from auth.json; a key in the environment is not touched.")
+                               subtitle="The sign-in or saved key is removed; environment keys are not touched.")
             if pick is None:
                 return
             chosen = found if pick == len(found) else [found[pick]]
-        for what, label, _ in chosen:
-            if what == "chatgpt":
-                done, revoked = self.wait("Revoking the ChatGPT sign-in", lambda: auth.logout(store))
-                self.say("Signed out of ChatGPT." if done and revoked else
-                         "Signed out of ChatGPT here; revocation was not confirmed." if done else
-                         "Still revoking the ChatGPT sign-in in the background.")
+        for chatgpt, what, label, _ in chosen:
+            if chatgpt:
+                selected = auth.Store(account=what)
+                done, revoked = self.wait("Revoking the ChatGPT sign-in", lambda s=selected: auth.logout(s))
+                if what == current:
+                    self.agent.close_transport()
+                self.say(f"Signed out of {label}." if done and revoked else
+                         f"Signed out of {label} here; revocation was not confirmed." if done else
+                         f"Still revoking the {label} sign-in in the background.")
             else:
                 store.set_api_key(what, None)
                 self.say(f"Removed the saved {label}." + (f" {what} is still set in the environment and stays in use."
@@ -3626,14 +3718,15 @@ class Interactive:
         saved = connections.saved_models(self.agent.cfg)
         if saved is not None:
             return list(saved)
-        key = (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))
+        cfg = _model_config(self.agent.cfg)
+        key = models_key(cfg)
         if self.model_cache.get(key):
             return self.model_cache[key]
-        if models_key(self.agent.cfg) in _models_seen:           # fetched at the start, in the background
-            self.model_cache[key] = models_now(self.agent.cfg)
+        if key in _models_seen:           # fetched at the start, in the background
+            self.model_cache[key] = models_now(cfg)
             return list(self.model_cache[key])
         try:
-            done, got = self.wait("Listing the models", lambda: list_models(self.agent.cfg))
+            done, got = self.wait("Listing the models", lambda: list_models(cfg))
         except Exception as exc:  # noqa: BLE001
             _, message = connections.discovery_error(exc)
             self.say(message, "err")
@@ -3763,13 +3856,29 @@ _models_warming: set[tuple[str, ...]] = set()
 _models_lock = threading.Lock()
 
 
+def _model_store(cfg: dict[str, Any], account: str | None) -> auth.Store:
+    if "chatgpt_account" in cfg and not account:
+        raise auth.NeedLogin("The assigned ChatGPT account is unavailable.")
+    return auth.Store(account=account) if account else auth.Store()
+
+
+def _model_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    # Freeze the choice across a fetch: both the default and the terminal's live config can change meanwhile.
+    snapshot = cfg.copy()
+    if "chatgpt_account" not in snapshot and (account := session.account_id(snapshot)):
+        snapshot["chatgpt_account"] = account
+    return snapshot
+
+
 def models_key(cfg: dict[str, Any]) -> tuple[str, ...]:
     gw = cfg.get("gateway")
     if gw:
         return ("gateway", str(gw.get("api_base") or ""), str(gw.get("api_key_env") or ""),
                 json.dumps(gw, sort_keys=True))
-    return (str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
-            str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto"))
+    key = (str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
+           str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto"))
+    account = session.account_id(cfg)
+    return (*key, account) if account else key
 
 
 def models_scope(cfg: dict[str, Any]) -> str:
@@ -3781,9 +3890,11 @@ def models_scope(cfg: dict[str, Any]) -> str:
 def list_models(cfg: dict[str, Any]) -> list[str]:
     """The models a session with this config can switch to, fetched now (and kept for models_now). Raises
     LookupError (with what to do) without a key."""
+    cfg = _model_config(cfg)
+    key = models_key(cfg)
     got = _fetch_models(cfg)
     with _models_lock:
-        _models_seen[models_key(cfg)] = (time.time(), list(got))
+        _models_seen[key] = (time.time(), list(got))
     return got
 
 
@@ -3832,6 +3943,7 @@ def price_hint(prices: list[str] | None) -> str:
 def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
     """A model list for the browser (the connection's saved list when it has one), with the reasoning efforts each
     listed model takes at this service."""
+    cfg = _model_config(cfg)
     models = offered_models(cfg)
     # Read once for the list: parsed again for each of a gateway's hundred models, a synced catalog took seconds.
     synced = session.synced_efforts()
@@ -3842,6 +3954,7 @@ def models_reply(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def models_now(cfg: dict[str, Any]) -> list[str]:
     """The list at once when it was fetched before (fetched again in the background when old), else fetched now."""
+    cfg = _model_config(cfg)
     hit = _models_seen.get(models_key(cfg))
     if hit is None:
         return list_models(cfg)
@@ -3857,6 +3970,7 @@ def offered_models(cfg: dict[str, Any]) -> list[str]:
 
 def warm_models(cfg: dict[str, Any]) -> None:
     """Fetch the list in the background unless it is fresh or on its way, so a picker opens without waiting."""
+    cfg = _model_config(cfg)
     key = models_key(cfg)
     with _models_lock:
         hit = _models_seen.get(key)
@@ -3890,11 +4004,11 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
                                             "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
     official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
-    if provider == "openai-responses" and official and plan_signs(cfg):
+    if provider == providers.RESPONSES and official and session.chatgpt_available(cfg) and plan_signs(cfg):
         # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a
         # retired token behind and the next refresh signs the person out.
-        token = auth.Store().access_token()
-        models = session.refresh_models(token, cfg["api_base"], timeout=5)
+        store = _model_store(cfg, session.account_id(cfg))
+        models = session.refresh_models(store.access_token(), cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
     key = None if cfg.get("auth") == "none" else providers.request_key(str(cfg.get("api_key_env") or ""))
     if provider == "anthropic":
@@ -4074,7 +4188,7 @@ def _finish_snapshot(snaps: Snapshots, commit: str | None) -> None:
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
                  overrides: dict[str, Any] | None = None, refresh_config: bool = False,
-                 invocation: supervision.Invocation | None = None) -> tuple[int, str]:
+                 account: str | None = None, invocation: supervision.Invocation | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
     agent = Agent(session_dir)
@@ -4208,12 +4322,19 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 agent.start()
             if not agent.meta.get("conversation_stop"):
                 try:
+                    if account is not None:
+                        before = session.account_id(agent.cfg)
+                        selected = session.switch_account(agent, account)
+                        if selected != before:
+                            console.print(Text(cli.ACCOUNT_WARNING), soft_wrap=True)
                     if refresh_config:
                         session.refresh_config(agent, overrides)
                         console.print(Text(refresh_summary(agent.cfg)))
                     else:
                         session.apply_run_overrides(agent.cfg, overrides or {})
                     problem = session.credentials_problem(agent.cfg)
+                except auth.AuthError as exc:
+                    return startup_error(str(exc), "credentials")
                 except session.SettingsError as exc:
                     return startup_error(str(exc), "invalid_settings")
                 if problem:

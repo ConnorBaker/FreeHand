@@ -1681,4 +1681,18 @@ export default {
     + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
     + "Applies to new conversations only."]:
     "未指定時不傳送檔位，模型和推理強度維持不變。快速模式可能消耗更多額度或產生更高費用。使用 ChatGPT 登入時，選擇優先檔位可請求使用快速模式，但服務仍可能以標準檔位處理。儲存後僅影響新對話。",
+  "ChatGPT account": "ChatGPT 帳號",
+  "ChatGPT accounts": "ChatGPT 帳號",
+  "Add account": "新增帳號",
+  "Manage accounts": "管理帳號",
+  "Round-robin": "輪流使用",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]: "建立獨立的新對話時輪流使用各個帳號，除非你指定了帳號。重試時仍使用原帳號。",
+  "Switch accounts between turns.": "只能在兩輪對話之間切換帳號。",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]: "下一次請求會使用新帳號傳送此對話的歷程記錄，可能無法沿用提示詞快取。",
+  "The account changed. Check the account picker and try again.": "帳號已變更。請檢查所選帳號後再試一次。",
+  "Sign in again": "重新登入",
+  "Sign out of $1?": "登出 $1？",
+  "Conversations using this account will need you to sign in again.": "使用此帳號的對話需要你重新登入。",
 };

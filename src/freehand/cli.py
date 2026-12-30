@@ -268,6 +268,52 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+ACCOUNT_WARNING = ("Switching ChatGPT accounts sends this conversation's history to the new account on the next "
+                   "request. The prompt cache may be cold.")
+
+
+def account_email(item: dict[str, Any]) -> str:
+    email = item.get("email")
+    return email if isinstance(email, str) and email.isprintable() else ""
+
+
+def account_rows(accounts: dict[str, Any], current: str | None = None) -> list[tuple[str, str]]:
+    rows = []
+    for item in accounts["items"]:
+        state = "ready" if item["ready"] else "plan usage not enabled" if item["signed_in"] else "signed out"
+        labels = ("assigned" if item["id"] == current else "", "default" if item["id"] == accounts["default"] else "",
+                  state)
+        # An email is optional and not necessarily unique. Always include the opaque local ID.
+        name = "  ".join(filter(None, (item["id"], account_email(item))))
+        rows.append((name, " · ".join(filter(None, labels))))
+    return rows
+
+
+def show_accounts(accounts: dict[str, Any]) -> None:
+    print("Saved ChatGPT accounts:")
+    for name, detail in account_rows(accounts):
+        print(f"  {name}  {detail}")
+    if not accounts["items"]:
+        print("  None. Run `freehand login` to sign in.")
+    print(f"Round-robin: {'on' if accounts['round_robin'] else 'off'} (new independent conversations only).")
+
+
+def cmd_accounts(args: argparse.Namespace) -> int:
+    store = auth.Store()
+    if args.action == "default":
+        store.set_default(args.selector)
+    elif args.action == "round-robin":
+        store.set_round_robin(args.mode == "on")
+    show_accounts(store.accounts())
+    print("Add with `freehand login --new-account`; choose with `freehand --account ID` (or a unique email).")
+    return 0
+
+
+def registration(selector: str | None) -> auth.Store:
+    store = auth.Store()
+    return store if selector is None else auth.Store(account=store.resolve(selector, ready=False))
+
+
 def cmd_login(args: argparse.Namespace) -> int:
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
@@ -276,7 +322,7 @@ def cmd_login(args: argparse.Namespace) -> int:
     target = key_target(args)
     if target:
         return login_key(args, *target)
-    store = auth.Store()
+    store = registration(getattr(args, "account", None))
     hint = remote_sign_in(args.port)
     if hint:
         print(hint, file=sys.stderr)
@@ -286,10 +332,13 @@ def cmd_login(args: argparse.Namespace) -> int:
     except auth.AuthError as exc:
         print(f"Sign-in failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Signed in with ChatGPT as {acct.get('email') or acct['subject']}.")
+    who = account_email(acct)
+    print("Signed in with ChatGPT" + (f" as {who}" if who else "") + ".")
+    if args.new_account:
+        print("See `freehand accounts` to choose a saved account or change the default.")
     if not acct.get("plan_usage"):
-        print("Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. Run "
-              "`freehand login` again and allow it, or use your own API key (`freehand login openai`).")
+        print("Plan usage was not granted. Sign in again with `freehand login --account ID` (see `freehand accounts`) "
+              "and allow it, or use your own API key (`freehand login openai`).")
         return 1
     if first:
         print("\nYou're using your ChatGPT plan\n"
@@ -315,13 +364,13 @@ def cmd_logout(args: argparse.Namespace) -> int:
             print("Another credential source remains active; check COPILOT_GITHUB_TOKEN, GH_TOKEN and gh auth.")
         print("To revoke authorization, use GitHub Settings > Applications > Authorized OAuth Apps.")
         return 0
-    store = auth.Store()
+    store = registration(getattr(args, "account", None))
     target = key_target(args)
     if target:
         print(f"Removed the saved {target[0]} API key." if store.set_api_key(target[2], None)
               else f"No {target[0]} API key is saved.")
         return 0
-    if not store.active() or not store.active().get("refresh_token"):
+    if not (store.active() or {}).get("refresh_token"):
         print("Not signed in.")
         return 0
     if auth.logout(store):
@@ -338,16 +387,21 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     from freehand import session
     store = auth.Store()
+    accounts = store.accounts()
+    if accounts["items"]:
+        show_accounts(accounts)
     acct = store.active()
-    signed_in = bool(acct and acct.get("refresh_token"))
-    if signed_in:
-        print(f"Signed in with ChatGPT as {acct.get('email') or acct['subject']}")
+    if acct and acct.get("refresh_token"):
         if acct.get("plan_usage"):
             print(plan_line())
         else:
             print("Plan usage is not enabled for this sign-in; run `freehand login` again and allow it.")
-        left = float(acct.get("expires_at") or 0) - time.time()
-        print(f"Access token: {'valid for %d min' % (left // 60) if left > 0 else 'expired'} (refreshed automatically)")
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            left = float(acct.get("expires_at") or 0) - time.time()
+            validity = "valid for %d min" % (left // 60) if left > 0 else "expired"
+            print(f"Default account access token: {validity} (refreshed automatically)")
+    elif accounts["items"]:
+        print("Default ChatGPT account not signed in (`freehand login`).")
     else:
         print("Not signed in with ChatGPT (`freehand login`).")
     saved = store.api_keys()
@@ -365,7 +419,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if any(a["signed_in"] for a in accounts["items"]) or found or copilot_ready else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -384,7 +438,8 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
     settings, gw = session.load_settings(), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
-    if name == providers.COPILOT:
+    selector = getattr(args, "account", None)
+    if name == providers.COPILOT and selector is None:
         from freehand.runtime import copilot
         try:
             result = copilot.invoke("models")
@@ -400,14 +455,22 @@ def cmd_models(args: argparse.Namespace) -> int:
     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
     env = str(providers.key_env({"api_base": base, "api_key_env": (gw or {}).get("api_key_env")
                                  or (mine and settings.get("api_key_env"))}, prov) or "")
+    cfg = {"provider": name, "gateway": gw, "api_base": base, "api_key_env": env,
+           "auth": (settings.get("auth") if mine else None) or "auto"}
+    eligible = session.chatgpt_available(cfg) and base.rstrip("/") == auth.RESOURCE
+    if selector is not None and not eligible:
+        print("--account requires a ChatGPT connection.", file=sys.stderr)
+        return 2
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
+    account = auth.Store().resolve(selector) if selector is not None else None
     try:
-        if name == providers.RESPONSES and not gw and auth.Store().has_login():
+        if eligible and (account or auth.Store().has_login()):
             # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
             # leaves a retired token behind and the next refresh signs the person out.
-            token = auth.Store().access_token()
+            store = auth.Store(account=account) if account else auth.Store()
+            token = store.access_token()
             models = auth.list_models(token, base)
             session.refresh_models(token, base, timeout=5)
         else:
@@ -488,7 +551,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                    and bool(acct and acct.get("refresh_token")) and not overrides.get("api_key_env"))
     if use_chatgpt:
         assert acct is not None
-        print(f"Freehand {__version__} check: Sign in with ChatGPT as {acct.get('email') or acct['subject']}")
+        who = account_email(acct)
+        print(f"Freehand {__version__} check: Sign in with ChatGPT" + (f" as {who}" if who else ""))
         print(f"  {plan_line()}")
         print("  This sends a few small requests on your ChatGPT plan.")
         try:
@@ -715,7 +779,9 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
         invocation.session(d.name, resumed=True)
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
-                                      overrides={k: v for k, v in overrides.items() if k not in bound},
+                                      account=overrides.get("chatgpt_account"),
+                                      overrides={k: v for k, v in overrides.items()
+                                                 if k not in bound and k != "chatgpt_account"},
                                       refresh_config=refresh_config, invocation=invocation)
     else:
         trusted = session.trust(cwd) is True
@@ -734,6 +800,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         runner = runtime.Agent(d)
         runner.load_config()
         problem = session.credentials_problem(runner.cfg)
+        if "chatgpt_account" in overrides and runner.cfg.get("chatgpt_account") != overrides["chatgpt_account"]:
+            problem = "Cannot use the selected ChatGPT account."
         if problem:                                  # before any request: the service would only answer 401
             from freehand.runtime import calltrace
             shutil.rmtree(d, ignore_errors=True)
@@ -787,7 +855,8 @@ def cmd_agents(args: argparse.Namespace) -> int:
     return 0
 
 
-VALUE_OPTIONS = {"-p", "--agent", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--agent", "--print", "--account", "--model", "--effort", "--provider", "--api-base",
+                 "--api-key-env"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -847,8 +916,9 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         return 2
     from freehand import session, ui
     d = None
+    account = overrides.get("chatgpt_account")
     if args.cont or args.resume is not None:
-        required = args.refresh_config or args.fork
+        required = args.refresh_config or args.fork or (args.resume is not None and account is not None)
         d = pick_session(cwd, args.resume or None, args.cont, required=required)
         if d is None and required:
             return 2
@@ -864,11 +934,18 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
         d = session.create(cwd, interactive=True, overrides=overrides)
-    # Opening for inspection is allowed during a turn. Explicit refresh needs a consistent route and
-    # transcript even for the initial read, before refresh_config rechecks them under its write lock.
+    # A selection is saved once in this session. It must not follow /new or /resume as a run override.
+    overrides = {k: v for k, v in overrides.items() if k != "chatgpt_account"}
+    # Opening for inspection is allowed during a turn. Explicit refresh or selection needs a consistent route.
     try:
-        with session.owned(d) if args.refresh_config else contextlib.nullcontext():
+        if resumed and account is not None:
+            session.select_account(d, account)
+        with session.owned(d) if args.refresh_config or account is not None else contextlib.nullcontext():
             app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
+            if account is not None and app.agent.cfg.get("chatgpt_account") != account:
+                raise runtime.SessionChanged("The selected account changed. Reopen the session before continuing.")
+        if resumed and account is not None:
+            app.account_notice = ACCOUNT_WARNING
     except (runtime.SessionBusy, runtime.SessionChanged) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -1526,9 +1603,34 @@ def speed_flags(parser: argparse.ArgumentParser, dest: str) -> None:
                        help="request Standard on OpenAI Responses")
 
 
+def account_flag(parser: argparse.ArgumentParser, help_text: str, *, root: bool = False) -> None:
+    parser.add_argument("--account", dest="session_accounts" if root else "command_accounts", action="append",
+                        default=[], metavar="ID", help=f"{help_text} (ID or unique email)")
+
+
 def _option_problem(args: argparse.Namespace) -> str | None:
     resuming = args.cont or args.resume is not None
     named = args.command == "agent" and args.action == "run"
+    if args.command == "accounts" and args.action == "default" and not args.selector.strip():
+        return "accounts default requires an ID or unique email"
+    if args.command == "login" and args.new_account and (args.service != "chatgpt" or args.key_env is not None):
+        return "--new-account is only for ChatGPT sign-in"
+    if args.account is not None:
+        if not args.account.strip():
+            return "--account requires an ID or unique email"
+        if args.command in ("login", "logout"):
+            if args.service != "chatgpt" or args.key_env is not None:
+                return "--account is only for ChatGPT sign-in"
+            if getattr(args, "new_account", False):
+                return "choose either --account or --new-account"
+        elif args.command == "models":
+            if args.sync:
+                return "--account does not apply to catalog sync"
+        elif args.command and not named:
+            return "--account requires a session, agent run, login, logout or models"
+        elif ((args.provider and args.provider != providers.RESPONSES) or args.api_key_env
+              or (args.api_base and args.api_base.rstrip("/") != auth.RESOURCE)):
+            return "--account requires a ChatGPT connection"
     if args.first is not None and args.task is not None:
         return f"give the task once: after -p, or as {args.first!r} without -p"
     if args.refresh_config and (args.command or not resuming):
@@ -1571,6 +1673,8 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--agent", help="with -p: run as the named agent (see `freehand agent list`)")
+    account_flag(parser, "choose this session's ChatGPT account; a switch on resume is saved. " + ACCOUNT_WARNING,
+                 root=True)
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=CLI_EFFORTS,
                         help="reasoning effort for this session (none: thinking off; persistent: up to 24h, "
@@ -1596,6 +1700,7 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     p.add_argument("--resource", help="the resource name in an Azure service's address (azure, azure-claude)")
     p.add_argument("--deployment", help="the deployment name an Azure service calls the model by")
     p.add_argument("--project", help="the Google Cloud project of a Vertex AI service (default GOOGLE_CLOUD_PROJECT)")
+    account_flag(p, "sign in again to a saved ChatGPT account")
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
@@ -1605,7 +1710,16 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
+    account_flag(p, "sign out of one saved ChatGPT account")
     p.set_defaults(func=cmd_logout)
+    p = sub.add_parser("accounts", help="saved ChatGPT accounts and selection for new conversations")
+    p.set_defaults(func=cmd_accounts)
+    a = p.add_subparsers(dest="action")
+    a.add_parser("list", help="list saved ChatGPT accounts (the default action)")
+    a.add_parser("default", help="set the default ChatGPT account").add_argument(
+        "selector", metavar="ID", help="account ID or unique email")
+    a.add_parser("round-robin", help="rotate accounts for new independent conversations only").add_argument(
+        "mode", choices=("on", "off"))
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
     p.add_argument("--provider", choices=list(providers.PROVIDERS),
@@ -1613,6 +1727,7 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     p.add_argument("--sync", action="store_true",
                    help="refresh models.json context windows and pricing from the model catalog (models.dev)")
     p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")
+    account_flag(p, "list models for this ChatGPT account")
     p.set_defaults(func=cmd_models)
     p = sub.add_parser("sessions", help="list, export or delete sessions")
     p.add_argument("action", nargs="?", choices=["list", "export", "rm"], default="list")
@@ -1638,6 +1753,7 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     p = a.add_parser("run", help="run a named agent in a new headless session")
     p.add_argument("name", nargs="?")
     p.add_argument("agent_task", nargs="*", metavar="TASK")
+    account_flag(p, "choose the ChatGPT account for this session")
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--model", dest="session_model", default=argparse.SUPPRESS)
     p.add_argument("--effort", dest="session_effort", choices=CLI_EFFORTS, default=argparse.SUPPRESS)
@@ -1717,7 +1833,9 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
-    problem = _option_problem(args)
+    selectors = args.session_accounts + getattr(args, "command_accounts", [])
+    args.account = selectors[0] if selectors else None
+    problem = "give --account only once" if len(selectors) > 1 else _option_problem(args)
     args.session_tier = getattr(args, "command_tier", None) or args.session_tier
     if args.command == "agent" and args.action == "run":
         # Both spellings take the same validation, supervision and launch path.
@@ -1757,6 +1875,8 @@ def _checked_dispatch(args: argparse.Namespace, invocation: supervision.Invocati
         if args.command:
             return int(args.func(args))
         return _start_session(args, invocation)
+    except auth.AuthError as exc:
+        return startup_error(str(exc), "credentials", json_run, invocation)
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         return startup_error(str(exc), "invalid_settings", json_run, invocation)
 
@@ -1768,6 +1888,8 @@ def _start_session(args: argparse.Namespace, invocation: supervision.Invocation 
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env), ("service_tier", args.session_tier)) if v}
+    if args.account is not None:
+        overrides["chatgpt_account"] = auth.Store().resolve(args.account)
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         return startup_error("--provider openai-chat needs --api-base and --model (for example --api-base "
                              "https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",

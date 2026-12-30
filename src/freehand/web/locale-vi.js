@@ -1911,4 +1911,23 @@ export default {
       + "không thay đổi. Chế độ nhanh có thể tiêu tốn nhiều hạn mức hơn hoặc tốn thêm phí. Khi đăng nhập "
       + "bằng ChatGPT, hãy chọn Ưu tiên để yêu cầu chế độ nhanh. Dịch vụ vẫn có thể dùng cấp Tiêu chuẩn. Chỉ "
       + "áp dụng cho cuộc trò chuyện mới.",
+  "ChatGPT account": "Tài khoản ChatGPT",
+  "ChatGPT accounts": "Các tài khoản ChatGPT",
+  "Add account": "Thêm tài khoản",
+  "Manage accounts": "Quản lý tài khoản",
+  "Round-robin": "Luân phiên tài khoản",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Dùng các tài khoản luân phiên cho các cuộc trò chuyện độc lập mới, trừ khi bạn chọn một tài khoản "
+      + "cụ thể. Các lần thử lại vẫn dùng cùng tài khoản.",
+  "Switch accounts between turns.": "Chuyển tài khoản giữa các lượt.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "Yêu cầu tiếp theo sẽ gửi lịch sử cuộc trò chuyện này bằng tài khoản mới. Bộ nhớ đệm câu lệnh có thể trống.",
+  "The account changed. Check the account picker and try again.":
+    "Tài khoản đã thay đổi. Hãy kiểm tra tài khoản đã chọn rồi thử lại.",
+  "Sign in again": "Đăng nhập lại",
+  "Sign out of $1?": "Đăng xuất khỏi $1?",
+  "Conversations using this account will need you to sign in again.":
+    "Bạn cần đăng nhập lại để tiếp tục các cuộc trò chuyện dùng tài khoản này.",
 };

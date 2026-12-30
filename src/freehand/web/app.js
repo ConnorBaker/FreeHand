@@ -20,6 +20,7 @@ const ICONS = {
   phone: "M8.5 3h7A1.5 1.5 0 0 1 17 4.5v15a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 19.5v-15A1.5 1.5 0 0 1 8.5 3z"
     + "M11 18h2",
   monitor: "M4 5h16v11H4zM9 20h6M12 16v4",
+  account: "M12 12a4 4 0 1 0 0-8 4 4 0 1 0 0 8M4 21a8 6 0 0 1 16 0",
   sun: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2"
     + "M4.6 19.4L6 18M18 6l1.4-1.4",
   moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
@@ -3258,7 +3259,8 @@ function drawSendButton() {
                         || pendingAttachments().length);
   const stop = busy && !typed;
   const send = $("send");
-  send.disabled = (stop && stopping) || Boolean(pendingAttachments().length);
+  send.disabled = (stop && stopping) || Boolean(pendingAttachments().length)
+    || Boolean(!stop && view.session && view.switchingAccount === view.session);
   send.classList.toggle("stopping", stop && stopping);
   send.classList.toggle("empty", !busy && !typed);
   if (send.classList.contains("stop") !== stop || !send.firstChild) {
@@ -3696,7 +3698,7 @@ async function drawService(name, fresh = false) {
 }
 
 function drawModel() {
-  const from = view.state || (view.overview && view.overview.ready ? view.overview : {});
+  const from = view.state || (view.overview && (view.overview.ready || draftAccount()) ? view.overview : {});
   const chip = $("model");
   // what was chosen while the model works shows as what the next message gets
   const next = (view.state ? view.state.pending : view.next) || {};
@@ -3727,6 +3729,97 @@ function drawModel() {
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
   drawService(from.service || "");
   chip.hidden = !from.model;
+  drawChatGPTAccount();
+}
+
+// The local id also tells apart sign-ins that report the same address (or none at all).
+function accountName(items, id) {
+  const email = items.find((a) => a.id === id)?.email;
+  if (!email) return id;
+  return items.some((a) => a.id !== id && a.email === email) ? `${email} · ${id}` : email;
+}
+
+function drawChatGPTAccount() {
+  const button = $("chatgpt-account"), accounts = view.overview?.chatgpt_accounts;
+  const id = view.session ? view.state?.chatgpt_account : draftAccounts.get(draftKey());
+  const wasDisabled = button.disabled;
+  button.hidden = !(view.session ? view.state : view.overview)?.chatgpt_available || !accounts
+    || (!id && !accounts.items.length);
+  button.disabled = atWork(view.state) || Boolean(view.sending || view.switchingAccount || view.creatingSession);
+  if (button.hidden) {
+    if (view.menuFrom === button) closeMenus();
+    button.replaceChildren();
+    button.removeAttribute("title");
+    button.removeAttribute("aria-label");
+    return;
+  }
+  const { tr } = freehandI18n;
+  let name = tr("Automatic");
+  if (id) {
+    name = accountName(accounts.items, id);
+    if (!accounts.items.some((a) => a.id === id && a.ready)) name += ` · ${tr("Needs you to sign in")}`;
+  } else if (!view.session) {
+    if (accounts.round_robin) name += ` · ${tr("Round-robin")}`;
+    else if (accounts.default) name += ` · ${accountName(accounts.items, accounts.default)}`;
+  }
+  const label = `${tr("ChatGPT account")}: ${name}`;
+  const title = atWork(view.state) ? `${label}\n${tr("Switch accounts between turns.")}` : label;
+  if (wasDisabled === button.disabled && button.title === title) return;
+  button.title = title;
+  if (view.menuFrom === button) closeMenus();
+  button.setAttribute("aria-label", label);
+  button.replaceChildren(icon("account"), el("span", "", name));
+  if (!button.disabled) button.append(icon("down"));
+}
+
+function pickChatGPTAccount() {
+  const { tr } = freehandI18n;
+  const { items, round_robin, default: preferred } = view.overview.chatgpt_accounts;
+  const load = sessionLoad, scope = modelsScope(), key = draftKey();
+  const id = view.session ? view.state.chatgpt_account : draftAccounts.get(key);
+  const current = () => load === sessionLoad && key === draftKey() && scope === modelsScope()
+    && !historyRequest && !view.sending && !view.creatingSession && !view.switchingAccount && !atWork(view.state);
+  const choose = (value) => guard(async () => {
+    if (!current()) return;
+    if (!view.session) {
+      if (value) draftAccounts.set(key, value); else draftAccounts.delete(key);
+      if (syncModels()) prefetchModels();
+      if (view.next?.model) view.next.models_scope = modelsScope();
+      drawModel();
+    } else if (value !== id) {
+      const title = tr("Switch to $1", accountName(items, value));
+      const warning = tr("The next request will send this conversation's history using the new account. "
+        + "The prompt cache may be cold.");
+      if (!await confirmDialog(title, warning, tr("Switch")) || !current() || view.state.chatgpt_account !== id) return;
+      view.switchingAccount = view.session;
+      drawChatGPTAccount();
+      drawSendButton();
+      try {
+        const { state } = await api(at("config"), { key: "chatgpt_account", value });
+        if (load !== sessionLoad || state.id !== view.session) return;
+        // A turn or connection change from another window may already have superseded this response.
+        if (!atWork(view.state) && scope === modelsScope() && view.state.chatgpt_account === id) setState(state);
+      } finally {
+        view.switchingAccount = null;
+        drawChatGPTAccount();
+        drawSendButton();
+      }
+    }
+    if (load === sessionLoad) input.focus();
+  }, true);
+  const rows = [tr("ChatGPT account")];
+  if (!view.session) {
+    const policy = round_robin ? tr("Round-robin") : tr("Default");
+    rows.push([`${tr("Automatic")} · ${policy}`, choose(null), "", "", !id]);
+  }
+  for (const item of items) {
+    if (!item.ready) continue;
+    const name = el("span", "raw", accountName(items, item.id));
+    if (item.id === preferred) name.append(` · ${tr("Default")}`);
+    rows.push([name, choose(item.id), "", "", item.id === id]);
+  }
+  rows.push("-", [tr("Manage accounts"), () => openSettings("account", "accounts")]);
+  popMenu($("chatgpt-account"), rows, "account-picker")?.setAttribute("aria-label", tr("ChatGPT account"));
 }
 
 function hint() {
@@ -3737,7 +3830,7 @@ function hint() {
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
-  $("hint").replaceChildren(el("span", "", left));
+  $("send-hint").textContent = left;
 }
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
@@ -3781,8 +3874,11 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
       : sessionGroups(o).find((p) => p.path === group.path);
     refreshSidebar = JSON.stringify(summary(view.overview)) !== JSON.stringify(summary(data));
   }
+  const accountsChanged = JSON.stringify(view.overview?.chatgpt_accounts) !== JSON.stringify(data.chatgpt_accounts);
+  if (!data.chatgpt_available || view.overview?.connection !== data.connection) draftAccounts.clear();
+  if (accountsChanged && view.menuFrom === $("chatgpt-account")) closeMenus();
   view.overview = data;
-  if (view.next?.model && view.next.models_scope !== data.models_scope) {
+  if (view.next?.model && view.next.models_scope !== draftScope(data)) {
     delete view.next.model;                          // a draft's model belongs to the connection it was picked on
     delete view.next.models_scope;
     keep("next", view.next);
@@ -3795,7 +3891,7 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   if (!view.models) prefetchModels();               // so the model picker opens with its list
   try { localStorage.setItem("freehand.cwd", data.cwd); } catch { /* not kept */ }
   applyTheme(data.theme);
-  if (!view.state || pickerName() !== previousName) drawModel();
+  if (!view.state || accountsChanged || pickerName() !== previousName) drawModel();
   $("about").textContent = "";                        // the version is in Settings, About
   drawSessions();
   if (view.sidebar && refreshSidebar) loadSidebarPage();
@@ -4676,6 +4772,10 @@ function restoreImageURLs(images) {
 }
 for (const images of Object.values(draftImages)) restoreImageURLs(images);
 const draftKey = () => view.session || `new:${place() || ""}`;
+// A choice belongs to this tab's draft, never to the next conversation in another folder or window.
+const draftAccounts = new Map();
+const draftAccount = () => draftAccounts.get(draftKey());
+const draftScope = (data) => data?.chatgpt_scopes?.[draftAccount()] || data?.models_scope;
 let draftTimer = 0;
 let firstSendDraft = null;
 let draftReady = false;
@@ -4990,6 +5090,7 @@ async function openSession(id, carry = false, onOpen) {
       draftsTouched.add(from);
       delete draftImages[from];
       delete draftFiles[from];
+      draftAccounts.delete(from);
       view.session = id;
       onOpen?.(id);                              // The draft has moved even if navigation interrupts the stream.
       keepDraft();
@@ -5093,9 +5194,11 @@ function watchServer(id, stream) {
   setTimeout(check, 1000);
 }
 
-async function createSession(picker) {
+async function createSession(picker, account) {
   const extra = window.freehandNewSession?.() || {};      // a worktree of its own, chosen under the message
-  const create = () => api("/api/sessions", { ...locationBody(), ...extra, picker });
+  const body = { ...locationBody(), ...extra, picker };
+  if (account) body.chatgpt_account = account;
+  const create = () => api("/api/sessions", body);
   const made = (id) => {
     dispatchEvent(new CustomEvent("freehand-session-created", { detail: { id, ...extra } }));
     return id;
@@ -5114,8 +5217,8 @@ async function createSession(picker) {
     const trusted = await choose("Do you trust the files in this folder?", about, [
       { value: true, label: "Yes, I trust this folder", detail: "Its AGENTS.md and project skills are loaded" },
       { value: false, label: "No", detail: "Its AGENTS.md and project skills are left out" }]);
-    if (trusted === null) return null;
-    await api("/api/trust", { cwd: view.cwd, trusted });
+    if (trusted === null || view.cwd !== body.cwd) return null;
+    await api("/api/trust", { cwd: body.cwd, trusted });
     return made((await create()).id);
   }
 }
@@ -5125,10 +5228,19 @@ async function ensureSession(onOpen, selection) {
   const load = sessionLoad;
   // the project just chosen, not the one before it; if it does not open the message is given back, not sent there
   if (view.opening && !(await view.opening.then(() => true, () => false))) return false;
-  if (load !== sessionLoad) return false;                 // navigation while waiting must not redirect this send
-  const id = await createSession(selection?.picker);
-  if (!id || load !== sessionLoad) return false;   // Navigation must not carry a different conversation's draft.
-  if (!(await openSession(id, true, onOpen))) return false;
+  if (load !== sessionLoad || view.creatingSession) return false;
+  const account = selection ? selection.account : draftAccounts.get(draftKey());
+  let id;
+  view.creatingSession = true;
+  drawChatGPTAccount();
+  try {
+    id = await createSession(selection?.picker, account);
+    if (!id || load !== sessionLoad) return false;   // Navigation must not carry a different conversation's draft.
+    if (!(await openSession(id, true, onOpen))) return false;
+  } finally {
+    view.creatingSession = false;
+    drawChatGPTAccount();
+  }
   const chosen = selection?.next || view.next || {};
   view.next = null;
   keep("next", null);
@@ -5139,6 +5251,9 @@ async function ensureSession(onOpen, selection) {
       if (view.session !== id) return false;         // Do not apply settings or send to a different conversation.
       setState(state);
     }
+  }
+  if (account && view.state.chatgpt_account !== account) {
+    throw new Error(freehandI18n.tr("The account changed. Check the account picker and try again."));
   }
   return true;
 }
@@ -5334,7 +5449,7 @@ function fileTip(name, count) {
 }
 
 addEventListener("freehand-language", () => {
-  if (view.overview) drawSessions();
+  if (view.overview) { drawSessions(); drawChatGPTAccount(); }
   for (const time of log.querySelectorAll(".foot time[datetime]")) {
     const date = new Date(time.dateTime);
     time.textContent = clockTime(date.getTime());
@@ -5690,7 +5805,7 @@ function syncWaiting(state) {
 }
 
 async function send(mode = "steer") {
-  if (view.sending) return;                           // prevent duplicate turns on rapid double-Enter
+  if (view.sending || view.creatingSession || (view.session && view.switchingAccount === view.session)) return;
   if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   if (attachmentReads.some((r) => r.key === draftKey() && r.error)) {
     notice("Some attachments could not be added. Remove or reattach the failed files before sending.");
@@ -5710,7 +5825,7 @@ async function send(mode = "steer") {
   }
   // nothing to send it with yet: the way to connect comes first, before any question about the folder, and what
   // was written stays where it is
-  if (!view.session && view.overview && view.overview.ready === false) {
+  if (!view.session && view.overview && view.overview.ready === false && !draftAccount()) {
     notice(NEEDS_MODEL);
     $("notice").firstChild.dataset.needsModel = "";  // the language of the page may change its words
     connect("chatgpt");
@@ -5723,14 +5838,17 @@ async function send(mode = "steer") {
     return;
   }
   // Keep the displayed default and any explicit pick across image resizing, trust prompts and overview refreshes.
+  const accountAtSend = view.session ? view.state?.chatgpt_account : undefined;
   const selection = !view.session && view.overview?.connection ? {
-    picker: { connection: pickerConnection(), models_scope: modelsScope(), model: view.overview.model },
-    next: { ...view.next }
+    picker: { connection: pickerConnection(), models_scope: modelsScope(), model: nextModel().model,
+      round_robin: view.overview.chatgpt_accounts?.round_robin },
+    next: { ...view.next }, account: draftAccounts.get(draftKey())
   } : null;
   // A model switch or restored draft may have a tighter budget than the initial attachment.
   const budget = imageBudget(), draft = view.images;
   if (draft.some(image => image.size > budget)) {
     view.sending = true;
+    drawChatGPTAccount();
     try {
       for (const [i, image] of draft.entries()) {
         if (!(image.size > budget)) continue;
@@ -5741,13 +5859,14 @@ async function send(mode = "steer") {
         drawThumbs();
       }
     } catch (error) { notice(error.message); return; }
-    finally { view.sending = false; }
+    finally { view.sending = false; drawChatGPTAccount(); }
     if (input.value.trim() !== text || imageBudget() !== budget || attachmentReads.some(r => r.key === draftKey())) {
       return;
     }
   }
   const submission = globalThis.crypto?.randomUUID?.() || true;
   view.sending = submission;
+  drawChatGPTAccount();
   view.sentAt = Date.now();
   const literal = !input.value.startsWith("/") && SESSION_COMMANDS.has(text.split(/\s/, 1)[0]);
   window.freehandSuggestions?.cancel();  // Clearing the sent draft must not revive the previous turn's hint.
@@ -5812,6 +5931,8 @@ async function send(mode = "steer") {
     view.sentPics = pics;
     const body = { mode, text: message, images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
+    const expected = accountAtSend === undefined ? sentState?.chatgpt_account : accountAtSend;
+    if (expected !== undefined) body.expected_account = expected || "";
     const previews = sentImageURLs;
     if (literal) body.literal = true;
     if (submission !== true) body.submission = submission;
@@ -5868,6 +5989,7 @@ async function send(mode = "steer") {
     first?.querySelector(".starting")?.remove();
     acceptFirstDraft(submission);
     if (view.sending === submission) view.sending = false;
+    drawChatGPTAccount();
   }
 }
 
@@ -5890,7 +6012,7 @@ const runShell = async (text) => {
   } catch (err) {
     notice(err.message);
     return;
-  } finally { view.sending = false; }
+  } finally { view.sending = false; drawChatGPTAccount(); }
   try {
     log.querySelector(".welcome")?.remove();
     sentSession = view.session;
@@ -6104,7 +6226,7 @@ const nextModel = () => ({ model: view.next?.model || view.overview?.model,
                            reasoning_effort: view.next?.reasoning_effort || view.overview?.reasoning_effort });
 const chooseNext = (key, value, scope) => {
   view.next = { ...(view.next || {}), [key]: value };
-  if (key === "model") view.next.models_scope = scope ?? view.overview?.models_scope;
+  if (key === "model") view.next.models_scope = scope ?? modelsScope();
   keep("next", view.next);
   drawModel();
 };
@@ -6113,9 +6235,10 @@ const chooseNext = (key, value, scope) => {
 // at once with the list fetched last (the server keeps it too: a gateway's takes seconds), and a fresh list, fetched
 // as it opens, takes its place.
 const fetchModels = () => (view.session ? api(at("models"))
-  : api(withCwd("/api/models")).then((got) => ({ ...got, current: nextModel().model })));
+  : api(withCwd(draftAccount() ? `/api/models?chatgpt_account=${encodeURIComponent(draftAccount())}` : "/api/models"))
+    .then((got) => ({ ...got, current: nextModel().model })));
 
-const modelsScope = () => (view.session ? view.state : view.overview)?.models_scope;
+const modelsScope = () => view.session ? view.state?.models_scope : draftScope(view.overview);
 const modelsContext = () => JSON.stringify([view.session, modelsScope()]);
 
 function clearModelList() {
@@ -7094,7 +7217,7 @@ const tryAgain = guard(async (turn, button) => {
   button.disabled = true;
   button.textContent = "Retrying…";
   try {
-    await api(at("resume"), { turn });
+    await api(at("resume"), { turn, expected_account: view.state?.chatgpt_account || "" });
     if (load === sessionLoad) input.focus();
   } catch (error) {
     button.disabled = false;
@@ -7341,7 +7464,7 @@ async function openSettings(tab = null, adding = null) {
       account() {
         const modelSettings = el("div", "settings-more model-settings");
         pane.append(modelSettings);
-        window.freehandWorkbench?.render("models", modelSettings, {connectionId: modelConnection,
+        window.freehandWorkbench?.render("models", modelSettings, { connectionId: modelConnection, settings: data,
           selected: (id) => { modelConnection = id; }, saved: async () => {
           if (!alive()) return;
           data = await api(settingsUrl);
@@ -7661,6 +7784,8 @@ async function openSettings(tab = null, adding = null) {
 }
 
 function connect(which) {
+  if (which === "chatgpt" && (view.state || view.overview)?.chatgpt_available
+      && view.overview?.chatgpt_accounts?.items.length) return openSettings("account", "accounts");
   openSettings("account", which === "more" || !which ? "pick" : which);
 }
 
@@ -7867,6 +7992,7 @@ for (const kind of ["mouseenter", "focus"]) {
   $("service").addEventListener(kind, () => drawService(serviceLimits.name || "", true));
 }
 $("model").addEventListener("click", () => pickModelAndEffort());
+$("chatgpt-account").addEventListener("click", pickChatGPTAccount);
 $("drawer-close").addEventListener("click", closeDrawer);
 $("latest").addEventListener("click", () => {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) { toBottom(); return; }

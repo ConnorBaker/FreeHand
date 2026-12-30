@@ -737,22 +737,27 @@ def recover_switch(root: Path) -> None:
     intent.unlink()
 
 
-def plan_signs(cfg: dict[str, Any]) -> bool:
-    """Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own address gets it, and not when the
-    config names a key of its own (`--api-key-env`): a gateway or a local server set as api_base must never be sent
-    the person's ChatGPT token. auth "chatgpt" asks for it outright."""
-    if str(cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
+def chatgpt_available(cfg: dict[str, Any]) -> bool:
+    """A saved subscription may only be selected on a direct ChatGPT-capable connection."""
+    default = _providers.Responses
+    if ((cfg.get("provider") or default.name) != default.name or cfg.get("gateway")
+            or str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base):
         return False
-    mode = str(cfg.get("auth") or "auto")
+    mode = cfg.get("auth") or "auto"
+    env = cfg.get("api_key_env")
+    return mode == "chatgpt" or (mode == "auto" and (not env or env == default.api_key_env))
+
+
+def plan_signs(cfg: dict[str, Any]) -> bool:
+    """A pin is a billing choice, not a hint. Sign-out must not fall through to a different plan or API key."""
+    if (cfg.get("provider") or _providers.RESPONSES) != _providers.RESPONSES:
+        return False
+    mode = cfg.get("auth") or "auto"
     if mode != "auto":
         return mode == "chatgpt"
-    default = _providers.get(_providers.RESPONSES)
-    if str(cfg.get("api_base") or default.api_base).rstrip("/") != default.api_base.rstrip("/"):
+    if not chatgpt_available(cfg):
         return False
-    env = cfg.get("api_key_env")
-    if env and env != default.api_key_env and _providers.api_key(str(env)):
-        return False
-    return _auth.Store().has_login()
+    return "chatgpt_account" in cfg or _auth.Store().has_login()
 
 
 def supports_persistent(cfg: dict[str, Any]) -> bool:
@@ -805,6 +810,7 @@ class Agent:
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._implicit_account: str | None = None
         self.run_cost_known = True
         self.last_service_tier: str | None = None
         self.prompt: str = ""
@@ -1116,6 +1122,13 @@ class Agent:
             cfg["api_key_env"] = None
         self.cfg = cfg
         self._websocket_retry_setting(data)
+        if ("chatgpt_account" not in cfg and not cfg.get("chatgpt_unassigned") and chatgpt_available(cfg)
+                and self.h.parent == _auth.home() / "sessions"
+                and (account := _auth.Store().default_account(legacy=True))):
+            self.cfg["chatgpt_account"] = account
+            self._implicit_account = account
+        else:
+            self._implicit_account = None
 
     def _websocket_retry_setting(self, saved: dict[str, Any]) -> None:
         # Pre-option sessions must not need a migration. Only the owning Freehand home can opt them in;
@@ -1145,8 +1158,18 @@ class Agent:
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
-    def session_config(self) -> dict[str, Any]:
-        """Check the saved connection without adopting another client's settings into this process."""
+    def use_account(self, account: str) -> None:
+        """Only called between turns, after an explicit change has reached the saved configuration."""
+        if self.cfg.get("chatgpt_account") != account:
+            self.close_transport()
+            self._ws_off = False
+        self.cfg["chatgpt_account"] = account
+        self.cfg.pop("chatgpt_unassigned", None)
+        self._implicit_account = None
+        self.meta["auth"] = "chatgpt"
+
+    def session_config(self, *, sync_account: bool = False) -> dict[str, Any]:
+        """Only idle observers can follow a changed account. Writers must still match the displayed route."""
         if (self.state_dir / "api-switch.json").exists():
             raise SessionChanged("API switch in progress; reopen the session before continuing.")
         try:
@@ -1168,6 +1191,11 @@ class Agent:
 
         if route(cfg) != route(self.cfg):
             raise SessionChanged("The session connection changed; reopen the session before continuing.")
+        account = cfg.get("chatgpt_account", self._implicit_account)
+        if account != self.cfg.get("chatgpt_account"):
+            if not (sync_account and chatgpt_available(cfg) and isinstance(account, str) and account):
+                raise SessionChanged("The ChatGPT account changed. Reopen this conversation before continuing.")
+            self.use_account(account)
         return cfg
 
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
@@ -1522,10 +1550,23 @@ class Agent:
     def _usage_checkpoint(self) -> dict[str, Any]:
         return _recovery.usage_checkpoint(self.meta, self.active_goal)
 
+    def _pin_account(self, saved: dict[str, Any]) -> None:
+        # Opening another client's conversation is read-only. Bind pre-picker sessions under ownership,
+        # including sessions that were created before their first sign-in. Never allocate on a retry.
+        if ("chatgpt_account" in saved or not chatgpt_available(self.cfg)
+                or self.h.parent != _auth.home() / "sessions"):
+            return
+        account = self._implicit_account or _auth.Store().default_account(legacy=not saved.get("chatgpt_unassigned"))
+        if account:
+            saved.pop("chatgpt_unassigned", None)
+            write_json(self.h / "config.json", {**saved, "chatgpt_account": account})
+            self.use_account(account)
+
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
         saved = self.session_config()
         self._websocket_retry_setting(saved)
+        self._pin_account(saved)
         # Never relax a live limit, but honor a cap tightened on disk while a managed client was idle.
         if self.h.parent == _auth.home() / "sessions" and saved.get("max_cost_usd") is not None:
             active = self.cfg.get("max_cost_usd")
@@ -1646,7 +1687,10 @@ class Agent:
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
         if plan_signs(self.cfg):
-            return _auth.Store().access_token(force_refresh), "chatgpt"
+            account = self.cfg.get("chatgpt_account")
+            if "chatgpt_account" in self.cfg and (not account or not chatgpt_available(self.cfg)):
+                raise _auth.NeedLogin("Invalid ChatGPT account or connection; select a saved account again.")
+            return _auth.Store(account=account).access_token(force_refresh), "chatgpt"
         if mode in ("auto", "api_key"):
             key = _providers.request_key(_providers.key_env(self.cfg, self.provider))
             if key:
@@ -2759,6 +2803,8 @@ class Agent:
         with self._session_lock():
             self.last_stop = None
             resumed = self.start()
+            if self.h.parent == _auth.home() / "sessions":
+                self._pin_account(self.session_config())
             # A bare runtime restart has no new user input, even after a request-only refusal.
             if self.meta.get("conversation_stop") or self.meta["status"] == "stopped_refusal":
                 self.turn_start_meta = self.meta.copy()

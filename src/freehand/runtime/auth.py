@@ -182,12 +182,23 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
-class Store:
-    """auth.json: {"active": <subject>, "accounts": {<subject>: record}}, plus a stable per-install host ID."""
+def _account_id(key: str, record: dict[str, Any]) -> str:
+    # A session stores neither an email nor the service's subject/client IDs. Old registrations need no migration.
+    identity = [record.get("subject") or key, record.get("client_id")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:12]
 
-    def __init__(self, root: Path | None = None) -> None:
+
+def _ready(record: dict[str, Any] | None) -> bool:
+    return bool(record and record.get("refresh_token") and record.get("plan_usage"))
+
+
+class Store:
+    """The active registration is the default. A store bound to a local ID never follows a new default."""
+
+    def __init__(self, root: Path | None = None, *, account: str | None = None) -> None:
         self.root = Path(root) if root else home()
         self.path = self.root / "auth.json"
+        self.account = account
 
     def load(self) -> dict[str, Any]:
         try:
@@ -214,6 +225,10 @@ class Store:
 
     def host_id(self) -> str:
         """Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in."""
+        with self._locked():
+            return self._host_id()
+
+    def _host_id(self) -> str:
         path = self.root / "host_id"
         try:
             value = path.read_text(encoding="utf-8").strip()
@@ -225,13 +240,103 @@ class Store:
         self._write_private(path, value + "\n")
         return value
 
+    @staticmethod
+    def _key(data: dict[str, Any], account: str | None) -> str | None:
+        if account is None:
+            return data["active"]
+        keys = [k for k, v in data["accounts"].items() if _account_id(k, v) == account]
+        return keys[0] if len(keys) == 1 else None
+
     def active(self) -> dict[str, Any] | None:
         data = self.load()
-        return data["accounts"].get(data["active"]) if data["active"] else None
+        return data["accounts"].get(self._key(data, self.account))
 
     def has_login(self) -> bool:
-        acct = self.active()
-        return bool(acct and acct.get("refresh_token") and acct.get("plan_usage"))
+        return _ready(self.active())
+
+    def accounts(self) -> dict[str, Any]:
+        """The complete public picker payload. Never return a credential record, even for a signed-out account."""
+        data = self.load()
+        items = []
+        default = None
+        for key, acct in data["accounts"].items():
+            ident = _account_id(key, acct)
+            if key == data["active"]:
+                default = ident
+            items.append({"id": ident, "email": str(acct.get("email") or ""),
+                          "signed_in": bool(acct.get("refresh_token")), "ready": _ready(acct)})
+        return {"items": items, "default": default, "round_robin": data.get("round_robin") is True}
+
+    @staticmethod
+    def _resolve(data: dict[str, Any], selector: str, ready: bool) -> str:
+        if not isinstance(selector, str) or not selector.strip():
+            raise AuthError("Choose a saved ChatGPT account.")
+        name = selector.strip().casefold()
+        matches = [key for key, acct in data["accounts"].items()
+                   if name in (_account_id(key, acct), str(acct.get("email") or "").casefold())]
+        if not matches:
+            raise AuthError("No such ChatGPT account. See `freehand accounts`.")
+        if len(matches) > 1:
+            raise AuthError("That name matches several ChatGPT accounts. Choose a unique account ID.")
+        key = matches[0]
+        if ready and not _ready(data["accounts"][key]):
+            raise AuthError("Sign in to that ChatGPT account and allow plan usage first.")
+        return key
+
+    def resolve(self, selector: str, *, ready: bool = True) -> str:
+        data = self.load()
+        key = self._resolve(data, selector, ready)
+        return _account_id(key, data["accounts"][key])
+
+    def set_default(self, selector: str) -> None:
+        with self._locked():
+            data = self.load()
+            key = self._resolve(data, selector, True)
+            if key != data["active"]:
+                # Don't silently move the transcript of a pre-picker session when changing the default.
+                if data["active"] in data["accounts"]:
+                    data.setdefault("legacy_account", data["active"])
+                data["active"] = key
+                self.save(data)
+
+    def set_round_robin(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise AuthError("Round-robin must be on or off.")
+        with self._locked():
+            data = self.load()
+            if data.get("round_robin") is not enabled:
+                data["round_robin"] = enabled
+                data.pop("last_assigned", None)
+                self.save(data)
+
+    def default_account(self, *, legacy: bool = False) -> str | None:
+        """Look up a registration without allocating a slot. Old conversations keep their original default
+        even if it has since been signed out: only an explicit choice can move their history."""
+        data = self.load()
+        original = legacy and "legacy_account" in data
+        key = data["legacy_account"] if original else data["active"]
+        acct = data["accounts"].get(key)
+        if not acct or (not original and not _ready(acct)):
+            return None
+        return _account_id(key, acct)
+
+    def new_account(self) -> str | None:
+        """Allocate once per new independent conversation. Never called by previews, requests or retries."""
+        data = self.load()
+        if data.get("round_robin") is True:
+            with self._locked():
+                data = self.load()
+                keys = [k for k, v in data["accounts"].items() if _ready(v)]
+                if keys and data.get("round_robin") is True:
+                    last = data.get("last_assigned")
+                    first = data["active"] if data["active"] in keys else keys[0]
+                    key = keys[(keys.index(last) + 1) % len(keys)] if last in keys else first
+                    data["last_assigned"] = key
+                    self.save(data)
+                    return _account_id(key, data["accounts"][key])
+        key = data["active"]
+        acct = data["accounts"].get(key)
+        return _account_id(key, acct) if _ready(acct) else None
 
     def api_keys(self) -> dict[str, str]:
         """API keys saved with `freehand login <provider>`, each under the name of the environment variable it
@@ -270,17 +375,21 @@ class Store:
 
     def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""
-        acct = self.active()
-        if not acct or not acct.get("refresh_token"):
-            raise NeedLogin("not signed in with ChatGPT; run `freehand login`")
+        data = self.load()
+        key = self._key(data, self.account)
+        acct = data["accounts"].get(key)
+        hint = (f"run `freehand login --account {self.account}`" if self.account and acct else "run `freehand login`")
+        if not _ready(acct):
+            raise NeedLogin(f"not signed in with ChatGPT or plan usage not enabled; {hint}")
+        ident = _account_id(key, acct)
         if not force_refresh and float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time():
             return acct["access_token"]
         seen = acct.get("access_token")
         with self._locked():
             data = self.load()                       # another process may have refreshed while we waited
-            acct = data["accounts"].get(data["active"]) if data["active"] else None
-            if not acct or not acct.get("refresh_token"):
-                raise NeedLogin("not signed in with ChatGPT; run `freehand login`")
+            acct = data["accounts"].get(key)
+            if not _ready(acct) or _account_id(key, acct) != ident:
+                raise NeedLogin(f"the selected ChatGPT account needs authorization; {hint}")
             fresh = float(acct.get("expires_at") or 0) - REFRESH_MARGIN_S > time.time()
             if fresh and (not force_refresh or acct.get("access_token") != seen):
                 return acct["access_token"]
@@ -294,12 +403,14 @@ class Store:
                 if code in TERMINAL_REFRESH_ERRORS:
                     _clear_tokens(acct)
                     self.save(data)
-                    raise NeedLogin(f"the ChatGPT sign-in is no longer valid ({code}); run `freehand login`") from None
+                    raise NeedLogin(f"the ChatGPT sign-in is no longer valid ({code}); {hint}") from None
                 raise AuthError(f"token refresh failed (HTTP {exc.code}, {code or 'no error code'})") from None
             except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
                 raise AuthError(f"token refresh failed ({exc.__class__.__name__})") from None
             _apply_token_response(acct, token)
             self.save(data)
+            if not _ready(acct):
+                raise NeedLogin(f"ChatGPT plan usage is no longer enabled; {hint}")
             return acct["access_token"]
 
 
@@ -407,6 +518,8 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
     """Run the browser sign-in. Returns (account record, first_sign_in)."""
     host_id = store.host_id()
     existing = None if new_account else store.active()
+    if store.account is not None and (new_account or not existing):
+        raise AuthError("Choose a saved registration or add a new account, not both.")
     reauth = bool(existing and existing.get("client_id"))
     client_id = existing["client_id"] if reauth else DYNAMIC_CLIENT_ID
     verifier = b64url(secrets.token_bytes(32))
@@ -454,25 +567,44 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
     claims = check_id_token(token["id_token"], issued, nonce)
     if reauth and existing.get("subject") and claims["sub"] != existing["subject"]:
         raise AuthError("signed in as a different account; use `freehand login --new-account` to add it")
-    data = store.load()
-    acct = data["accounts"].get(claims["sub"]) or {}
-    first = not acct.get("client_id")
-    acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
-                client_id=issued, ext_agent_host_id=host_id)
-    _apply_token_response(acct, token)
-    data["accounts"][claims["sub"]] = acct
-    data["active"] = claims["sub"]
-    store.save(data)
+    # The browser may have been open for minutes. Merge only this verified registration, under the
+    # same lock as refresh, logout, allocation and API-key changes. A second workspace can share a subject.
+    with store._locked():
+        data = store.load()
+        records = data["accounts"]
+        sub = claims["sub"]
+        key = next((k for k, v in records.items()
+                    if v.get("subject") == sub and v.get("client_id") == issued), None)
+        if reauth and key is None:
+            raise AuthError("The selected ChatGPT registration changed during sign-in. Try again.")
+        first = key is None
+        if first:
+            key = sub if sub not in records else uuid.uuid4().hex
+        acct = records.setdefault(key, {})
+        acct.update(subject=sub, email=claims.get("email"), issuer=claims.get("iss"),
+                    client_id=issued, ext_agent_host_id=host_id)
+        _apply_token_response(acct, token)
+        if data["active"] not in records:
+            data["active"] = key
+        store.save(data)
     return acct, first
 
 
 def logout(store: Store) -> bool:
     """Revoke the refresh token, then clear the tokens. Keeps the issued client ID and the host ID.
     Returns whether revocation was confirmed."""
-    data = store.load()
-    acct = data["accounts"].get(data["active"]) if data["active"] else None
-    if not acct or not acct.get("refresh_token"):
-        return True
+    with store._locked():
+        data = store.load()
+        acct = data["accounts"].get(store._key(data, store.account))
+        if not acct or not acct.get("refresh_token"):
+            return True
+        revoked = _revoke(acct)
+        _clear_tokens(acct)
+        store.save(data)
+        return revoked
+
+
+def _revoke(acct: dict[str, Any]) -> bool:
     revoked = False
     for attempt in range(3):
         try:
@@ -487,8 +619,6 @@ def logout(store: Store) -> bool:
         except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, KeyError):
             pass
         time.sleep(1.0 * (attempt + 1))
-    _clear_tokens(acct)
-    store.save(data)
     return revoked
 
 

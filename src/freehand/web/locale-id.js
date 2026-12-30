@@ -1933,4 +1933,24 @@ export default {
       + "cepat dapat menghabiskan lebih banyak kuota atau menambah biaya. Jika masuk dengan ChatGPT, pilih "
       + "Prioritas untuk meminta mode cepat. Layanan mungkin tetap menggunakan tingkat Standar. Hanya "
       + "berlaku untuk percakapan baru.",
+  "ChatGPT account": "Akun ChatGPT",
+  "ChatGPT accounts": "Akun ChatGPT",
+  "Add account": "Tambah akun",
+  "Manage accounts": "Kelola akun",
+  "Round-robin": "Rotasi akun",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Gunakan akun secara bergiliran untuk percakapan baru yang terpisah, kecuali jika Anda memilih akun "
+      + "tertentu. Percobaan ulang tetap menggunakan akun yang sama.",
+  "Switch accounts between turns.": "Ganti akun di antara giliran.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "Permintaan berikutnya akan mengirim riwayat percakapan ini menggunakan akun baru. Cache prompt "
+      + "mungkin masih kosong.",
+  "The account changed. Check the account picker and try again.":
+    "Akun telah berubah. Periksa pilihan akun dan coba lagi.",
+  "Sign in again": "Masuk lagi",
+  "Sign out of $1?": "Keluar dari $1?",
+  "Conversations using this account will need you to sign in again.":
+    "Anda harus masuk lagi untuk melanjutkan percakapan yang menggunakan akun ini.",
 };

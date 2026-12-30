@@ -1963,4 +1963,24 @@ export default {
       + "unverändert. Der Schnellmodus kann mehr Kontingent verbrauchen oder mehr kosten. Bei Anmeldung über "
       + "ChatGPT wähle „Priorität“, um den Schnellmodus anzufordern. Der Dienst kann trotzdem mit „Standard“ "
       + "antworten. Gilt nur für neue Unterhaltungen.",
+  "ChatGPT account": "ChatGPT-Konto",
+  "ChatGPT accounts": "ChatGPT-Konten",
+  "Add account": "Konto hinzufügen",
+  "Manage accounts": "Konten verwalten",
+  "Round-robin": "Reihum",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Für neue unabhängige Unterhaltungen die Konten reihum nutzen, sofern du keines auswählst. Bei "
+      + "erneuten Versuchen bleibt das Konto gleich.",
+  "Switch accounts between turns.": "Wechsle das Konto zwischen zwei Runden.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "Die nächste Anfrage sendet den Verlauf dieser Unterhaltung über das neue Konto. Der Prompt-Cache "
+      + "ist dann möglicherweise leer.",
+  "The account changed. Check the account picker and try again.":
+    "Das Konto hat sich geändert. Prüfe die Kontoauswahl und versuche es erneut.",
+  "Sign in again": "Erneut anmelden",
+  "Sign out of $1?": "Von $1 abmelden?",
+  "Conversations using this account will need you to sign in again.":
+    "Um Unterhaltungen mit diesem Konto fortzusetzen, musst du dich erneut anmelden.",
 };

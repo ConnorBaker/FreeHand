@@ -1738,4 +1738,18 @@ export default {
     + "Applies to new conversations only."]:
     "「未指定」ではティアを送信しません。モデルと推論の強度は変わりません。高速モードでは利用枠の消費量や料金が増える場合があります。ChatGPT "
       + "でログインしている場合は、「優先」を選ぶと高速モードをリクエストできます。ただし、サービスが「標準」で応答する場合もあります。新しい会話にのみ適用されます。",
+  "ChatGPT account": "ChatGPT アカウント",
+  "ChatGPT accounts": "ChatGPT アカウント",
+  "Add account": "アカウントを追加",
+  "Manage accounts": "アカウントを管理",
+  "Round-robin": "ラウンドロビン",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]: "アカウントを指定しない限り、新しい独立した会話ごとに各アカウントを順番に使います。再試行時には同じアカウントを使います。",
+  "Switch accounts between turns.": "アカウントの切り替えはターンの合間に行ってください。",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]: "次のリクエストでは、新しいアカウントでこの会話の履歴を送信します。プロンプトのキャッシュを再利用できない場合があります。",
+  "The account changed. Check the account picker and try again.": "アカウントが変更されました。アカウントの選択を確認してから、もう一度お試しください。",
+  "Sign in again": "再ログイン",
+  "Sign out of $1?": "$1 からログアウトしますか？",
+  "Conversations using this account will need you to sign in again.": "このアカウントを使う会話を続けるには、再ログインが必要です。",
 };

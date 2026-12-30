@@ -1,0 +1,233 @@
+"""Saved ChatGPT accounts are chosen by the person, not by a turn, retry, or model picker."""
+import io
+import json
+
+import pytest
+from rich.console import Console
+
+from fakes import signed_in_store
+from freehand import cli, session, ui
+from freehand.runtime import auth
+
+
+@pytest.fixture
+def ids(isolated_home, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FREEHAND_SESSION", raising=False)
+    signed_in_store(isolated_home)
+    store = auth.Store()
+    data = store.load()
+    data["accounts"]["user-2"] = dict(data["accounts"]["user-1"], subject="user-2", client_id="second-registration",
+                                       email="other@example.com")
+    store.save(data)
+    accounts = {a["email"]: a["id"] for a in store.accounts()["items"]}
+    return accounts["dev@example.com"], accounts["other@example.com"]
+
+
+def saved(d):
+    return json.loads((d / "config.json").read_text(encoding="utf-8"))
+
+
+def terminal(tmp_path, account):
+    d = session.create(tmp_path, interactive=True, overrides={"chatgpt_account": account})
+    app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=200))
+    app.wait = lambda label, work: (True, work())
+    return app
+
+
+def test_saved_accounts_and_status_identify_the_default_without_credentials(ids, capsys):
+    first, second = ids
+    for args in (["accounts"], ["accounts", "list"], ["status"]):
+        assert cli.main(args) == 0
+        text = capsys.readouterr().out
+        assert "Round-robin: off" in text
+        assert any(first in line and "dev@example.com" in line and "default" in line for line in text.splitlines())
+        assert any(second in line and "other@example.com" in line for line in text.splitlines())
+        for item in auth.Store().load()["accounts"].values():
+            assert not any(item[k] in text for k in ("subject", "client_id", "refresh_token", "access_token"))
+    assert cli.main(["accounts", "default", "other@example.com"]) == 0
+    assert auth.Store().accounts()["default"] == second
+    for mode in ("on", "off"):
+        assert cli.main(["accounts", "round-robin", mode]) == 0
+        assert auth.Store().accounts()["round_robin"] is (mode == "on")
+    assert cli.main(["accounts", "default", "unknown"]) != 0
+    assert auth.Store().accounts()["default"] == second
+
+
+def test_login_logout_choose_one_registration_in_cli_and_terminal(ids, tmp_path, monkeypatch):
+    first, second = ids
+    called = []
+
+    def login(store, *, new_account=False, **kwargs):
+        called.append("add" if new_account else ("login", store.active()["email"]))
+        return store.active(), False
+
+    def logout(store):
+        called.append(("logout", store.active()["email"]))
+        return True
+
+    monkeypatch.setattr(auth, "login", login)
+    monkeypatch.setattr(auth, "logout", logout)
+    assert cli.main(["login", "--new-account"]) == 0
+    assert cli.main(["login", "--account", second]) == 0
+    assert cli.main(["logout", "--account", "other@example.com"]) == 0
+    app = terminal(tmp_path, second)
+    app.handle("/account add")
+    app.select = lambda *args, **kwargs: 0
+    app.handle("/login")  # This conversation's account, not the default.
+    app.handle(f"/logout {second}")
+    assert called == ["add", ("login", "other@example.com"), ("logout", "other@example.com")] * 2
+    assert cli.main(["logout", "--account", "missing"]) != 0 and len(called) == 6
+    assert auth.Store().accounts()["default"] == first
+
+
+@pytest.mark.parametrize("args", [
+    ["login", "--new-account", "--account", "one"], ["logout", "openai", "--account", "one"],
+    ["--account", "one", "login", "--key-env", "KEY"], ["--account", "one", "logout", "--account", "two"],
+    ["accounts", "round-robin", "maybe"], ["--account", "  "], ["--account", "one", "status"],
+])
+def test_inapplicable_or_malformed_account_options_are_errors(args, monkeypatch):
+    monkeypatch.setattr(cli, "_checked_dispatch", lambda *a: pytest.fail("should stop at argument validation"))
+    with pytest.raises(SystemExit) as problem:
+        cli.main(args)
+    assert problem.value.code == 2
+
+
+def test_headless_new_named_continue_and_fork_save_only_the_selected_account(ids, isolated_home, monkeypatch, capsys):
+    first, second = ids
+    agents = isolated_home / "agents"
+    agents.mkdir()
+    (agents / "reviewer.md").write_text("Review this.", encoding="utf-8")
+    seen = []
+
+    def run(agent, **kwargs):
+        agent.start()
+        agent.turn_start_meta = agent.meta.copy()
+        agent.meta.update(status="done", finish_summary="ok")
+        seen.append((agent.h, session.account_id(agent.cfg)))
+        return 0
+
+    def submit(agent, message, **kwargs):
+        agent.turn_start_meta = agent.meta.copy()
+        seen.append((agent.h, session.account_id(agent.cfg)))
+        return "replied", "ok"
+
+    monkeypatch.setattr(ui.Agent, "run", run)
+    monkeypatch.setattr(ui.Agent, "submit", submit)
+    assert cli.main(["--account", "other@example.com", "-p", "hello"]) == 0
+    d = seen[-1][0]
+    assert seen[-1] == (d, second) and saved(d)["chatgpt_account"] == second
+    assert "other@example.com" not in (d / "task.md").read_text(encoding="utf-8")
+    (d / "messages.json").write_text('[{"time": 1, "text": "hello"}]', encoding="utf-8")
+    assert cli.main(["-c", "--account", first, "-p", "switch"]) == 0
+    assert seen[-1] == (d, first) and saved(d)["chatgpt_account"] == first
+    assert "history" in capsys.readouterr().err
+    assert cli.main(["--resume", d.name, "--fork", "--account", second, "-p", "fork"]) == 0
+    branch = seen[-1][0]
+    assert branch != d and saved(branch)["chatgpt_account"] == second and saved(d)["chatgpt_account"] == first
+    assert cli.main(["--resume", branch.name, "-p", "again"]) == 0 and seen[-1] == (branch, second)
+    for args in (["--account", second, "--agent", "reviewer", "-p", "task"],
+                 ["agent", "run", "reviewer", "task", "--account", second]):
+        assert cli.main(args) == 0
+        assert session.info(seen[-1][0])["agent"] == "reviewer" and seen[-1][1] == second
+    assert auth.Store().accounts()["default"] == first
+
+
+def test_missing_or_ambiguous_account_does_not_start_or_change_a_session(ids, tmp_path, monkeypatch, capsys):
+    first, _ = ids
+    d = session.create(tmp_path, interactive=True, overrides={"chatgpt_account": first})
+    store = auth.Store()
+    data = store.load()
+    data["accounts"]["user-2"]["email"] = "dev@example.com"
+    store.save(data)
+    monkeypatch.setattr(ui, "run_headless", lambda *a, **kw: pytest.fail("should not send"))
+    for arg in ("missing", "dev@example.com"):
+        assert cli.main(["--account", arg, "--resume", d.name, "--fork", "--json", "-p", "test"]) == 2
+        assert json.loads(capsys.readouterr().out)["status"] == "error"
+    assert list(session.sessions_dir().iterdir()) == [d] and saved(d)["chatgpt_account"] == first
+
+
+def test_interactive_resume_selection_does_not_follow_new_or_resume(ids, tmp_path, monkeypatch):
+    first, second = ids
+    d = session.create(tmp_path, interactive=True, overrides={"chatgpt_account": first})
+    other = session.create(tmp_path, interactive=True, overrides={"chatgpt_account": first})
+    (other / "messages.json").write_text('[{"time": 1, "text": "hello"}]', encoding="utf-8")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    def run(app):
+        assert app.dir == d and app.first == "hello" and saved(d)["chatgpt_account"] == second
+        assert "chatgpt_account" not in app.run_overrides and "chatgpt_account" not in app.overrides
+        app.select = lambda *args, **kwargs: 0
+        app.handle("/resume")
+        assert app.dir == other and session.account_id(app.agent.cfg) == first
+        app.handle("/new")
+        assert app.dir != other and session.account_id(app.agent.cfg) == first
+        return 0
+
+    monkeypatch.setattr(ui.Interactive, "run", run)
+    assert cli.main(["--account", second, "--resume", d.name, "hello"]) == 0
+    assert saved(other)["chatgpt_account"] == first and saved(d)["chatgpt_account"] == second
+
+
+def test_terminal_picker_management_status_and_busy_guard(ids, tmp_path):
+    first, second = ids
+    app = terminal(tmp_path, first)
+
+    def pick(title, rows, **options):
+        assert "history" in options["subtitle"] and "cache" in options["subtitle"]
+        return next(i for i, (label, _) in enumerate(rows) if second in label)
+
+    app.select = pick
+    app.handle("/account")
+    assert saved(app.dir)["chatgpt_account"] == second
+    app.handle("/status")
+    text = app.c.file.getvalue()
+    assert f"{second} other@example.com (assigned" in " ".join(text.split()) and "cache may be cold" in text
+    assert auth.Store().accounts()["default"] == first
+    app.busy = True
+    app.handle(f"/account {first}")
+    assert saved(app.dir)["chatgpt_account"] == second
+    app.busy = False
+    app.handle("/account dev@example.com")
+    app.handle(f"/account default {second}")
+    app.handle("/account round-robin on")
+    assert saved(app.dir)["chatgpt_account"] == first
+    assert auth.Store().accounts()["default"] == second and auth.Store().accounts()["round_robin"]
+
+
+def test_discovery_and_both_model_caches_follow_the_assignment(ids, tmp_path, monkeypatch):
+    first, second = ids
+    app = terminal(tmp_path, first)
+    fetched = []
+
+    def refresh(selector, base, **kw):
+        fetched.append(selector)
+        return [{"slug": selector}]
+
+    monkeypatch.setattr(auth.Store, "access_token", lambda s: s.active()["email"])
+    monkeypatch.setattr(auth, "list_models", lambda *a, **kw: [])
+    monkeypatch.setattr(session, "refresh_models", refresh)
+    original = ui.models_scope(app.agent.cfg)
+    assert app.models() == ["dev@example.com"]
+    app.handle(f"/account {second}")
+    assert ui.models_scope(app.agent.cfg) != original
+    assert app.models() == ["other@example.com"] == ui.models_now(app.agent.cfg)
+    monkeypatch.setattr(session, "models_stale", lambda: True)
+    monkeypatch.setattr(ui.threading.Thread, "start", ui.threading.Thread.run)
+    app.refresh_models_later()
+    assert cli.main(["models", "--account", second]) == 0
+    session.save_setting("api_base", "https://models.example/v1")
+    assert cli.main(["models", "--account", second]) == 2
+    assert fetched == ["dev@example.com"] + ["other@example.com"] * 3
+
+
+def test_account_selection_cannot_redirect_a_different_connection(ids, tmp_path, monkeypatch, capsys):
+    _, second = ids
+    d = session.create(tmp_path, interactive=True, overrides={"auth": "none", "api_base": "https://other.example/v1"})
+    before = saved(d)
+    monkeypatch.setattr(ui.Agent, "submit", lambda *a, **kw: pytest.fail("should not send"))
+    assert cli.main(["--resume", d.name, "--account", second, "--json", "-p", "test"]) == 2
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["status"] == "error"
+    app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO()))
+    app.handle(f"/account {second}")
+    assert saved(d) == before and session.account_id(app.agent.cfg) is None

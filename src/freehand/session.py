@@ -21,7 +21,7 @@ from typing import Any, BinaryIO, Callable, Iterator, NamedTuple
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers, transcript
 from freehand.runtime.agent import (CONVERSATION_STOP_MESSAGE, DEFAULT_CONFIG, Agent, SessionBusy, SessionChanged,
-                                    base_model, read_json, recover_switch, sha, supports_persistent)
+                                    base_model, chatgpt_available, read_json, recover_switch, sha, supports_persistent)
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -587,6 +587,68 @@ def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list
         return dropped
 
 
+def account_id(cfg: dict[str, Any]) -> str | None:
+    if not chatgpt_available(cfg):
+        return None
+    if "chatgpt_account" in cfg:
+        value = cfg["chatgpt_account"]
+        return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12}", value) else None
+    return auth.Store().default_account()
+
+
+def _selection(cfg: dict[str, Any], selector: str) -> str:
+    if not chatgpt_available(cfg):
+        raise SettingsError("Choose a direct OpenAI Responses connection using ChatGPT before choosing an account.")
+    try:
+        return auth.Store().resolve(selector)
+    except auth.AuthError as exc:
+        raise SettingsError(str(exc)) from None
+
+
+def _assign_account(cfg: dict[str, Any], interactive: bool) -> None:
+    if "chatgpt_account" in cfg:
+        cfg["chatgpt_account"] = _selection(cfg, cfg["chatgpt_account"])
+        return
+    if not chatgpt_available(cfg):
+        return
+    parent = Path(os.environ.get("FREEHAND_SESSION", ""))
+    if not interactive and parent.parent == sessions_dir() and parent.name:
+        # A child is not independent work. Never consume a rotation slot, including for nested agents.
+        source = read_settings_file(parent / "config.json")
+        account = source.get("chatgpt_account") if chatgpt_available(source) else None
+        if account is not None:
+            cfg["chatgpt_account"] = _selection(cfg, account)
+            return
+        legacy = chatgpt_available(source) and not source.get("chatgpt_unassigned")
+        account = auth.Store().default_account(legacy=legacy)
+    else:
+        account = auth.Store().new_account()
+    if account:
+        cfg["chatgpt_account"] = account
+    else:
+        # A new session created before sign-in must never inherit the pre-migration default.
+        cfg["chatgpt_unassigned"] = True
+
+
+def switch_account(agent: Agent, selector: str) -> str:
+    """Change only this conversation's registration. Do not convert the transcript or reset usage."""
+    with agent._session_lock():
+        saved = agent.session_config()
+        account = _selection(saved, selector)
+        if saved.get("chatgpt_account") != account:
+            saved.pop("chatgpt_unassigned", None)
+            _atomic_write_json(agent.h / "config.json", {**saved, "chatgpt_account": account})
+            agent.use_account(account)
+            agent.journal("account_switch")
+        return account
+
+
+def select_account(d: Path, selector: str) -> str:
+    agent = Agent(d)
+    agent.start()
+    return switch_account(agent, selector)
+
+
 def credentials_problem(cfg: dict[str, Any]) -> str | None:
     """Why a session with this config has nothing to sign its requests with, in words for the person. None when it
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
@@ -605,8 +667,13 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
         return None
-    if name == providers.RESPONSES and mode in ("auto", "chatgpt") and auth.Store().has_login():
-        return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
+    if chatgpt_available(cfg):
+        account = cfg.get("chatgpt_account")
+        if auth.Store(account=account).has_login() and (account or "chatgpt_account" not in cfg):
+            return None
+        if "chatgpt_account" in cfg:
+            return ("This conversation's ChatGPT account is unavailable. Sign in to it again or choose another "
+                    "account with /account.")
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
     # A custom setting is user input, not necessarily a variable name. Show only the documented defaults.
@@ -963,7 +1030,7 @@ def refresh_config(agent: Agent, overrides: dict[str, Any] | None = None, *, sav
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
-           config: dict[str, Any] | None = None) -> Path:
+           config: dict[str, Any] | None = None, forked: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     if cwd is None:
@@ -975,6 +1042,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         config = new_config(cwd, interactive=interactive, overrides=overrides)
     else:
         config = dict(config, workdir=str(cwd))  # the worktree or scratch folder now exists
+    if not forked:
+        _assign_account(config, interactive)
     d.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
@@ -1256,7 +1325,7 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
     if items is None and edit is None and checkpoint is None:
         items = _transcript_items(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
-                 project=project_path(src) is not None)
+                 project=project_path(src) is not None, forked=True)
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if name == "config.json" and checkpoint is not None:
             (new / name).write_bytes(checkpoint.config)
@@ -1450,6 +1519,18 @@ def conversation_stop(d: Path) -> str | None:
     return CONVERSATION_STOP_MESSAGE if isinstance(meta, dict) and meta.get("conversation_stop") else None
 
 
+def auxiliary_stop(d: Path, cfg: dict[str, Any]) -> str | None:
+    # Title and suggestion requests run outside the turn's lock. Another client may switch the
+    # sign-in during credential lookup or backoff, before the request can send any conversation text.
+    if stopped := conversation_stop(d):
+        return stopped
+    if cfg.get("chatgpt_account") and chatgpt_available(cfg):
+        saved = read_json(d / "config.json", {})
+        if not chatgpt_available(saved) or saved.get("chatgpt_account") != cfg["chatgpt_account"]:
+            return "The ChatGPT account changed."
+    return None
+
+
 def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
@@ -1482,7 +1563,7 @@ def auto_title(d: Path) -> str | None:
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
         agent = Agent(h)
-        agent.source_stop = lambda: conversation_stop(d)
+        agent.source_stop = lambda: auxiliary_stop(d, cfg)
         agent.log_to_stderr = False
         try:
             agent.start()

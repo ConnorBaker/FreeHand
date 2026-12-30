@@ -735,6 +735,11 @@ class Hub:
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
         fresh = session.new_config(cwd or self.cwd, interactive=True)
+        registrations = auth.Store().accounts()
+        available = session.chatgpt_available(fresh)
+        # A draft can choose a non-default registration without changing the connection in other tabs.
+        scopes = {row["id"]: ui.models_scope({**fresh, "chatgpt_account": row["id"]})
+                  for row in registrations["items"]} if available else {}
         # git is asked once where the folder's repository is. Its trust, its key and "git" below each asked, and a
         # process is slow to start on Windows: three of them on every refresh of the sidebar (#1083).
         root = session.git_root(cwd.resolve()) if cwd else None
@@ -744,6 +749,7 @@ class Hub:
                 "home": str(Path.home()), "sessions": rows,
                 "image_input_max": attachments.INPUT_MAX, "image_max_bytes": attachments.budget(fresh),
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
+                "chatgpt_accounts": registrations, "chatgpt_available": available, "chatgpt_scopes": scopes,
                 "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
                 "connection": fresh.get("connection_id") or "current",
                 # An open conversation can still use a different connection from the new-session default.
@@ -765,6 +771,10 @@ class Hub:
         cfg = {k: settings.get(k) for k in ("provider", "api_base", "api_key_env", "auth")}
         if settings.get("gateway"):
             return True
+        if session.chatgpt_available(settings):
+            accounts = auth.Store().accounts()
+            if accounts["round_robin"] and any(item["ready"] for item in accounts["items"]):
+                return True
         if settings.get("active_connection"):
             from freehand import connections
             return connections.credential(settings)["ready"]
@@ -826,7 +836,7 @@ class Hub:
         from freehand import connections
         s = session.load_settings()
         user = session.user_file()
-        return {"credentials": self.credentials(),
+        return {"credentials": self.credentials(), "chatgpt_accounts": auth.Store().accounts(),
                 "signin": {k: self.signin.get(k) for k in ("url", "error", "done", "code", "service")},
                 "provider": s.get("provider") or providers.RESPONSES,
                 "model": session.new_config(cwd or self.cwd, interactive=True).get("model"),
@@ -880,8 +890,8 @@ class Hub:
         except ValueError as exc:            # an Azure resource's name: asked for where a connection is added
             raise ApiError(400, f"{exc} Add it in Settings → Models.") from None
 
-    def sign_out(self, service: str) -> None:
-        store = auth.Store()
+    def sign_out(self, service: str, account: str | None = None) -> None:
+        store = auth.Store(account=account)
         if service in KEYS:
             store.set_api_key(KEYS[service][2], None)
         elif service == "copilot":
@@ -932,16 +942,19 @@ class Hub:
         ready.wait(1)
         return dict(state)
 
-    def sign_in(self) -> dict[str, Any]:
+    def sign_in(self, *, account: str | None = None, new_account: bool = False) -> dict[str, Any]:
         """Start the ChatGPT sign-in: the browser part happens at the address returned, and settings() says when
         it is done."""
         with self._signin_lock:
             # Closing Settings or switching to Copilot does not stop the ChatGPT callback listener.
             pending = self._chatgpt_signin
             if pending and not (pending["done"] or pending["error"]):
+                if (account, new_account) != self._signin_target:
+                    raise ApiError(409, "Finish the other ChatGPT sign-in first.")
                 self.signin = pending
                 return dict(pending)
             state: dict[str, Any] = {"url": None, "error": None, "done": False, "code": None, "service": "chatgpt"}
+            self._signin_target = account, new_account
             self._chatgpt_signin = self.signin = state
         ready = threading.Event()
 
@@ -951,7 +964,8 @@ class Hub:
 
         def run() -> None:
             try:
-                auth.login(auth.Store(), open_browser=opened, notify=lambda text: None)
+                options = {"new_account": True} if new_account else {}
+                auth.login(auth.Store(account=account), open_browser=opened, notify=lambda text: None, **options)
                 state["done"] = True
             except Exception as exc:  # noqa: BLE001  (AuthError, a port in use, no network: all are told to the person)
                 state["error"] = str(exc) or exc.__class__.__name__
@@ -1050,7 +1064,8 @@ class Hub:
             found.append((str(name), path.read_bytes()))
         return found
 
-    def create(self, cwd: Path | None, worktree: Any = None, picker: Any = None) -> Controller:
+    def create(self, cwd: Path | None, worktree: Any = None, picker: Any = None,
+               account: str | None = None) -> Controller:
         """A new session in *cwd*, started as the terminal interface starts one: whether the folder's AGENTS.md and
         skills are loaded follows whether it is trusted, and a folder nobody has decided about is asked about first
         (code "needs_trust")."""
@@ -1077,6 +1092,22 @@ class Hub:
                     raise ApiError(400, "Choose a model.")
                 settings["model"] = models[0]
             config = session.new_config(cwd or self.cwd, interactive=True, settings=settings)
+        if account is not None:
+            # Resolve before creating a worktree; a stale account selection must not leave a branch behind.
+            config = config or session.new_config(cwd or self.cwd, interactive=True)
+            config["chatgpt_account"] = session._selection(config, account)
+        if picker is not None:
+            if account is None and session.chatgpt_available(config):
+                # Capture the default before validating the displayed route. A worktree setup can take
+                # seconds; a different window's new default must not redirect this first message.
+                registrations = auth.Store().accounts()
+                rotating = registrations["round_robin"]
+                if picker.get("round_robin", rotating) is not rotating:
+                    raise ApiError(409, "The account changed. Check the account picker and try again.")
+                if not rotating:
+                    for item in registrations["items"]:
+                        if item["ready"] and item["id"] == registrations["default"]:
+                            config["chatgpt_account"] = item["id"]
             if ui.models_scope(config) != picker.get("models_scope"):
                 raise ApiError(409, "The connection changed. Check the model picker and try again.")
         if worktree and cwd is not None:              # a branch and folder of its own, then the session in it
@@ -1232,7 +1263,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": str(exc), "code": exc.code}, exc.status)
         except ApiError as exc:
             self.json(exc.payload, exc.status)
-        except (ControlError, session.SettingsError) as exc:
+        except (ControlError, session.SettingsError, auth.AuthError) as exc:
             self.json({"error": str(exc), "code": "refused", "detail": getattr(exc, "detail", "")}, 409)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -1282,6 +1313,8 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = connections.picker_config(cid, hub.location(query) or hub.cwd)
             else:
                 cfg = session.new_config(hub.location(query) or hub.cwd, interactive=True)
+            if "chatgpt_account" in query:
+                cfg["chatgpt_account"] = session._selection(cfg, query["chatgpt_account"])
             try:
                 self.json(ui.models_reply(cfg))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
@@ -1530,7 +1563,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(exc.payload, exc.status)
         except workbench.WorkbenchError as exc:
             self.json({"error": str(exc), "code": exc.code}, exc.status)
-        except (ControlError, session.SettingsError) as exc:
+        except (ControlError, session.SettingsError, auth.AuthError) as exc:
             self.json({"error": str(exc), "code": "refused", "detail": getattr(exc, "detail", "")}, 409)
         except Exception as exc:  # noqa: BLE001
             self.json(unexpected(exc), 500)
@@ -1566,7 +1599,10 @@ class Handler(BaseHTTPRequestHandler):
                 snapshots.warm_async(hub.folder(data["cwd"]))
             return {"ok": True}
         if parts == ["api", "sessions"]:
-            return {"id": hub.create(hub.location(data), data.get("worktree"), data.get("picker")).dir.name}
+            if "chatgpt_account" in data and not isinstance(data["chatgpt_account"], str):
+                raise ApiError(400, "Choose a saved ChatGPT account.")
+            c = hub.create(hub.location(data), data.get("worktree"), data.get("picker"), data.get("chatgpt_account"))
+            return {"id": c.dir.name}
         if parts == ["api", "projects", "rename"]:
             hub.rename_project(data.get("path"), data.get("name"))
             return {"ok": True}
@@ -1601,9 +1637,30 @@ class Handler(BaseHTTPRequestHandler):
             if key in session.CONVERSATION_DEFAULTS:
                 hub.refresh_conversation_settings()
             return hub.settings(hub.location(data))
-        if parts == ["api", "login"]:
+        if parts == ["api", "chatgpt"]:
+            store = auth.Store()
+            if ("default" in data) == ("round_robin" in data):
+                raise ApiError(400, "Choose a default account or change round-robin assignment.")
+            if "default" in data:
+                store.set_default(data["default"])
+            else:
+                store.set_round_robin(data["round_robin"])
+            return hub.settings(hub.location(data))
+        if parts in (["api", "login"], ["api", "logout"]):
+            account = None
+            if "account" in data or "new_account" in data:
+                if (data.get("service") != "chatgpt" or ("new_account" in data and
+                        ("account" in data or data["new_account"] is not True or parts[-1] != "login"))):
+                    raise ApiError(400, "Invalid ChatGPT account selection.")
+                if "account" in data:
+                    account = auth.Store().resolve(data["account"], ready=False)
+            if parts[-1] == "logout":
+                hub.sign_out(str(data.get("service")), account)
+                return hub.settings(hub.location(data))
             if data.get("service") == "chatgpt":
-                return {"signin": hub.sign_in()}
+                if account is None and "new_account" not in data:
+                    return {"signin": hub.sign_in()}
+                return {"signin": hub.sign_in(account=account, new_account=data.get("new_account") is True)}
             if data.get("service") == "copilot":
                 return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),
@@ -1611,9 +1668,6 @@ class Handler(BaseHTTPRequestHandler):
             return hub.settings(hub.location(data))
         if parts == ["api", "provider"]:
             hub.use_service(str(data.get("service") or ""))
-            return hub.settings(hub.location(data))
-        if parts == ["api", "logout"]:
-            hub.sign_out(str(data.get("service")))
             return hub.settings(hub.location(data))
         if parts == ["api", "mcp"]:
             name, raw = str(data.get("name") or ""), session.read_settings().get("mcp_servers")
@@ -1652,7 +1706,7 @@ class Handler(BaseHTTPRequestHandler):
                 turn = data.get("turn")
                 if type(turn) is not int:
                     raise ApiError(400, "Choose a failed request to retry.")
-                return {"result": c.send(Resume(turn))}
+                return {"result": c.send(Resume(turn), expected_account=data.get("expected_account"))}
             if action == "message":
                 images = []
                 for img in (data.get("images") or [])[:IMAGES_MAX]:
@@ -1680,7 +1734,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     text = hub.expand(c, text)
                 return {"result": c.send(text, images[:IMAGES_MAX], mode=mode, goal=goal,
-                                         submission=data.get("submission"))}
+                                         submission=data.get("submission"),
+                                         expected_account=data.get("expected_account"))}
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

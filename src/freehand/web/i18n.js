@@ -1663,6 +1663,20 @@
       + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
       + "Applies to new conversations only."]:
       "未指定时不发送档位，不改变模型和推理强度。快速模式可能消耗更多额度或费用。使用 ChatGPT 登录时，选择优先档位可请求快速模式，但服务仍可能按标准档位处理。保存后仅影响新会话。",
+    "ChatGPT account": "ChatGPT 账户",
+    "ChatGPT accounts": "ChatGPT 账户",
+    "Add account": "添加账户",
+    "Manage accounts": "管理账户",
+    "Round-robin": "轮流使用",
+    ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+      + "same account."]: "新建独立会话时轮流使用各个账户，除非你指定了账户。重试时仍使用原账户。",
+    "Switch accounts between turns.": "只能在两轮对话之间切换账户。",
+    ["The next request will send this conversation's history using the new account. The prompt cache may "
+      + "be cold."]: "下次请求将使用新账户发送此会话的历史记录，可能无法复用提示词缓存。",
+    "The account changed. Check the account picker and try again.": "账户已变更。请检查所选账户后重试。",
+    "Sign in again": "重新登录",
+    "Sign out of $1?": "退出 $1？",
+    "Conversations using this account will need you to sign in again.": "使用此账户的会话需要你重新登录。",
   };
 
   // Match preformatted UI labels only. New dynamic labels should use tr(key, ...values) directly.

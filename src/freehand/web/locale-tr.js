@@ -1917,4 +1917,23 @@ export default {
       + "değişmez. Hızlı mod daha fazla kota tüketebilir veya daha pahalı olabilir. ChatGPT ile oturum "
       + "açtıysanız hızlı mod talep etmek için “Öncelikli” seçeneğini seçin. Hizmet yine de Standart katmanı "
       + "kullanabilir. Yalnızca yeni sohbetler için geçerlidir.",
+  "ChatGPT account": "ChatGPT hesabı",
+  "ChatGPT accounts": "ChatGPT hesapları",
+  "Add account": "Hesap ekle",
+  "Manage accounts": "Hesapları yönet",
+  "Round-robin": "Dönüşümlü kullanım",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Bir hesap seçmediğiniz sürece yeni bağımsız konuşmalar için hesapları sırayla kullanın. Yeniden "
+      + "denemelerde aynı hesap kullanılır.",
+  "Switch accounts between turns.": "Hesaplar arasında turların sonunda geçiş yapın.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "Sonraki istek bu konuşmanın geçmişini yeni hesap üzerinden gönderecek. İstem önbelleği boş olabilir.",
+  "The account changed. Check the account picker and try again.":
+    "Hesap değişti. Seçili hesabı kontrol edip tekrar deneyin.",
+  "Sign in again": "Yeniden oturum aç",
+  "Sign out of $1?": "$1 hesabından çıkış yapılsın mı?",
+  "Conversations using this account will need you to sign in again.":
+    "Bu hesabı kullanan konuşmalara devam etmek için yeniden oturum açmanız gerekecek.",
 };

@@ -7,7 +7,7 @@ that uses only its own personal skills. Trusted project skills are still availab
 | Path | Contents |
 |---|---|
 | `config.json` | your settings: the defaults of new sessions, and how the interface looks |
-| `auth.json` | credentials (mode 0600): the ChatGPT sign-in and API keys saved with `freehand login` |
+| `auth.json` | [ChatGPT accounts](usage.md#multiple-chatgpt-accounts), assignment preferences and API keys (0600) |
 | `AGENTS.md` | your own instructions, given to the model at the start of every session |
 | `skills/` | your skills (see [Skills](usage.md#skills)) |
 | `sessions/` | one directory per session |
@@ -86,6 +86,11 @@ When you use `gpt-6.3-astra` directly through OpenAI's Responses API (ChatGPT si
 fixed instructions as the first developer message so later requests can reuse the cached prefix. This is automatic
 and does not change the saved transcript or status messages. Other models, gateways, Persistent mode and compaction
 requests keep the original instruction order.
+
+Use [`freehand accounts`](usage.md#multiple-chatgpt-accounts) for ChatGPT account preferences. These are local to
+this Freehand home, not part of a connection preset. A conversation saves a local registration ID in its own
+`config.json` (`chatgpt_account`), never sign-in credentials. This is unrelated to `gateway.accounts`, which
+selects deployments by model prefix. The Astra preset does not enable rotation or overwrite saved accounts.
 
 ### Models settings (web and desktop)
 

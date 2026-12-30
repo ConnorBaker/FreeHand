@@ -1930,4 +1930,24 @@ export default {
       + "permanecem inalterados. O modo rápido pode consumir mais da sua cota ou custar mais. Ao entrar com "
       + "o ChatGPT, escolha Prioridade para solicitar o modo rápido. O serviço ainda pode responder com o "
       + "nível Padrão. Aplica-se apenas a novas conversas.",
+  "ChatGPT account": "Conta do ChatGPT",
+  "ChatGPT accounts": "Contas do ChatGPT",
+  "Add account": "Adicionar conta",
+  "Manage accounts": "Gerenciar contas",
+  "Round-robin": "Rodízio de contas",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Alterne entre as contas para novas conversas independentes, a menos que você escolha uma. Novas "
+      + "tentativas usam a mesma conta.",
+  "Switch accounts between turns.": "Troque de conta entre os turnos.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "A próxima solicitação enviará o histórico desta conversa usando a nova conta. Talvez não seja "
+      + "possível reutilizar o cache de prompts.",
+  "The account changed. Check the account picker and try again.":
+    "A conta mudou. Verifique a conta selecionada e tente de novo.",
+  "Sign in again": "Entrar novamente",
+  "Sign out of $1?": "Sair de $1?",
+  "Conversations using this account will need you to sign in again.":
+    "Você precisará entrar novamente para continuar as conversas que usam esta conta.",
 };

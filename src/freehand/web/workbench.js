@@ -1582,11 +1582,77 @@
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready")]
         : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in")]
           : ["warn", tr("Needs an API key")];
-      const refreshConnections = async () => {
+      const refreshModels = async () => {
+        const ready = view.overview?.ready;
         await loadOverview();
-        if (!view.session) { view.models = null; drawModel(); }
+        if (options.settings) options.settings.chatgpt_accounts = view.overview.chatgpt_accounts;
+        if (!view.session) {
+          view.models = null;
+          drawModel();
+          if (!view.sending && ready !== view.overview.ready) log.replaceChildren(welcome(true));
+        }
+      };
+      const refreshConnections = async () => {
+        await refreshModels();
         data = await request("connections");
         if (active(body)) draw();
+      };
+      const chatGPTAccounts = (accounts) => {
+        const panel = el("section", "chatgpt-accounts");
+        const update = async (path, change) => {
+          panel.inert = true;
+          try {
+            const result = await api(path, change);
+            options.settings.chatgpt_accounts = result.chatgpt_accounts;
+            await refreshConnections();
+          } catch (error) {
+            toast(error.message);
+            if (active(panel)) draw();
+          } finally { panel.inert = false; }
+        };
+        const login = async (details) => {
+          panel.inert = true;
+          try { await signIn(refreshConnections, "chatgpt", details); }
+          finally { panel.inert = false; }
+        };
+        const add = button(tr("Add account"), () => login({ new_account: true }), "quiet-btn");
+        add.prepend(icon("plus"));
+        panel.append(heading(tr("ChatGPT accounts"), add));
+        for (const item of accounts.items) {
+          const name = accountName(accounts.items, item.id);
+          const status = item.ready ? tr("Signed in") : tr("Needs you to sign in");
+          const line = card(name, status);
+          line.dataset.account = item.id;
+          line.setAttribute("role", "group");
+          line.setAttribute("aria-label", name);
+          line.querySelector("b").classList.add("raw");
+          if (item.id === accounts.default) {
+            const badge = el("span", "svc-default");
+            badge.append(icon("check"), tr("Default"));
+            line.append(badge);
+          } else if (item.ready) {
+            line.append(button(tr("Make default"), () => update("/api/chatgpt", { default: item.id })));
+          }
+          line.append(button(item.signed_in ? tr("Sign in again") : tr("Sign in"),
+            () => login({ account: item.id }), "quiet-btn"));
+          if (item.signed_in) line.append(button(tr("Sign out"), async () => {
+            if (await danger(tr("Sign out of $1?", name),
+              tr("Conversations using this account will need you to sign in again."), tr("Sign out"))) {
+              await update("/api/logout", { service: "chatgpt", account: item.id });
+            }
+          }, "quiet-btn danger"));
+          panel.append(line);
+        }
+        const label = tr("Round-robin");
+        const detail = tr("Use accounts in turn for new independent conversations unless you pick one. "
+          + "Retries stay on the same account.");
+        panel.append(card(label, detail,
+          toggle(accounts.round_robin, (on) => update("/api/chatgpt", { round_robin: on }), label)));
+        if (modelsView.accounts) {
+          modelsView.accounts = false;
+          queueMicrotask(() => { if (active(panel)) { add.focus(); panel.scrollIntoView({ block: "nearest" }); } });
+        }
+        return panel;
       };
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
@@ -1596,10 +1662,11 @@
         // Cancel and Other services replace the form without closing the Settings panel.
         signInVersion++;
         const current = data.items.find((p) => p.id === data.active);
+        const accounts = options.settings?.chatgpt_accounts;
         if (modelsView.open === undefined) {
-          const first = current?.credential?.ready ? null : (current || null);
+          const first = current?.credential?.ready || modelsView.accounts ? null : (current || null);
           modelsView.open = first ? first.id : null;
-          if (!data.items.some((p) => p.credential?.ready)) modelsView.adding = modelsView.adding || "pick";
+          if (!accounts?.items.length && !data.items.some((p) => p.credential?.ready)) modelsView.adding ||= "pick";
         }
         const nodes = [];
         // what new conversations use, and whether it works yet
@@ -1625,6 +1692,7 @@
           add.prepend(icon("plus"));
           nodes.push(heading(tr("Your connections"), add));
           for (const p of data.items) nodes.push(...row(p, p.id === data.active));
+          if (accounts?.items.length) nodes.push(chatGPTAccounts(accounts));
         }
         body.replaceChildren(...nodes);
       };
@@ -2102,8 +2170,7 @@
             : { name: unique(named.value.trim() || name || "Custom"), config, key: key.value.trim() || null,
               default: asDefault && !later });
           if (later) modelsView.pendingDefault = result?.id;
-          await loadOverview();
-          if (!view.session) { view.models = null; drawModel(); }
+          await refreshModels();
           data = await request("connections");
           modelsView.adding = null;
           modelsView.open = result?.id || null;
@@ -2124,7 +2191,7 @@
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
-      const signIn = async (then, service = "chatgpt", agreed = false) => {
+      const signIn = async (then, service = "chatgpt", details = {}) => {
         // The action may be at the bottom of a scrolled page. Reveal each new message without moving focus.
         const reveal = (node) => { if (active(node)) node.scrollIntoView({ block: "nearest" }); };
         let signin;
@@ -2132,7 +2199,7 @@
         const current = () => version === signInVersion && active(body);
         body.querySelector(".signin-notice")?.remove();       // one failure shown, however often it is tried
         try {
-          ({ signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service }));
+          ({ signin } = await api("/api/login", { service, ...details }));
         } catch (error) {
           if (!current()) return;
           const notice = el("div", "card signin-notice", "");
@@ -2159,7 +2226,7 @@
             body.prepend(ask);
           });
           ask.remove();
-          if (accepted && active(body)) return signIn(then, service, true);
+          if (accepted && active(body)) return signIn(then, service, { ...details, allow_plaintext: true });
           return;
         }
         let opened = false;
@@ -3010,6 +3077,7 @@
   const resetModels = (adding = null) => {
     for (const key of Object.keys(modelsView)) delete modelsView[key];
     if (adding === "advanced") modelsView.advanced = "active";     // the default connection's full editor
+    else if (adding === "accounts") modelsView.accounts = true;
     else if (adding) modelsView.adding = adding;
   };
   // The header shortcut and About must describe and run the same action.

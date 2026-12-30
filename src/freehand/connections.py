@@ -417,6 +417,14 @@ def move_session(agent: Any, changes: dict, removed: list[str]) -> bool:
         cfg.update(changes)
         for key in removed:
             cfg.pop(key, None)
+        # Moving an existing conversation isn't a new round-robin slot. Remember its original
+        # registration across detours through other providers, or bind the current default on first use.
+        account = agent.cfg.get("chatgpt_account") or session.account_id(cfg)
+        if account and "chatgpt_account" not in cfg:
+            cfg["chatgpt_account"] = account
+            changes = {**changes, "chatgpt_account": account}
+            cfg.pop("chatgpt_unassigned", None)
+            removed = [*removed, "chatgpt_unassigned"]
 
         def commit_route() -> None:
             session._atomic_write_json(agent.h / "config.json", cfg)

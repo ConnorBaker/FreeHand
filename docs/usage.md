@@ -56,6 +56,45 @@ first-party harness scoring higher.
 `~/.freehand/auth.json`, which only your account can read; a key in the environment is passed on to commands.
 Every setting is in [config.md](config.md).
 
+### Multiple ChatGPT accounts
+
+Keep your ChatGPT sign-ins together without sharing credentials between registrations. If you already signed in,
+start with `freehand accounts`. For each additional account, run `freehand login --new-account` and choose that
+account in the browser. There is no need to log out first. Adding a registration leaves the current default alone.
+
+```bash
+freehand accounts                            # IDs, emails, default, sign-in status and assignment mode
+freehand accounts default ID                 # default ChatGPT account, not a change of provider
+freehand --account ID                        # select a sign-in for a new conversation
+freehand --account ID --resume SESSION       # move just this conversation; saves the change
+freehand --account ID -p "Review my diff"    # choose an account for a headless run
+freehand accounts round-robin on             # optional; off by default
+freehand accounts round-robin off            # use the default again
+freehand login --account ID                  # renew one saved sign-in, if needed
+freehand logout --account ID                 # sign out of just that registration
+```
+
+Use the local ID shown by `freehand accounts`, or a unique email. Registrations with the same email have separate
+IDs. In the terminal use `/account`, or `/account ID` for the open conversation. In the browser and desktop,
+manage sign-ins and assignment in **Settings → Models** and choose an account in the conversation. Account selection
+applies to ChatGPT on the direct OpenAI Responses connection, not API-key connections, gateways or other providers.
+
+**Round-robin assigns conversations, not requests or tokens.** It starts at the default and cycles through saved,
+signed-in accounts with plan usage enabled. An explicit choice takes precedence and does not advance the rotation.
+Resuming, retrying, forking and running workers do not consume a slot. A new worker inherits its parent's ChatGPT
+account unless you choose one explicitly. A resumed worker retains its own assignment. Changing the default does not
+move ongoing conversations. Reopen clients running an older Freehand version to use these controls.
+
+Switch accounts only between turns. The next request sends the conversation history, including any attached
+content in that history, under the selected account. Switch only when that account may see it. A switch closes the
+old connection, keeps the transcript and cumulative spending limits, and may lose the prompt-cache discount.
+For long conversations, prefer moving **new** work rather than repeatedly moving a large shared prefix.
+
+A plan limit stops the turn: Freehand does not try another account. If a pinned sign-in expires or is revoked,
+renew that registration or explicitly select a different one. Freehand cannot predict resets or divide subscription
+capacity evenly. The browser's Codex CLI limits are for the account signed in to **Codex CLI**, not necessarily
+this conversation's account. Check [ChatGPT usage](https://chatgpt.com/settings/usage) under each account.
+
 ### Mistral 5 Flash and Nano
 
 To keep an existing ChatGPT sign-in and default model, omit `--default`. Save a Mistral API key when
@@ -164,7 +203,8 @@ sharing.
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
 | `/mcp` | your MCP servers; pick one to list its tools (`/mcp NAME`) |
 | `/login` | continue with ChatGPT or paste an API key (typed unseen) |
-| `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
+| `/account` [ID] | manage [ChatGPT accounts](#multiple-chatgpt-accounts) or switch an idle conversation |
+| `/logout` | remove a ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
 
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
@@ -672,7 +712,7 @@ when the working directory is your home directory.
 
 | Path | Contents |
 |---|---|
-| `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT sign-in and saved API keys |
+| `~/.freehand/auth.json` | credentials (mode 0600): ChatGPT registrations and saved API keys |
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
 | `~/.agents/skills/`, `~/.freehand/skills/` | your skills |

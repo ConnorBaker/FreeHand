@@ -518,6 +518,7 @@ class Controller:
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
+                "chatgpt_available": session.chatgpt_available(cfg), "chatgpt_account": session.account_id(cfg),
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
@@ -678,6 +679,12 @@ class Controller:
                 self.journal_size = size
                 self.elsewhere = now
                 if not now:
+                    # A terminal can change the account without touching the transcript. Preserve queued
+                    # input and the controller; a different connection still requires reopening.
+                    try:
+                        self.agent.session_config(sync_account=True)
+                    except SessionChanged:
+                        pass
                     self.agent.sync()
                     self.fresh = self.fresh and not self.agent.items
                 asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
@@ -796,7 +803,7 @@ class Controller:
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
     def send(self, text: str | Resume, images: list[tuple[str, bytes]] | None = None, mode: str = "steer", *,
-             goal: str | None = None, submission: str | None = None) -> str:
+             goal: str | None = None, submission: str | None = None, expected_account: str | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -807,6 +814,10 @@ class Controller:
                 raise ControlError("The message is empty.")
             text = text or "(see the image)"
         with self.lock:
+            # A second tab can change the billing identity before a slow send or retry gets here.
+            # An absent expectation keeps older clients working; an empty string means no account.
+            if expected_account is not None and expected_account != (session.account_id(self.agent.cfg) or ""):
+                raise ControlError("The account changed. Check the account picker and try again.")
             if isinstance(text, Resume):
                 self.idle()  # A second click must never be queued as user input.
                 self.agent.sync()
@@ -1496,6 +1507,17 @@ class Controller:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway. A model of another saved
         *connection* moves this conversation there; the default for new conversations stays what it was."""
+        if key == "chatgpt_account":
+            with self.lock:
+                self.idle()
+                try:
+                    session.switch_account(self.agent, value)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    raise ControlError(str(exc)) from None
+                self.invalidate_suggestion()
+                self.mine()
+                self.emit({"type": "flags", "state": self.state()})
+            return
         if key != "model" or connection == (self.agent.cfg.get("connection_id") or "current"):
             connection = None
         if key == "reasoning_effort":

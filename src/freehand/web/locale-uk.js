@@ -1931,4 +1931,23 @@ export default {
       + "не змінюються. Швидкий режим може споживати більше квоти або коштувати дорожче. Якщо ви ввійшли "
       + "через ChatGPT, виберіть «Пріоритетний», щоб надіслати запит на швидкий режим. Сервіс усе одно може "
       + "застосувати стандартний рівень. Застосовується лише до нових розмов.",
+  "ChatGPT account": "Обліковий запис ChatGPT",
+  "ChatGPT accounts": "Облікові записи ChatGPT",
+  "Add account": "Додати обліковий запис",
+  "Manage accounts": "Керувати обліковими записами",
+  "Round-robin": "Чергування облікових записів",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Для нових незалежних розмов використовувати облікові записи по черзі, якщо ви не вибрали один із "
+      + "них. Під час повторних спроб обліковий запис не змінюється.",
+  "Switch accounts between turns.": "Змінюйте обліковий запис між ходами.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "Наступний запит надішле історію цієї розмови з нового облікового запису. Кеш промптів може бути порожнім.",
+  "The account changed. Check the account picker and try again.":
+    "Обліковий запис змінився. Перевірте вибраний обліковий запис і спробуйте ще раз.",
+  "Sign in again": "Увійти знову",
+  "Sign out of $1?": "Вийти з облікового запису $1?",
+  "Conversations using this account will need you to sign in again.":
+    "Щоб продовжити розмови в цьому обліковому записі, потрібно буде ввійти знову.",
 };

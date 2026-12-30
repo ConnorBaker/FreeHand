@@ -1926,4 +1926,23 @@ export default {
       + "меняются. Быстрый режим может расходовать больше квоты или стоить дороже. При входе через ChatGPT "
       + "выберите «Приоритетный», чтобы запросить быстрый режим. Сервис всё равно может использовать "
       + "стандартный уровень. Применяется только к новым беседам.",
+  "ChatGPT account": "Аккаунт ChatGPT",
+  "ChatGPT accounts": "Аккаунты ChatGPT",
+  "Add account": "Добавить аккаунт",
+  "Manage accounts": "Управление аккаунтами",
+  "Round-robin": "Чередование аккаунтов",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]:
+    "Использовать аккаунты по очереди для новых независимых бесед, если аккаунт не выбран вручную. При "
+      + "повторных попытках аккаунт не меняется.",
+  "Switch accounts between turns.": "Меняйте аккаунт между ходами.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]:
+    "Следующий запрос отправит историю этой беседы с нового аккаунта. Кеш промптов может оказаться пустым.",
+  "The account changed. Check the account picker and try again.":
+    "Аккаунт изменился. Проверьте выбранный аккаунт и повторите попытку.",
+  "Sign in again": "Войти снова",
+  "Sign out of $1?": "Выйти из аккаунта $1?",
+  "Conversations using this account will need you to sign in again.":
+    "Чтобы продолжить беседы в этом аккаунте, потребуется войти снова.",
 };

@@ -1743,4 +1743,18 @@ export default {
     + "Applies to new conversations only."]:
     "‘지정 안 함’을 선택하면 서비스 등급을 전송하지 않습니다. 모델과 추론 강도는 변경되지 않습니다. 고속 모드는 사용 한도를 더 많이 소진하거나 비용이 더 들 수 있습니다. "
       + "ChatGPT로 로그인한 경우 ‘우선 처리’를 선택해 고속 모드를 요청하세요. 서비스가 여전히 표준 등급으로 응답할 수 있습니다. 새 대화에만 적용됩니다.",
+  "ChatGPT account": "ChatGPT 계정",
+  "ChatGPT accounts": "ChatGPT 계정",
+  "Add account": "계정 추가",
+  "Manage accounts": "계정 관리",
+  "Round-robin": "순환 사용",
+  ["Use accounts in turn for new independent conversations unless you pick one. Retries stay on the "
+    + "same account."]: "계정을 직접 선택하지 않으면 새 독립 대화를 시작할 때마다 계정을 돌아가며 사용합니다. 재시도할 때는 같은 계정을 사용합니다.",
+  "Switch accounts between turns.": "턴이 끝난 후에 계정을 전환하세요.",
+  ["The next request will send this conversation's history using the new account. The prompt cache may "
+    + "be cold."]: "다음 요청에서는 새 계정으로 이 대화의 기록을 보냅니다. 기존 프롬프트 캐시를 재사용하지 못할 수 있습니다.",
+  "The account changed. Check the account picker and try again.": "계정이 변경되었습니다. 계정 선택을 확인한 후 다시 시도하세요.",
+  "Sign in again": "다시 로그인",
+  "Sign out of $1?": "$1에서 로그아웃할까요?",
+  "Conversations using this account will need you to sign in again.": "이 계정을 사용하는 대화를 계속하려면 다시 로그인해야 합니다.",
 };
