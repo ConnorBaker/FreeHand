@@ -5827,6 +5827,10 @@ async function send(mode = "steer") {
     if (view.sending !== submission || view.session !== sentSession) return;
     if (result === "edit_goal") {
       view.sentPics = null;
+      // Opening the editor is local: the service did not consume these attachments.
+      view.images.unshift(...images);
+      view.files.unshift(...files);
+      drawThumbs();
       putInInput(`/goal edit ${objective}`);
       return;
     }

@@ -1206,8 +1206,12 @@ def test_web_e2e_goal_menu_and_slow_first_send_then_budget_pause_edit_and_resume
         chrome_page.wait_for("log.textContent.includes('Step budget reached') && !view.state.busy && !view.sending")
         assert chrome_page.eval("$('outbox').hidden && log.textContent.split('Step budget reached').length === 2")
         assert not chrome_page.eval("log.textContent.includes('stopped_goal_limit')")
+        chrome_page.eval("const url = document.createElement('canvas').toDataURL(); "
+                         "view.images = [{name:'note.png', data:url.split(',')[1], url}]; drawThumbs()")
         submit("/goal edit")
         chrome_page.wait_for("input.value === '/goal edit check output'")
+        assert chrome_page.eval("view.images.map(image => image.name)") == ["note.png"]
+        chrome_page.eval("$('thumbs').querySelector('.image-remove').click()")
         submit(" again")
         chrome_page.wait_for("$('notice').textContent.includes('Goal edited') && !view.sending")
         submit("/goal resume --steps unlimited")
