@@ -104,6 +104,11 @@ def test_retry_removes_all_failed_blocks_and_preserves_completed_tools(page):
     show(page, {"type": "text", "delta": "Recovered answer"})
     assert not page.eval("Boolean(log.querySelector('.retry-status'))")
     assert page.eval("log.querySelectorAll('.say:not(.think)').length") == 1
+    show(page, {"type": "discard_response"})
+    show(page, {"type": "compaction_start"})
+    show(page, {"type": "turn_end", "status": "interrupted"})
+    assert "Recovered answer" not in page.eval("log.textContent")
+    assert page.eval("log.querySelectorAll('[data-kind=tool]').length") == 1
 
 
 def test_refusal_updates_one_notice_without_changing_the_countdown_or_answer(page):

@@ -1317,3 +1317,8 @@ def test_a_damaged_edit_checkpoint_cannot_replace_a_valid_offline_edit(tmp_path)
     (h / "transcript.json").write_text(json.dumps({"items": edited}))
     b = mod.Agent(h)
     assert b.start() and b.items == edited and b.edited_pending and not b._edit_tail
+    cfg = h / "config.json"
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "max_cost_usd": 0}))
+    b.run()
+    assert b.meta["status"] == "stopped_max_cost" and not b.meta["model_calls"]
+    assert transcript(h) == edited and b.edited_pending

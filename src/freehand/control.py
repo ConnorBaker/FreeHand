@@ -412,7 +412,7 @@ class Controller:
                 self.transport_notice = None
             if kind == "text":                        # with its number, for a page that opens between two of them
                 self._said += event["delta"]
-            elif kind in ("turn_end", "job_hold"):
+            elif kind in ("turn_end", "job_hold", "discard_response"):
                 self._said = ""
             self.seq += 1
             event = {**event, "seq": self.seq}
@@ -728,7 +728,7 @@ class Controller:
                 self.emit(flag)
         elif kind in ("goal", "job_hold"):
             self.emit({"type": kind, **data})
-        elif kind in ("compaction_start", "turn_resume"):
+        elif kind in ("compaction_start", "turn_resume", "discard_response"):
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})

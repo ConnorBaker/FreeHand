@@ -2306,6 +2306,9 @@ function showEvent(ev) {
       add(el("div", ev.note ? "note raw" : "note", ev.note || "Request flagged.")).dataset.flag = ev.flag_id;
       break;
     }
+    case "discard_response":
+      rollbackCall();
+      break;
     case "job_hold":
       rollbackCall();
       closeBlocks();

@@ -2771,6 +2771,8 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self._reconcile()
+                # Even a capped restart calls finish(), which writes history before the first model call.
+                self.load_transcript_if_edited(when="between turns")
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             try:
                 checkpoint = self.headless_checkpoint if not resumed else None
@@ -3438,7 +3440,6 @@ class Agent:
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
-            self.meta.pop("rejected_compaction", None)
             unaccepted.clear()
             accepted_edit = self.edited_pending
             self.edited_pending = False      # the API accepted what we sent
@@ -3490,6 +3491,7 @@ class Agent:
                 self.meta.pop("transcript_edit_tail", None)
                 self.save_meta()
             if exhausted:
+                self.observe("discard_response")
                 # Keep acknowledged user input but never replay or run partial output. A concurrent edit
                 # is provisional: transformations describe the sent prefix, not its replacement.
                 response_start = len(self.items)
@@ -3501,12 +3503,17 @@ class Agent:
                     self.provider.prune_transformations(self.items, transformations, response_start)
                 self.commit_batch(receipts)
                 delivering.clear()
+                # The exhausted call was billed. Don't buy another summary after spending the last step.
+                if stop := limit():
+                    return stop
                 if rollback is None:
                     accepted = self.items, self.edited_pending, self._edit_tail
                     if self.compact_context(force=True):
                         rollback = accepted
                         continue
-                return context_full()
+                return limit() or context_full()
+            # A second exhausted response on unchanged input must not buy the same rejected summary.
+            self.meta.pop("rejected_compaction", None)
             rollback = None
             # Reaching the output limit isn't a decision to stop. A cut-off reply gets another call.
             ended = not calls and resp.get("status") != "incomplete"

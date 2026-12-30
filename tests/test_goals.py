@@ -151,6 +151,17 @@ def test_session_limits_are_never_overridden(tmp_path, srv, cfg, count):
     assert status.startswith("stopped_max_") and a.read_goal()["status"] == "paused"
     assert len(srv.requests) == count and note.count("Goal paused") == 1
 
+    def exhausted():
+        return {"status": "incomplete", "incomplete_details": {"reason": "context_window_exceeded"},
+                "output": [say("partial")], "usage": {"input_tokens": 200, "output_tokens": 20}}
+
+    other = start(tmp_path / "exhausted", srv)
+    other.call_model = exhausted
+    other.compact_context = lambda *, force=False: pytest.fail("summary after limit") if force else False
+    assert other.submit("work", goal="--tokens 1 work")[0] == "stopped_goal_budget"
+    assert other.read_goal()["status"] == "budget_limited" and "partial" not in str(other.items)
+    assert other.submit("resume", goal="resume --tokens unlimited --steps 1")[0] == "stopped_goal_limit"
+
 
 def test_three_turn_blocker_audit_and_fresh_resume(tmp_path, srv):
     srv.script = [[call("update_goal", n, status="blocked", reason="Need a decision.")] for n in range(4)]

@@ -964,3 +964,10 @@ def test_context_stop_recovers_from_the_accepted_input(tmp_path, last):
         assert transcript(a.h) == expected
         resumed = mod.Agent(a.h)
         assert resumed.start() and resumed.items == expected and not resumed.edited_pending
+        if last == "rejected":
+            def exhausted_again():
+                assert not resumed._compacting, "the same summary was already rejected"
+                return {"status": "incomplete", "incomplete_details": {"reason": "context_window_exceeded"},
+                        "output": [], "usage": {"input_tokens": 100}}
+            resumed.call_model = exhausted_again
+            assert resumed.run_turn(interactive=True)[0] == "context_full"
