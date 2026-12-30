@@ -89,8 +89,9 @@ requests keep the original instruction order.
 
 Use [`freehand accounts`](usage.md#multiple-chatgpt-accounts) for ChatGPT account preferences. These are local to
 this Freehand home, not part of a connection preset. A conversation saves a local registration ID in its own
-`config.json` (`chatgpt_account`), never sign-in credentials. This is unrelated to `gateway.accounts`, which
-selects deployments by model prefix. The Astra preset does not enable rotation or overwrite saved accounts.
+`config.json` (`chatgpt_account`), never sign-in credentials. When an `auto` conversation uses an API key,
+`auto_api_key` remembers that billing choice, not the key. These session fields are unrelated to `gateway.accounts`,
+which selects deployments by model prefix. The Astra preset does not enable rotation or overwrite saved accounts.
 
 ### Models settings (web and desktop)
 

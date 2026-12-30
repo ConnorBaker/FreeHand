@@ -468,3 +468,300 @@ def test_browser_default_cannot_redirect_after_picker_check(accounts, client, mo
     monkeypatch.setattr(session, 'create', change_default)
     code, data = client.request('/api/sessions', {'picker': picker, 'no_project': True})
     assert code == 409 or (code == 200 and pin(session.find(data['id'])) == accounts[0])
+
+
+def test_pre_picker_conversations_do_not_change_billing_when_a_login_changes(tmp_path, accounts, monkeypatch):
+    store = auth.Store()
+    monkeypatch.setenv('OPENAI_API_KEY', 'local-only')
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+
+    def legacy(kind):
+        folder = session.create(tmp_path, interactive=True)
+        config = session.read_settings_file(folder / 'config.json')
+        config.pop('chatgpt_account')
+        session._atomic_write_json(folder / 'config.json', config)
+        a = Agent(folder)
+        a.start()
+        a.meta.update(auth=kind, turn=2)
+        a.items = [a.provider.user([{'type': 'input_text', 'text': 'older conversation'}])]
+        a.save_state()
+        return folder
+
+    plan, key = legacy('chatgpt'), legacy('api_key')
+    assert auth.logout(store)
+    stopped = Agent(plan)
+    stopped.start()
+    assert session.credentials_problem(stopped.cfg)
+    with pytest.raises(auth.NeedLogin):
+        stopped.credentials()
+    store.set_default(accounts[1])
+    old = Agent(key)
+    old.start()
+    with old._session_lock():
+        old._resume_locked()
+    assert old.credentials()[1] == 'api_key' and session.account_id(old.cfg) is None
+    session.switch_account(old, accounts[2])
+    assert old.credentials()[1] == 'chatgpt' and pin(key) == accounts[2]
+
+
+def test_rotation_continues_when_last_used_registration_is_signed_out(accounts, monkeypatch):
+    store = auth.Store()
+    store.set_round_robin(True)
+    assert [store.new_account() for _ in range(2)] == accounts[:2]
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+    assert auth.logout(auth.Store(account=accounts[1]))
+    assert [store.new_account() for _ in range(3)] == [accounts[i] for i in (2, 3, 0)]
+
+
+def test_browser_rotation_cannot_change_billing_after_policy_check(accounts, client, monkeypatch):
+    store = auth.Store()
+    store.set_round_robin(True)
+    state = client.request('/api/state')[1]
+    picker = {k: state[k] for k in ('connection', 'models_scope', 'model')}
+    picker['round_robin'] = True
+    create = session.create
+
+    def change_policy(*args, **kwargs):
+        store.set_round_robin(False)
+        store.set_default(accounts[2])
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(session, 'create', change_policy)
+    code, data = client.request('/api/sessions', {'picker': picker, 'no_project': True})
+    assert code == 409 or (code == 200 and pin(session.find(data['id'])) == accounts[0])
+
+
+@pytest.mark.parametrize('use_browser', [False, True])
+def test_non_default_plans_count_when_deciding_whether_a_new_key_is_the_only_credential(
+        accounts, client, monkeypatch, use_browser):
+    from freehand import cli
+
+    monkeypatch.delenv('ANTHROPIC_API_KEY', raising=False)
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+    store = auth.Store()
+    store.set_round_robin(True)
+    assert auth.logout(store)
+    if use_browser:
+        client.hub.save_key('anthropic', 'local-only')
+    else:
+        cli.save_key('Anthropic', providers.ANTHROPIC, 'ANTHROPIC_API_KEY', 'local-only', service='anthropic')
+    assert session.new_config(client.hub.cwd, interactive=True)['provider'] == providers.RESPONSES
+    assert pin(client.hub.create(None).dir) == accounts[1]
+
+
+def test_overview_binds_the_displayed_account_to_the_picker(client, accounts, monkeypatch):
+    store = auth.Store()
+    monkeypatch.setattr(session, 'git_root', lambda cwd: store.set_default(accounts[1]))
+    state = client.request('/api/state')[1]
+    shown = state['chatgpt_accounts']['default']
+    assert state['models_scope'] == state['chatgpt_scopes'][shown]
+    picker = {k: state[k] for k in ('connection', 'models_scope', 'model')}
+    status, data = client.request('/api/sessions', {'no_project': True, 'picker': picker})
+    assert status == 409 or (status == 200 and pin(session.find(data['id'])) == shown)
+
+
+def test_answer_and_switch_intent_cannot_follow_a_stale_tab(client, accounts):
+    c = client.hub.create(None)
+    question = c.questions({'questions': [{'title': 'Which file?'}]}, lambda: None)
+    key = json.loads(question)['request_id']
+    c.questions.draft(key, True)
+    c.configure('chatgpt_account', accounts[1])
+    url = f'/api/sessions/{c.dir.name}'
+    c.busy = True  # A stale answer must not even be queued.
+    try:
+        body = {'id': key, 'answers': ['example'], 'expected_account': accounts[0]}
+        assert client.request(url + '/answer', body)[0] == 409
+        assert key in c.questions.pending and not c.agent.has_queued_input()
+    finally:
+        c.busy = False
+    switch = {'key': 'chatgpt_account', 'value': accounts[2], 'expected_account': accounts[0]}
+    assert client.request(url + '/config', switch)[0] == 409
+    assert pin(c.dir) == accounts[1]
+
+
+def test_browser_returns_unsent_input_if_another_client_switches_before_ownership(client, accounts, monkeypatch):
+    c = client.hub.create(None)
+    original = c.agent.submit
+
+    def change(*args, **kwargs):
+        session.select_account(c.dir, accounts[1])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(c.agent, 'submit', change)
+    monkeypatch.setattr(c.agent, 'call_model', lambda: pytest.fail('stale input reached the model'))
+    c.send('keep the draft', [('test.png', b'\x89PNG\r\n\x1a\n')], expected_account=accounts[0])
+    c.worker.join(5)
+    assert not c.busy
+    returned, = c.pending_returns.values()
+    assert returned['texts'] == ['keep the draft'] and returned['images'][0]['name'] == 'test.png'
+    assert c.state()['chatgpt_account'] == accounts[1]
+    assert c.agent.session_config()['chatgpt_account'] == accounts[1]
+    assert not c.agent.items
+
+
+def test_mid_turn_signin_does_not_switch_an_automatic_key_session(accounts, tmp_path, monkeypatch):
+    from fakes import call
+
+    store = auth.Store()
+    plans = store.load()
+    store.save({'active': None, 'accounts': {}})
+    monkeypatch.setenv('OPENAI_API_KEY', 'local-only')
+
+    def sign_in(body):
+        store.save(plans)
+        return [call('bash', 1, command='true')]
+
+    srv = FakeResponses([sign_in, [say('done')], [say('title')]])
+    try:
+        monkeypatch.setattr(providers.Responses, 'api_base', srv.url)
+        d = session.create(tmp_path, interactive=True)
+        a = Agent(d)
+        a.start()
+        assert a.submit('start') == ('replied', 'done')
+        assert session.auto_title(d) == 'title'
+        assert len(srv.requests) == 3 and all(h['Authorization'] == 'Bearer local-only' for h in srv.headers)
+        reopened = Agent(d)
+        reopened.start()
+        assert reopened.credentials()[1] == 'api_key'
+        session.switch_account(reopened, accounts[1])
+        assert reopened.credentials()[1] == 'chatgpt'
+    finally:
+        srv.close()
+
+
+def test_detour_retains_plan_for_workers_discovery_and_return(accounts, tmp_path, monkeypatch):
+    from freehand import connections, control, ui
+
+    store = auth.Store()
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+    monkeypatch.setattr(ui, '_fetch_models', lambda cfg: [session.account_id(cfg)])
+    session.write_settings({'auth': 'chatgpt'})
+    key = connections.mutate({'name': 'By key', 'key': 'local-only', 'config': {
+        'provider': providers.RESPONSES, 'auth': 'api_key', 'model': 'fake'}})['id']
+    d = session.create(tmp_path, interactive=True, overrides={'chatgpt_account': accounts[1]})
+    ctl = control.Controller(d, tmp_path)
+    try:
+        ctl.configure('model', 'fake', key)
+        assert ctl.agent.credentials()[1] == 'api_key'
+        monkeypatch.setenv('FREEHAND_SESSION', str(d))
+        child = session.create(tmp_path, interactive=False)
+        assert pin(child) == accounts[1]
+        assert auth.logout(store)
+        ctl.configure('model', 'fake', 'current')
+        assert ctl.agent.credentials()[1] == 'chatgpt' and pin(d) == accounts[1]
+    finally:
+        ctl.close()
+
+
+def test_browser_offers_the_retained_account_after_a_provider_detour(accounts, client, monkeypatch):
+    from freehand import connections, ui
+
+    session.write_settings({'auth': 'chatgpt'})
+    key = connections.mutate({'name': 'By key', 'key': 'local-only', 'config': {
+        'provider': providers.RESPONSES, 'auth': 'api_key', 'model': 'fake'}})['id']
+    ctl = client.hub.create(None, account=accounts[1])
+    ctl.configure('model', 'fake', key)
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+    monkeypatch.setattr(ui, '_fetch_models', lambda cfg: [session.account_id(cfg) or 'not-a-plan'])
+    assert auth.logout(auth.Store())
+    status, choices = client.request(f'/api/workbench/connections?session={ctl.dir.name}')
+    assert status == 200
+    profile = next(row for row in choices['items'] if row['id'] == 'current')
+    assert profile['credential']['ready']
+    status, listed = client.request(f'/api/models?connection=current&session={ctl.dir.name}')
+    assert status == 200 and listed['models'] == [accounts[1]]
+    assert not client.request('/api/workbench/connections')[1]['items'][0]['credential']['ready']
+
+
+def test_first_move_to_auto_with_key_does_not_resurrect_a_legacy_login(accounts, tmp_path, monkeypatch):
+    from freehand import connections
+
+    monkeypatch.setenv('OPENAI_API_KEY', 'local-only')
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+    d = session.create(tmp_path, interactive=True, overrides={'auth': 'api_key'})
+    a = Agent(d)
+    a.start()
+    store = auth.Store()
+    store.set_default(accounts[2])
+    assert auth.logout(store)
+    changes = dict(provider=providers.RESPONSES, auth='auto', connection_id='current', model='test')
+    connections.move_session(a, changes, [])
+    with a._session_lock():
+        a._resume_locked()
+    assert a.credentials()[1] == 'api_key' and pin(d) is None
+    reopened = Agent(d)
+    reopened.start()
+    assert reopened.credentials()[1] == 'api_key'
+
+
+def test_in_flight_key_title_is_dropped_when_conversation_moves_to_a_plan(tmp_path, accounts, monkeypatch):
+    store = auth.Store()
+    signed_in = store.load()
+    store.save({'active': None, 'accounts': {}})
+    monkeypatch.setenv('OPENAI_API_KEY', 'local-only')
+    srv = FakeResponses([[say('first reply')], [say('out of date')]])
+    try:
+        monkeypatch.setattr(providers.Responses, 'api_base', srv.url)
+        d = session.create(tmp_path, interactive=True)
+        a = Agent(d)
+        a.start()
+        assert a.submit('first') == ('replied', 'first reply')
+        store.save(signed_in)
+        credentials = Agent.credentials
+
+        def switch_during_lookup(temporary, *args, **kwargs):
+            result = credentials(temporary, *args, **kwargs)
+            session.switch_account(a, accounts[1])
+            return result
+
+        monkeypatch.setattr(Agent, 'credentials', switch_during_lookup)
+        assert session.auto_title(d) is None
+        assert len(srv.requests) == 1 and pin(d) == accounts[1]
+    finally:
+        srv.close()
+
+
+def test_idle_client_cannot_follow_default_after_another_client_binds_a_key(accounts, tmp_path, monkeypatch):
+    store = auth.Store()
+    full = store.load()
+    store.save({'active': None, 'accounts': {}})
+    d = session.create(tmp_path, interactive=True)
+    idle, writer = Agent(d), Agent(d)
+    idle.start()
+    writer.start()
+    monkeypatch.setenv('OPENAI_API_KEY', 'local-only')
+    with writer._session_lock():
+        writer._resume_locked()
+    assert writer.credentials()[1] == 'api_key'
+    store.save(full)
+    with idle._session_lock():
+        with pytest.raises(SessionChanged):
+            idle.session_config()
+        idle.session_config(sync_account=True)
+        idle._resume_locked()
+    assert idle.credentials()[1] == 'api_key'
+    assert session.account_id(idle.cfg) is None
+
+
+def test_first_send_binds_displayed_account_before_echo(tmp_path, accounts, monkeypatch):
+    from freehand import control
+
+    store = auth.Store()
+    signed_in = store.load()
+    store.save({'active': None, 'accounts': {}})
+    srv = FakeResponses([[say('received')]])
+    monkeypatch.setattr(providers.Responses, 'api_base', srv.url)
+    d = session.create(tmp_path, interactive=True, overrides={'mid_turn_steering': False})
+    ctl = control.Controller(d, tmp_path)
+    try:
+        store.save(signed_in)
+        shown = ctl.state()['chatgpt_account']
+        assert shown == accounts[0] and pin(d) is None
+        ctl.listeners.append(lambda event: store.set_default(accounts[1]) if event['type'] == 'user' else None)
+        ctl.send('for first only', expected_account=shown)
+        ctl.worker.join(8)
+        assert not ctl.busy and pin(d) == shown != store.default_account()
+        assert len(srv.requests) == 1 and srv.headers[0]['Authorization'] != 'Bearer fake-2'
+    finally:
+        ctl.close()
+        srv.close()

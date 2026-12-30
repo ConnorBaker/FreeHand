@@ -1616,11 +1616,13 @@ class Interactive:
         self.open(session_dir)
         self.run_overrides = {k: v for k, v in (overrides or {}).items()
                               if k in ("model", "reasoning_effort", "service_tier")}
-        self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
-        # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
+        self.prepare_first_message(first)
+
+    def prepare_first_message(self, first: str | None) -> None:
+        # A combined refresh and account switch can replace a signed-out registration during startup.
+        self.setup_due = session.credentials_problem(self.agent.cfg) is not None
         self.first = None if self.setup_due else first
-        if first and self.setup_due:
-            self.prefill = first
+        self.prefill = first if first and self.setup_due else ""
 
     def end_session(self) -> None:
         self.agent.close_transport()
@@ -3747,10 +3749,9 @@ class Interactive:
         def fetch(entry: tuple[str, dict]) -> list[tuple[str, str, str]]:
             cid, profile = entry
             try:
-                config = profile["config"]
-                if config.get("provider") != providers.CHAT and not connections.credential(config)["ready"]:
+                cfg = connections.picker_config(cid, self.cwd, account=self.agent.cfg.get("chatgpt_account"))
+                if cfg.get("provider") != providers.CHAT and not connections.credential(cfg)["ready"]:
                     return []
-                cfg = connections.picker_config(cid, self.cwd)
                 return [(cid, profile["name"], m) for m in offered_models(cfg)]
             except Exception:  # noqa: BLE001 -- third-party errors can contain credentials
                 return []
@@ -3787,7 +3788,8 @@ class Interactive:
             return
         had, effort = self.agent.provider.name, self.agent.cfg.get("reasoning_effort")
         try:
-            changes, removed = connections.session_route(cid, model, self.cwd, effort)
+            changes, removed = connections.session_route(cid, model, self.cwd, effort,
+                                                          account=self.agent.cfg.get("chatgpt_account"))
             converted = connections.move_session(self.agent, changes, removed)
         except (SessionBusy, SessionChanged, ValueError) as exc:
             self.say(str(exc), "err")
@@ -3820,14 +3822,18 @@ class Interactive:
                 if items:
                     self.say("This session has been used in another Freehand. /new starts a fresh session.", "err")
                     return
+                self.agent.session_config()
                 connections.mutate({"operation": "activate", "id": cid, "model": model})
                 overrides = {k: v for k, v in self.overrides.items() if k not in session.CONNECTION_SETTINGS}
-                d = session.create(self.cwd, interactive=True, overrides={**overrides, **self.permissions()})
+                config = session.new_config(self.cwd, interactive=True, overrides={**overrides, **self.permissions()})
+                if session.chatgpt_available(config) and "chatgpt_account" in self.agent.cfg:
+                    config["chatgpt_account"] = self.agent.cfg["chatgpt_account"]
+                d = session.create(self.cwd, interactive=True, config=config)
                 self.open(d)
                 self.overrides = overrides
                 self.model_cache.clear()
                 discard(before)
-        except (SessionBusy, ValueError) as exc:
+        except (SessionBusy, SessionChanged, ValueError) as exc:
             self.say(str(exc), "err")
             return
         self.forget_inputs()
@@ -4313,7 +4319,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         if invocation:
             invocation.watch_launcher(request_stop)
         if message is None:
-            rc = agent.run(on_cancel=stopped)
+            rc = agent.run(on_cancel=stopped, **({"expected_account": account} if account is not None else {}))
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             # A headless resume intends to write. Don't parse a half-converted transcript while its owner
@@ -4322,16 +4328,16 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 agent.start()
             if not agent.meta.get("conversation_stop"):
                 try:
-                    if account is not None:
-                        before = session.account_id(agent.cfg)
-                        selected = session.switch_account(agent, account)
-                        if selected != before:
-                            console.print(Text(cli.ACCOUNT_WARNING), soft_wrap=True)
+                    before = session.account_id(agent.cfg)
                     if refresh_config:
-                        session.refresh_config(agent, overrides)
+                        session.refresh_config(agent, overrides, account=account)
                         console.print(Text(refresh_summary(agent.cfg)))
                     else:
                         session.apply_run_overrides(agent.cfg, overrides or {})
+                        if account is not None:
+                            session.switch_account(agent, account)
+                    if account is not None and session.account_id(agent.cfg) != before:
+                        console.print(Text(cli.ACCOUNT_WARNING), soft_wrap=True)
                     problem = session.credentials_problem(agent.cfg)
                 except auth.AuthError as exc:
                     return startup_error(str(exc), "credentials")

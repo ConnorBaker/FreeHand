@@ -231,3 +231,77 @@ def test_account_selection_cannot_redirect_a_different_connection(ids, tmp_path,
     app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO()))
     app.handle(f"/account {second}")
     assert saved(d) == before and session.account_id(app.agent.cfg) is None
+
+
+@pytest.mark.parametrize('on_key', [False, True])
+def test_headless_launch_cannot_change_accounts_after_announcing_session(ids, monkeypatch, capsys, on_key):
+    from fakes import FakeResponses, say
+    from freehand.runtime import providers
+
+    srv = FakeResponses([[say('wrong owner')]])
+    try:
+        monkeypatch.setattr(providers.Responses, 'api_base', srv.url)
+        emit = ui.JsonEvents.emit
+        store = auth.Store()
+        signed_in = store.load()
+        if on_key:
+            monkeypatch.setenv('OPENAI_API_KEY', 'local-only')
+            store.save({'active': None, 'accounts': {}})
+
+        def switch(renderer, event):
+            emit(renderer, event)
+            if event['type'] == 'session':
+                if on_key:
+                    store.save(signed_in)
+                session.select_account(session.find(event['id']), ids[1])
+
+        monkeypatch.setattr(ui.JsonEvents, 'emit', switch)
+        options = [] if on_key else ['--account', ids[0]]
+        code = cli.main([*options, '--json', '-p', 'for first only'])
+        assert not srv.requests and code == 2
+        assert json.loads(capsys.readouterr().out.splitlines()[-1])['error_code'] == 'session_changed'
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize('interactive', [False, True])
+def test_rejected_config_refresh_does_not_commit_account_switch(ids, tmp_path, monkeypatch, interactive):
+    d = session.create(tmp_path, interactive=interactive)
+    before = saved(d)
+    session.save_setting('api_base', 'https://other.example/v1')
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+    monkeypatch.setattr(ui.Interactive, 'run', lambda self: pytest.fail('should not start'))
+    monkeypatch.setattr(ui.Agent, 'submit', lambda *a, **kw: pytest.fail('should not send'))
+    suffix = [] if interactive else ['-p', 'continue']
+    assert cli.main(['--resume', d.name, '--account', ids[1], '--refresh-config', *suffix]) == 2
+    assert saved(d) == before
+
+
+def test_unused_session_keeps_explicit_pin_on_another_chatgpt_profile(ids, tmp_path, monkeypatch):
+    from freehand import connections
+
+    store = auth.Store()
+    store.set_round_robin(True)
+    cid = connections.mutate({'name': 'Second profile', 'config': {
+        'provider': 'openai-responses', 'auth': 'chatgpt', 'model': 'test'}})['id']
+    app = terminal(tmp_path, ids[1])
+    monkeypatch.setattr(app, 'start_over', lambda: None)
+    app.switch_connection(cid, 'test')
+    assert saved(app.dir)['chatgpt_account'] == ids[1]
+    assert store.new_account() == ids[0]
+
+
+def test_refresh_with_explicit_account_recovers_signed_out_terminal(ids, tmp_path, monkeypatch):
+    session.write_settings({'model': 'gpt-6.3-astra'})
+    d = session.create(tmp_path, interactive=True)
+    monkeypatch.setattr(auth, '_revoke', lambda acct: True)
+    assert auth.logout(auth.Store())
+    monkeypatch.setattr('sys.stdin.isatty', lambda: True)
+
+    def run(app):
+        assert saved(d)['chatgpt_account'] == ids[1] == session.account_id(app.agent.cfg)
+        assert not app.setup_due and app.first == 'continue'
+        return 0
+
+    monkeypatch.setattr(ui.Interactive, 'run', run)
+    assert cli.main(['--resume', d.name, '--account', ids[1], '--refresh-config', 'continue']) == 0

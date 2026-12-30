@@ -216,12 +216,13 @@ const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.c
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
     : `cwd=${encodeURIComponent(view.cwd)}`}`;
-const fetchConnectionModels = async (id) => {
+const fetchConnectionModels = async (id, sid) => {
   const saving = modelListSaves.get(id);
   if (saving) await saving;
   let response;
   try {
-    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`),
+    const owner = sid ? `&session=${encodeURIComponent(sid)}` : "";
+    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}${owner}`),
                            { headers: window.freehandAuthHeaders() });
   } catch {
     throw Object.assign(new Error(GONE), { code: "gone" });
@@ -3454,7 +3455,7 @@ function questionForm() {
     group.sending = true;
     update();
     try {
-      await api(at("answer"), { id: group.id, answers: values });
+      await api(at("answer"), { id: group.id, answers: values, expected_account: view.state?.chatgpt_account || "" });
     } catch (err) {
       group.sending = false;
       update();
@@ -3783,6 +3784,8 @@ function pickChatGPTAccount() {
     if (!current()) return;
     if (!view.session) {
       if (value) draftAccounts.set(key, value); else draftAccounts.delete(key);
+      accountEdits.add(key);
+      keepDraft();
       if (syncModels()) prefetchModels();
       if (view.next?.model) view.next.models_scope = modelsScope();
       drawModel();
@@ -3795,7 +3798,7 @@ function pickChatGPTAccount() {
       drawChatGPTAccount();
       drawSendButton();
       try {
-        const { state } = await api(at("config"), { key: "chatgpt_account", value });
+        const { state } = await api(at("config"), { key: "chatgpt_account", value, expected_account: id || "" });
         if (load !== sessionLoad || state.id !== view.session) return;
         // A turn or connection change from another window may already have superseded this response.
         if (!atWork(view.state) && scope === modelsScope() && view.state.chatgpt_account === id) setState(state);
@@ -3875,7 +3878,11 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
     refreshSidebar = JSON.stringify(summary(view.overview)) !== JSON.stringify(summary(data));
   }
   const accountsChanged = JSON.stringify(view.overview?.chatgpt_accounts) !== JSON.stringify(data.chatgpt_accounts);
-  if (!data.chatgpt_available || view.overview?.connection !== data.connection) draftAccounts.clear();
+  if (!data.chatgpt_available || (view.overview && view.overview.connection !== data.connection)) {
+    for (const key of draftAccounts.keys()) accountEdits.add(key);
+    draftAccounts.clear();
+    if (accountEdits.size) saveDrafts();
+  }
   if (accountsChanged && view.menuFrom === $("chatgpt-account")) closeMenus();
   view.overview = data;
   if (view.next?.model && view.next.models_scope !== draftScope(data)) {
@@ -4772,8 +4779,12 @@ function restoreImageURLs(images) {
 }
 for (const images of Object.values(draftImages)) restoreImageURLs(images);
 const draftKey = () => view.session || `new:${place() || ""}`;
-// A choice belongs to this tab's draft, never to the next conversation in another folder or window.
-const draftAccounts = new Map();
+// Store only local registration IDs alongside unsent drafts. Each tab owns its open composer;
+// saving one folder must not restore a consumed choice or overwrite another tab's draft.
+const draftAccountKey = "freehand.draftAccounts";
+const draftAccounts = new Map(Object.entries(recall(draftAccountKey, {})).filter(([key, id]) =>
+  key.startsWith("new:") && hasDraft(key) && typeof id === "string" && /^[0-9a-f]{12}$/.test(id)));
+const accountEdits = new Set();
 const draftAccount = () => draftAccounts.get(draftKey());
 const draftScope = (data) => data?.chatgpt_scopes?.[draftAccount()] || data?.models_scope;
 let draftTimer = 0;
@@ -4797,6 +4808,7 @@ function saveAttachments(name, all, accepted) {
   for (const key of changed) {
     // Do not remove attachments another tab replaced while the first send was pending.
     if (key === accepted?.key && !sameAttachments(stored[key], before[key])) continue;
+    if (key.startsWith("new:")) accountEdits.add(key);
     if (now[key]?.length) stored[key] = now[key]; else delete stored[key];
   }
   keep(name, stored);
@@ -4808,6 +4820,7 @@ function saveDrafts({ accepted } = {}) {
     const edited = pending && draftsTouched.has(pending.key);
     const stored = JSON.parse(localStorage.getItem("freehand.drafts") || "{}");
     for (const key of draftsTouched) {
+      if (key.startsWith("new:")) accountEdits.add(key);
       delete stored[key];  // Reinsert edits at the end: the cap below evicts in key order.
       if (key in drafts) stored[key] = drafts[key];
     }
@@ -4825,6 +4838,17 @@ function saveDrafts({ accepted } = {}) {
       ? { ...all, [pending.key]: [...items, ...(all[pending.key] || [])] } : all;
     saveAttachments("freehand.draftImages", withPending(draftImages, pending?.images), accepted);
     saveAttachments("freehand.draftFiles", withPending(draftFiles, pending?.files), accepted);
+    if (accountEdits.size) {
+      const accounts = recall(draftAccountKey, {});
+      for (const key of accountEdits) {
+        const id = draftAccounts.get(key);
+        if (id && (stored[key] || draftImages[key]?.length || draftFiles[key]?.length || pending?.key === key)) {
+          accounts[key] = id;
+        } else delete accounts[key];
+      }
+      keep(draftAccountKey, accounts);
+      accountEdits.clear();
+    }
     return true;
   } catch { return false; }
 }
@@ -4903,6 +4927,18 @@ function syncAttachments(name, before, stored) {
   }
 }
 addEventListener("storage", (event) => {               // edits in another tab: known here, for a switch to it
+  if (event.key === draftAccountKey) {
+    try {
+      const before = JSON.parse(event.oldValue || "{}"), after = JSON.parse(event.newValue || "{}");
+      for (const key of Object.keys({ ...before, ...after })) {
+        if (!key.startsWith("new:") || key === draftKey() || draftsTouched.has(key) || accountEdits.has(key)
+            || before[key] === after[key]) continue;
+        if (typeof after[key] === "string" && /^[0-9a-f]{12}$/.test(after[key])) draftAccounts.set(key, after[key]);
+        else draftAccounts.delete(key);
+      }
+    } catch { /* Ignore malformed storage events. */ }
+    return;
+  }
   if (event.key !== "freehand.drafts" && !Object.hasOwn(attachmentsSaved, event.key)) return;
   try {
     const stored = JSON.parse(event.newValue || "{}");
@@ -6609,7 +6645,7 @@ function pickModelAndEffort() {
     if (source.id === pickerConnection() || source.setup || source.loading || source.models || source.error) return;
     source.loading = true;
     try {
-      const data = await fetchConnectionModels(source.id);
+      const data = await fetchConnectionModels(source.id, opened);
       Object.assign(source, { models: data.models || [], current: data.current, efforts: data.efforts });
     } catch (err) { source.error = err.message; }
     source.loading = false;
@@ -6698,7 +6734,8 @@ function pickModelAndEffort() {
   prefetchModels().then(() => {
     if (pop.isConnected && initial.id === pickerConnection()) updateActive(initial);
   });
-  api("/api/workbench/connections").then(({ items, active }) => {
+  const owner = opened ? `?session=${encodeURIComponent(opened)}` : "";
+  api("/api/workbench/connections" + owner).then(({ items, active }) => {
     // A new conversation starts on the default connection; a running one offers the others next to its own.
     if (!pop.isConnected || items.length < 2 || view.session !== opened) return;
     if (!opened && active !== initial.id) return;

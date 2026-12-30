@@ -419,7 +419,7 @@ class Controller:
             if kind == "returned":
                 event["return_id"] = uuid.uuid4().hex
                 self.pending_returns[event["return_id"]] = event
-            elif kind == "turn_end" and event.get("status") == "interrupted" and event.get("give_back"):
+            elif kind == "turn_end" and event.get("give_back"):
                 # Keep stopped follow-ups until a tab saves them, so switching chats mid-Stop cannot lose them.
                 return_id = uuid.uuid4().hex
                 event["return_id"] = return_id
@@ -533,8 +533,14 @@ class Controller:
     def questions_changed(self) -> None:
         self.emit({"type": "questions_changed", "state": self.state()})
 
-    def answer(self, key: str, answers: list[str] | None) -> None:
+    def _check_account(self, expected: str | None) -> None:
+        # Old clients omit this field. An empty string explicitly means no ChatGPT account.
+        if expected is not None and expected != (session.account_id(self.agent.cfg) or ""):
+            raise ControlError("The account changed. Check the account picker and try again.")
+
+    def answer(self, key: str, answers: list[str] | None, *, expected_account: str | None = None) -> None:
         with self.lock:
+            self._check_account(expected_account)
             if self.stopping:
                 raise ControlError("This turn is stopping.")
             try:
@@ -814,10 +820,7 @@ class Controller:
                 raise ControlError("The message is empty.")
             text = text or "(see the image)"
         with self.lock:
-            # A second tab can change the billing identity before a slow send or retry gets here.
-            # An absent expectation keeps older clients working; an empty string means no account.
-            if expected_account is not None and expected_account != (session.account_id(self.agent.cfg) or ""):
-                raise ControlError("The account changed. Check the account picker and try again.")
+            self._check_account(expected_account)
             if isinstance(text, Resume):
                 self.idle()  # A second click must never be queued as user input.
                 self.agent.sync()
@@ -845,8 +848,15 @@ class Controller:
             if osutil.WINDOWS and not osutil.find_bash():
                 raise ControlError(f"Freehand needs Git Bash: {osutil.NO_BASH}. Then restart Freehand and send again.")
             try:
-                self.agent.session_config()
-            except SessionChanged as exc:
+                cfg = self.agent.cfg
+                if session.chatgpt_available(cfg) and "chatgpt_account" not in cfg and not cfg.get("auto_api_key"):
+                    # A client opened before sign-in can still follow the default. Bind the displayed
+                    # choice before the acceptance echo, not later in the turn thread.
+                    with self.agent._session_lock():
+                        self.agent._pin_account(self.agent.session_config(), expected=expected_account)
+                else:
+                    self.agent.session_config()
+            except (SessionBusy, SessionChanged) as exc:
                 raise ControlError(str(exc)) from None
             problem = session.credentials_problem(self.agent.cfg)
             if problem:
@@ -1079,13 +1089,26 @@ class Controller:
             self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": summary,
                                        "kept": kept}
             return False
-        except SessionBusy:
-            # taken by another process just now: the message was not sent, and goes back to the input
+        except (SessionBusy, SessionChanged) as exc:
+            # The echo may have cleared the composer already. Return only input not yet accepted under
+            # ownership; a later failure must not duplicate a saved message or its attachments.
+            if gate is not None:
+                finish_snapshot()
+                self.emit({"type": "turn_end", "status": "error", "summary": str(exc)})
+                return False
             self.elsewhere = True
+            if isinstance(exc, SessionChanged):
+                try:
+                    self.agent.session_config(sync_account=True)
+                except SessionChanged:
+                    pass  # Other route changes require reopening the controller.
             unsent = [] if resuming else [asked]
+            returned = [{"name": name, "data": base64.b64encode(data).decode("ascii"),
+                         "url": (image_part(data) or {}).get("image_url")} for name, data in images]
+            summary = ("The model is working on this session in another Freehand window or terminal; "
+                       "your message was not sent." if isinstance(exc, SessionBusy) else str(exc))
             self.emit({"type": "turn_end", "status": "error", "not_sent": unsent, "give_back": unsent,
-                       "summary": "The model is working on this session in another Freehand window or terminal; "
-                                  "your message was not sent."})
+                       "returned_images": returned, "summary": summary})
             return False
         except Exception as exc:  # noqa: BLE001
             finish_snapshot()
@@ -1497,19 +1520,21 @@ class Controller:
         try:
             changes, removed = connections.session_route(
                 connection, model, Path(self.agent.cfg.get("workdir") or self.cwd),
-                self.agent.cfg.get("reasoning_effort"))
+                self.agent.cfg.get("reasoning_effort"), account=self.agent.cfg.get("chatgpt_account"))
             connections.move_session(self.agent, changes, removed)
         except (RuntimeError, ValueError, OSError) as exc:
             raise ControlError(str(exc)) from None
         self.mine()                                  # the move is journaled
 
-    def configure(self, key: str, value: Any, connection: Any = None, *, between_turns: bool = False) -> None:
+    def configure(self, key: str, value: Any, connection: Any = None, *, between_turns: bool = False,
+                  expected_account: str | None = None) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway. A model of another saved
         *connection* moves this conversation there; the default for new conversations stays what it was."""
         if key == "chatgpt_account":
             with self.lock:
                 self.idle()
+                self._check_account(expected_account)
                 try:
                     session.switch_account(self.agent, value)
                 except (RuntimeError, ValueError, OSError) as exc:

@@ -734,11 +734,13 @@ class Hub:
                     and (session.project_path(s) is None or session.project_path(s) in names)]
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
-        fresh = session.new_config(cwd or self.cwd, interactive=True)
+        fresh = session.new_config(cwd or self.cwd, interactive=True, settings=settings)
         registrations = auth.Store().accounts()
         available = session.chatgpt_available(fresh)
+        if available:
+            session.preview_account(fresh, registrations)
         # A draft can choose a non-default registration without changing the connection in other tabs.
-        scopes = {row["id"]: ui.models_scope({**fresh, "chatgpt_account": row["id"]})
+        scopes = {row["id"]: ui.models_scope({**fresh, "auto_api_key": False, "chatgpt_account": row["id"]})
                   for row in registrations["items"]} if available else {}
         # git is asked once where the folder's repository is. Its trust, its key and "git" below each asked, and a
         # process is slow to start on Windows: three of them on every refresh of the sidebar (#1083).
@@ -837,7 +839,7 @@ class Hub:
         s = session.load_settings()
         user = session.user_file()
         return {"credentials": self.credentials(), "chatgpt_accounts": auth.Store().accounts(),
-                "signin": {k: self.signin.get(k) for k in ("url", "error", "done", "code", "service")},
+                "signin": {k: self.signin.get(k) for k in ("url", "error", "done", "code", "service", "attempt")},
                 "provider": s.get("provider") or providers.RESPONSES,
                 "model": session.new_config(cwd or self.cwd, interactive=True).get("model"),
                 "current": self.current_service(s),
@@ -859,7 +861,7 @@ class Hub:
         _, provider, env = KEYS[service]
         store = auth.Store()
         from freehand.runtime import copilot
-        others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+        others = store.has_any_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
         if preset is not None:
@@ -953,7 +955,8 @@ class Hub:
                     raise ApiError(409, "Finish the other ChatGPT sign-in first.")
                 self.signin = pending
                 return dict(pending)
-            state: dict[str, Any] = {"url": None, "error": None, "done": False, "code": None, "service": "chatgpt"}
+            state: dict[str, Any] = {"url": None, "error": None, "done": False, "code": None, "service": "chatgpt",
+                                     "attempt": secrets.token_hex(12)}
             self._signin_target = account, new_account
             self._chatgpt_signin = self.signin = state
         ready = threading.Event()
@@ -1104,11 +1107,12 @@ class Hub:
                 rotating = registrations["round_robin"]
                 if picker.get("round_robin", rotating) is not rotating:
                     raise ApiError(409, "The account changed. Check the account picker and try again.")
-                if not rotating:
-                    for item in registrations["items"]:
-                        if item["ready"] and item["id"] == registrations["default"]:
-                            config["chatgpt_account"] = item["id"]
-            if ui.models_scope(config) != picker.get("models_scope"):
+                preview = session.preview_account(config.copy(), registrations)
+                config["_expected_rotation"] = rotating
+                config["_expected_account"] = registrations["next"] or ""
+            else:
+                preview = config
+            if ui.models_scope(preview) != picker.get("models_scope"):
                 raise ApiError(409, "The connection changed. Check the model picker and try again.")
         if worktree and cwd is not None:              # a branch and folder of its own, then the session in it
             if not isinstance(worktree, dict):
@@ -1310,11 +1314,15 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["api", "models"]:              # before there is a session: what one started here could use
             cid = query.get("connection")
             if cid:                                   # another saved connection's models, grouped in the picker
-                cfg = connections.picker_config(cid, hub.location(query) or hub.cwd)
+                sid = query.get("session")
+                account = hub.controller(sid).agent.cfg.get("chatgpt_account") if sid else None
+                cfg = connections.picker_config(cid, hub.location(query) or hub.cwd, account=account)
             else:
                 cfg = session.new_config(hub.location(query) or hub.cwd, interactive=True)
             if "chatgpt_account" in query:
                 cfg["chatgpt_account"] = session._selection(cfg, query["chatgpt_account"])
+            elif not cid and session.chatgpt_available(cfg):
+                session.preview_account(cfg, auth.Store().accounts())
             try:
                 self.json(ui.models_reply(cfg))
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
@@ -1791,7 +1799,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == "answer":
                 if "answers" not in data:
                     raise ControlError("An answer or explicit skip is required.")
-                c.answer(str(data.get("id") or ""), data["answers"])
+                c.answer(str(data.get("id") or ""), data["answers"], expected_account=data.get("expected_account"))
                 return {"ok": True}
             if action == "unqueue":
                 c.unqueue(str(data.get("text") or ""), queue_id=str(data.get("queue_id") or ""))
@@ -1800,7 +1808,8 @@ class Handler(BaseHTTPRequestHandler):
                 return c.suggest(str(data.get("turn") or ""), cancel=data.get("cancel") is True)
             if action == "config":
                 key = str(data.get("key"))
-                c.configure(key, data.get("value"), data.get("connection"))
+                c.configure(key, data.get("value"), data.get("connection"),
+                            expected_account=data.get("expected_account"))
                 if key in session.CONVERSATION_DEFAULTS:
                     hub.refresh_conversation_settings()
                 return {"state": c.state()}

@@ -2252,7 +2252,8 @@
             if (!current()) return;
             const next = await api(withCwd("/api/settings")).catch(() => null);
             // Settings reports the latest sign-in across services. An untagged result belongs to ChatGPT.
-            if (next?.signin && (next.signin.service ?? "chatgpt") !== service) {
+            if (next?.signin && ((next.signin.service ?? "chatgpt") !== service
+                || (signin?.attempt && next.signin.attempt !== signin.attempt))) {
               notice.remove();
               return;
             }

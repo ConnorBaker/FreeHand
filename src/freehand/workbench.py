@@ -471,6 +471,9 @@ class Workbench:
     def get(self, action: str, data: dict) -> dict:
         if action == "connections":
             from freehand import connections
+            if data.get("session"):
+                c, _ = self.context(data)
+                return connections.overview(account=c.agent.cfg.get("chatgpt_account"))
             return connections.overview()
         if action == "state":
             return workbench_state.read()

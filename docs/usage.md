@@ -85,6 +85,14 @@ Resuming, retrying, forking and running workers do not consume a slot. A new wor
 account unless you choose one explicitly. A resumed worker retains its own assignment. Changing the default does not
 move ongoing conversations. Reopen clients running an older Freehand version to use these controls.
 
+On an **Automatic** connection, a conversation that started on an API key keeps using that key's billing method
+when you sign in. Choose an account explicitly to move it to a plan. Signing out of a conversation's assigned
+account does not move it to another plan or an API key.
+
+The browser and desktop remember an explicit account with an unsent draft. If the assignment changes while you
+send (for example, another window takes the next round-robin slot), Freehand can return the message to the
+composer instead of sending it on a different account. Check the account picker before sending again.
+
 Switch accounts only between turns. The next request sends the conversation history, including any attached
 content in that history, under the selected account. Switch only when that account may see it. A switch closes the
 old connection, keeps the transcript and cumulative spending limits, and may lose the prompt-cache discount.

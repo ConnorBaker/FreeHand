@@ -265,7 +265,9 @@ class Store:
                 default = ident
             items.append({"id": ident, "email": str(acct.get("email") or ""),
                           "signed_in": bool(acct.get("refresh_token")), "ready": _ready(acct)})
-        return {"items": items, "default": default, "round_robin": data.get("round_robin") is True}
+        key = self._next(data)
+        return {"items": items, "default": default, "round_robin": data.get("round_robin") is True,
+                "next": _account_id(key, data["accounts"][key]) if key is not None else None}
 
     @staticmethod
     def _resolve(data: dict[str, Any], selector: str, ready: bool) -> str:
@@ -309,34 +311,44 @@ class Store:
                 data.pop("last_assigned", None)
                 self.save(data)
 
+    def has_any_login(self) -> bool:
+        return any(_ready(acct) for acct in self.load()["accounts"].values())
+
     def default_account(self, *, legacy: bool = False) -> str | None:
-        """Look up a registration without allocating a slot. Old conversations keep their original default
-        even if it has since been signed out: only an explicit choice can move their history."""
+        """Never lose a pre-picker conversation's registration on logout or expiry."""
         data = self.load()
-        original = legacy and "legacy_account" in data
-        key = data["legacy_account"] if original else data["active"]
+        key = data.get("legacy_account", data["active"]) if legacy else data["active"]
         acct = data["accounts"].get(key)
-        if not acct or (not original and not _ready(acct)):
+        if not acct or (not legacy and not _ready(acct)):
             return None
         return _account_id(key, acct)
 
-    def new_account(self) -> str | None:
-        """Allocate once per new independent conversation. Never called by previews, requests or retries."""
-        data = self.load()
-        if data.get("round_robin") is True:
-            with self._locked():
-                data = self.load()
-                keys = [k for k, v in data["accounts"].items() if _ready(v)]
-                if keys and data.get("round_robin") is True:
-                    last = data.get("last_assigned")
-                    first = data["active"] if data["active"] in keys else keys[0]
-                    key = keys[(keys.index(last) + 1) % len(keys)] if last in keys else first
-                    data["last_assigned"] = key
-                    self.save(data)
-                    return _account_id(key, data["accounts"][key])
-        key = data["active"]
-        acct = data["accounts"].get(key)
-        return _account_id(key, acct) if _ready(acct) else None
+    @staticmethod
+    def _next(data: dict[str, Any]) -> str | None:
+        records = data["accounts"]
+        if data.get("round_robin") is not True:
+            return data["active"] if _ready(records.get(data["active"])) else None
+        # Find the cursor before filtering: signing out the last account must not restart the cycle.
+        keys = list(records)
+        last = data.get("last_assigned")
+        start = keys.index(last) + 1 if last in keys else 0
+        if last not in keys and _ready(records.get(data["active"])):
+            start = keys.index(data["active"])
+        return next((k for k in keys[start:] + keys[:start] if _ready(records[k])), None)
+
+    def new_account(self, *, expected: str | None = None, rotating: bool | None = None) -> str | None:
+        """Only creation advances the cursor. Validate browser previews under the same lock as allocation."""
+        with self._locked():
+            data = self.load()
+            key = self._next(data)
+            ident = _account_id(key, data["accounts"][key]) if key is not None else None
+            if ((rotating is not None and rotating != (data.get("round_robin") is True))
+                    or (expected is not None and expected != (ident or ""))):
+                raise AuthError("The account changed. Check the account picker and try again.")
+            if key is not None and data.get("round_robin") is True:
+                data["last_assigned"] = key
+                self.save(data)
+            return ident
 
     def api_keys(self) -> dict[str, str]:
         """API keys saved with `freehand login <provider>`, each under the name of the environment variable it

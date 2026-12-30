@@ -116,7 +116,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     from freehand import session
     store = auth.Store()
     from freehand.runtime import copilot
-    others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = store.has_any_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
@@ -815,7 +815,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         (d / "task.md").write_text(session.context_block(cwd, project=trusted)
                                    + task + "\n", encoding="utf-8")
         invocation.session(d.name, resumed=False)
-        rc, summary = ui.run_headless(d, console=console, json_out=json_out, invocation=invocation)
+        expected = "" if runner.cfg.get("auto_api_key") else runner.cfg.get("chatgpt_account")
+        rc, summary = ui.run_headless(d, console=console, json_out=json_out, invocation=invocation, account=expected)
     if summary:
         # the answer is what stdout is for: `x=$(freehand -p ...)` must not take an error for one
         print(summary, file=sys.stdout if invocation.reviewable(rc) else sys.stderr)
@@ -938,11 +939,11 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     overrides = {k: v for k, v in overrides.items() if k != "chatgpt_account"}
     # Opening for inspection is allowed during a turn. Explicit refresh or selection needs a consistent route.
     try:
-        if resumed and account is not None:
+        if resumed and account is not None and not args.refresh_config:
             session.select_account(d, account)
         with session.owned(d) if args.refresh_config or account is not None else contextlib.nullcontext():
             app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
-            if account is not None and app.agent.cfg.get("chatgpt_account") != account:
+            if account is not None and not args.refresh_config and app.agent.cfg.get("chatgpt_account") != account:
                 raise runtime.SessionChanged("The selected account changed. Reopen the session before continuing.")
         if resumed and account is not None:
             app.account_notice = ACCOUNT_WARNING
@@ -955,10 +956,12 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
             print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
         if args.refresh_config:
             try:
-                session.refresh_config(app.agent, app.run_overrides)
+                session.refresh_config(app.agent, app.run_overrides, account=account)
             except (runtime.SessionBusy, runtime.SessionChanged) as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
+            if account is not None:
+                app.prepare_first_message(getattr(args, "first", None))
             app.status_cmd.trigger()
             print(ui.refresh_summary(app.agent.cfg), file=sys.stderr)
         else:

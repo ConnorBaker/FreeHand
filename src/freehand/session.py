@@ -588,12 +588,21 @@ def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list
 
 
 def account_id(cfg: dict[str, Any]) -> str | None:
-    if not chatgpt_available(cfg):
+    if not chatgpt_available(cfg) or cfg.get("auto_api_key"):
         return None
     if "chatgpt_account" in cfg:
         value = cfg["chatgpt_account"]
         return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12}", value) else None
     return auth.Store().default_account()
+
+
+def preview_account(cfg: dict[str, Any], registrations: dict[str, Any]) -> dict[str, Any]:
+    """Use one snapshot for the displayed label, model discovery and the billing choice checked on send."""
+    if registrations["next"]:
+        cfg["chatgpt_account"] = registrations["next"]
+    elif cfg.get("auth") == "auto":
+        cfg["auto_api_key"] = True
+    return cfg
 
 
 def _selection(cfg: dict[str, Any], selector: str) -> str:
@@ -615,16 +624,24 @@ def _assign_account(cfg: dict[str, Any], interactive: bool) -> None:
     if not interactive and parent.parent == sessions_dir() and parent.name:
         # A child is not independent work. Never consume a rotation slot, including for nested agents.
         source = read_settings_file(parent / "config.json")
-        account = source.get("chatgpt_account") if chatgpt_available(source) else None
-        if account is not None:
-            cfg["chatgpt_account"] = _selection(cfg, account)
+        if "chatgpt_account" in source:
+            cfg["chatgpt_account"] = _selection(cfg, source["chatgpt_account"])
+            return
+        if source.get("auto_api_key") and cfg.get("auth") == "auto":
+            cfg["auto_api_key"] = True
             return
         legacy = chatgpt_available(source) and not source.get("chatgpt_unassigned")
         account = auth.Store().default_account(legacy=legacy)
     else:
-        account = auth.Store().new_account()
+        try:
+            account = auth.Store().new_account(expected=cfg.pop("_expected_account", None),
+                                               rotating=cfg.pop("_expected_rotation", None))
+        except auth.AuthError as exc:
+            raise SettingsError(str(exc)) from None
     if account:
         cfg["chatgpt_account"] = account
+    elif cfg.get("auth") == "auto" and providers.api_key(cfg.get("api_key_env")):
+        cfg["auto_api_key"] = True
     else:
         # A new session created before sign-in must never inherit the pre-migration default.
         cfg["chatgpt_unassigned"] = True
@@ -637,6 +654,7 @@ def switch_account(agent: Agent, selector: str) -> str:
         account = _selection(saved, selector)
         if saved.get("chatgpt_account") != account:
             saved.pop("chatgpt_unassigned", None)
+            saved.pop("auto_api_key", None)
             _atomic_write_json(agent.h / "config.json", {**saved, "chatgpt_account": account})
             agent.use_account(account)
             agent.journal("account_switch")
@@ -667,7 +685,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
         return None
-    if chatgpt_available(cfg):
+    if chatgpt_available(cfg) and not cfg.get("auto_api_key"):
         account = cfg.get("chatgpt_account")
         if auth.Store(account=account).has_login() and (account or "chatgpt_account" not in cfg):
             return None
@@ -998,8 +1016,9 @@ def _refreshed_settings(saved: dict[str, Any]) -> dict[str, Any]:
     return {key: fresh[key] for key in REFRESH_KEYS if key in fresh}
 
 
-def refresh_config(agent: Agent, overrides: dict[str, Any] | None = None, *, saved_model: str | None = None) -> None:
-    """Refresh just this session's model settings. Resolve run-only choices separately, never into the snapshot."""
+def refresh_config(agent: Agent, overrides: dict[str, Any] | None = None, *, saved_model: str | None = None,
+                   account: str | None = None) -> None:
+    """Validate the refresh and an optional account switch before committing either. Never save run overrides."""
     from freehand import connections
 
     try:
@@ -1017,9 +1036,17 @@ def refresh_config(agent: Agent, overrides: dict[str, Any] | None = None, *, sav
             live.update({k: DEFAULT_CONFIG[k] for k in REFRESH_KEYS if k in DEFAULT_CONFIG})
             live.update(changes, model=saved["model"])
             apply_run_overrides(live, overrides or {})
+            if account is not None:
+                account = _selection(saved, account)
+                updated.pop("chatgpt_unassigned", None)
+                updated.pop("auto_api_key", None)
+                updated["chatgpt_account"] = account
             if updated != saved:
                 _atomic_write_json(agent.h / "config.json", updated)
             agent.cfg = live
+            if account is not None and account != saved.get("chatgpt_account"):
+                agent.use_account(account)
+                agent.journal("account_switch")
             if agent.provider.name == providers.COPILOT:
                 agent.provider.apply_window(agent)
     except (SessionBusy, SessionChanged):
@@ -1524,9 +1551,10 @@ def auxiliary_stop(d: Path, cfg: dict[str, Any]) -> str | None:
     # sign-in during credential lookup or backoff, before the request can send any conversation text.
     if stopped := conversation_stop(d):
         return stopped
-    if cfg.get("chatgpt_account") and chatgpt_available(cfg):
+    if chatgpt_available(cfg):
         saved = read_json(d / "config.json", {})
-        if not chatgpt_available(saved) or saved.get("chatgpt_account") != cfg["chatgpt_account"]:
+        if (not chatgpt_available(saved) or saved.get("chatgpt_account") != cfg.get("chatgpt_account")
+                or saved.get("auto_api_key") != cfg.get("auto_api_key")):
             return "The ChatGPT account changed."
     return None
 

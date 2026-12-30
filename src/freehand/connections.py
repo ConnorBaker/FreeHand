@@ -109,7 +109,9 @@ def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[
     return data, dropped
 
 
-def credential(config: dict) -> dict:
+def credential(config: dict, *, account: str | None = None) -> dict:
+    if account is not None and session.chatgpt_available(config):
+        config = {**config, "chatgpt_account": account}
     prov = providers.get(config.get("provider") or providers.RESPONSES)
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot
@@ -126,7 +128,9 @@ def credential(config: dict) -> dict:
     else:
         from freehand.runtime.agent import plan_signs
         if plan_signs(config):
-            source = "sign-in" if auth.Store().has_login() else ""
+            selected = session.account_id(config)
+            if selected or "chatgpt_account" not in config:
+                source = "sign-in" if auth.Store(account=selected).has_login() else ""
         elif os.environ.get(env):
             source = "environment"
         elif auth.Store().api_keys().get(env):
@@ -152,10 +156,11 @@ def service_preset(name: str, spec: dict) -> dict:
             **({"signin": auth.google_problem() or ""} if spec.get("auth") == "google" else {})}
 
 
-def overview() -> dict:
+def overview(*, account: str | None = None) -> dict:
     data = materialize(session.read_settings())
     presets = [service_preset(name, spec) for name, spec in session.SERVICES.items()]
-    items = [{"id": cid, "name": p["name"], "config": p["config"], "credential": credential(p["config"]),
+    items = [{"id": cid, "name": p["name"], "config": p["config"],
+              "credential": credential(p["config"], account=account),
               "default_model": session.DEFAULT_MODELS.get(p["config"].get("provider") or providers.RESPONSES),
               "icon": p.get("icon") if valid_icon(p.get("icon")) else None,
               "models": p.get("models") if isinstance(p.get("models"), list) else None}
@@ -357,7 +362,7 @@ def mutate(request: dict) -> dict:
     return {"id": cid, "ok": True, "check_required": check_required}
 
 
-def picker_config(cid: str | None, cwd: Path) -> dict:
+def picker_config(cid: str | None, cwd: Path, *, account: str | None = None) -> dict:
     """The config a new session would get were *cid* active: the models route answers what a saved connection's
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
     data = materialize(session.read_settings())
@@ -378,19 +383,22 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     if gw:
         cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
     cfg["connection_id"] = cid
+    if account is not None and session.chatgpt_available(cfg):
+        cfg["chatgpt_account"] = account
     return cfg
 
 
-def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[dict, list[str]]:
+def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None, *,
+                  account: str | None = None) -> tuple[dict, list[str]]:
     """What moves a running session to saved connection *cid* with *model*: the settings a new session there would
     get, and the connection settings to drop because that connection does not set them. The session keeps its
     reasoning *effort* where the model takes it."""
-    cfg = picker_config(cid, cwd)
+    cfg = picker_config(cid, cwd, account=account)
     profile = materialize(session.read_settings())["connections"][cid]
     names = clean_models([model])
     require(bool(names), "Choose a model (1–1000 characters).")
     # A compatible endpoint may run without a key; every other service fails its first call when not signed in.
-    require(cfg.get("provider") == providers.CHAT or credential(profile["config"])["ready"],
+    require(cfg.get("provider") == providers.CHAT or credential(cfg)["ready"],
             f"Sign in to {profile['name']} in Settings before using its models.", 409)
     cfg["model"] = names[0]
     if cfg.get("gateway"):
@@ -419,12 +427,18 @@ def move_session(agent: Any, changes: dict, removed: list[str]) -> bool:
             cfg.pop(key, None)
         # Moving an existing conversation isn't a new round-robin slot. Remember its original
         # registration across detours through other providers, or bind the current default on first use.
-        account = agent.cfg.get("chatgpt_account") or session.account_id(cfg)
-        if account and "chatgpt_account" not in cfg:
+        removed = [*removed, "auto_api_key", "chatgpt_unassigned"]
+        cfg.pop("auto_api_key", None)
+        cfg.pop("chatgpt_unassigned", None)
+        account = agent.cfg.get("chatgpt_account", session.account_id(cfg))
+        if account is not None:
             cfg["chatgpt_account"] = account
             changes = {**changes, "chatgpt_account": account}
-            cfg.pop("chatgpt_unassigned", None)
-            removed = [*removed, "chatgpt_unassigned"]
+        elif session.chatgpt_available(cfg):
+            marker = "auto_api_key" if cfg.get("auth") == "auto" else "chatgpt_unassigned"
+            cfg[marker] = True
+            changes = {**changes, marker: True}
+            removed.remove(marker)
 
         def commit_route() -> None:
             session._atomic_write_json(agent.h / "config.json", cfg)

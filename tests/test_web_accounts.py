@@ -141,3 +141,44 @@ def test_manage_accounts_and_clear_incompatible_pick(client, chrome_page, accoun
     assert page.eval("creations.length === 1 && !('chatgpt_account' in creations[0])")
     assert page.eval("view.state.chatgpt_account") in accounts.values()
     assert not page.exceptions
+
+
+def test_explicit_account_survives_draft_reload(client, chrome_page, accounts):
+    page = chrome_page
+    start(page, client)
+    pick(page, 'dev2@')
+    page.eval("setInput('draft for two'); keepDraft(); saveDrafts(); window.freehandStorage.flush()")
+    page.call('Page.reload')
+    page.wait_for("typeof view !== 'undefined' && view.overview && !view.session && !view.opening")
+    page.wait_for("input.value === 'draft for two'")
+    assert page.eval("$('chatgpt-account').textContent") == 'dev2@example.com'
+    page.eval('send()')
+    assert page.eval('view.state.chatgpt_account') == accounts['dev2@example.com']
+
+
+def test_inactive_draft_replaced_in_another_tab_follows_its_account(client, chrome_page, accounts):
+    page = chrome_page
+    start(page, client)
+    page.eval('newConversation()')
+    pick(page, 'dev2@')
+    key = page.eval("setInput('first draft'); keepDraft(); saveDrafts(); draftKey()")
+    assert page.eval('freehandStorage.flush()')
+    page.eval(f'openFolder({json.dumps(str(client.hub.cwd))})')
+    page.call('Runtime.evaluate', {'expression': "window.other = open('/'); void 0", 'userGesture': True})
+    try:
+        page.wait_for("Boolean(other.document.querySelector('#chatgpt-account:not([hidden])'))")
+        page.eval("other.document.querySelector('#new-conversation').click()")
+        page.wait_for("other.document.querySelector('#input').value === 'first draft'")
+        page.eval("other.document.querySelector('#chatgpt-account').click(); "
+                  "[...other.document.querySelectorAll('.account-picker [role=menuitemradio]')]"
+                  ".find(b => b.textContent.startsWith('dev3@')).click(); "
+                  "other.setInput('replacement'); other.keepDraft(); other.saveDrafts(); other.freehandStorage.flush()")
+        page.wait_for(f"drafts[{json.dumps(key)}] === 'replacement'")
+        page.eval('newConversation()')
+        assert page.eval('input.value') == 'replacement'
+        assert page.eval('draftAccount()') == accounts['dev3@example.com']
+        page.eval('send()')
+        assert page.eval('view.state.chatgpt_account') == accounts['dev3@example.com']
+        assert page.eval(f'saveDrafts(); !recall(draftAccountKey, {{}})[{json.dumps(key)}]')
+    finally:
+        page.eval('other.close()')

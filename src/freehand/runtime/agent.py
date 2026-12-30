@@ -755,7 +755,7 @@ def plan_signs(cfg: dict[str, Any]) -> bool:
     mode = cfg.get("auth") or "auto"
     if mode != "auto":
         return mode == "chatgpt"
-    if not chatgpt_available(cfg):
+    if not chatgpt_available(cfg) or cfg.get("auto_api_key"):
         return False
     return "chatgpt_account" in cfg or _auth.Store().has_login()
 
@@ -1122,13 +1122,21 @@ class Agent:
             cfg["api_key_env"] = None
         self.cfg = cfg
         self._websocket_retry_setting(data)
-        if ("chatgpt_account" not in cfg and not cfg.get("chatgpt_unassigned") and chatgpt_available(cfg)
-                and self.h.parent == _auth.home() / "sessions"
-                and (account := _auth.Store().default_account(legacy=True))):
-            self.cfg["chatgpt_account"] = account
-            self._implicit_account = account
-        else:
-            self._implicit_account = None
+        self._implicit_account = None
+        if ("chatgpt_account" not in cfg and not cfg.get("auto_api_key") and chatgpt_available(cfg)
+                and self.h.parent == _auth.home() / "sessions"):
+            # Old auto sessions didn't name an account. Respect their last billing method before
+            # discovery, including when signing in for the first time or signing out the default.
+            previous = read_json(self.state_dir / "meta.json", {})
+            kind = previous.get("auth") if isinstance(previous, dict) else None
+            if kind == "api_key" and cfg.get("auth") != "chatgpt":
+                cfg["auto_api_key"] = True
+            elif not cfg.get("chatgpt_unassigned"):
+                self._implicit_account = _auth.Store().default_account(legacy=True)
+                if kind == "chatgpt" and self._implicit_account is None:
+                    self._implicit_account = ""  # No registration left. Require explicit selection.
+                if self._implicit_account is not None:
+                    cfg["chatgpt_account"] = self._implicit_account
 
     def _websocket_retry_setting(self, saved: dict[str, Any]) -> None:
         # Pre-option sessions must not need a migration. Only the owning Freehand home can opt them in;
@@ -1165,6 +1173,7 @@ class Agent:
             self._ws_off = False
         self.cfg["chatgpt_account"] = account
         self.cfg.pop("chatgpt_unassigned", None)
+        self.cfg.pop("auto_api_key", None)
         self._implicit_account = None
         self.meta["auth"] = "chatgpt"
 
@@ -1191,6 +1200,13 @@ class Agent:
 
         if route(cfg) != route(self.cfg):
             raise SessionChanged("The session connection changed; reopen the session before continuing.")
+        # Another client may have made the first request of a previously unassigned session by key.
+        if cfg.get("auto_api_key") and not self.cfg.get("auto_api_key"):
+            if not sync_account or "chatgpt_account" in self.cfg:
+                raise SessionChanged("The billing method changed. Reopen this conversation before continuing.")
+            self.close_transport()
+            self.cfg.pop("chatgpt_unassigned", None)
+            self.cfg["auto_api_key"] = True
         account = cfg.get("chatgpt_account", self._implicit_account)
         if account != self.cfg.get("chatgpt_account"):
             if not (sync_account and chatgpt_available(cfg) and isinstance(account, str) and account):
@@ -1550,17 +1566,29 @@ class Agent:
     def _usage_checkpoint(self) -> dict[str, Any]:
         return _recovery.usage_checkpoint(self.meta, self.active_goal)
 
-    def _pin_account(self, saved: dict[str, Any]) -> None:
+    def _pin_account(self, saved: dict[str, Any], *, expected: str | None = None) -> None:
         # Opening another client's conversation is read-only. Bind pre-picker sessions under ownership,
         # including sessions that were created before their first sign-in. Never allocate on a retry.
         if ("chatgpt_account" in saved or not chatgpt_available(self.cfg)
                 or self.h.parent != _auth.home() / "sessions"):
             return
-        account = self._implicit_account or _auth.Store().default_account(legacy=not saved.get("chatgpt_unassigned"))
+        if saved.get("auto_api_key") or self._implicit_account == "":
+            return
+        account = self._implicit_account
+        if not self.cfg.get("auto_api_key") and account is None:
+            account = _auth.Store().default_account(legacy=not saved.get("chatgpt_unassigned"))
+        if expected is not None and expected != (account or ""):
+            raise SessionChanged("The account changed. Check the account picker and try again.")
+        updated = saved.copy()
+        updated.pop("chatgpt_unassigned", None)
         if account:
-            saved.pop("chatgpt_unassigned", None)
-            write_json(self.h / "config.json", {**saved, "chatgpt_account": account})
+            write_json(self.h / "config.json", {**updated, "chatgpt_account": account})
             self.use_account(account)
+        elif self.cfg.get("auth") == "auto" and _providers.api_key(_providers.key_env(self.cfg, self.provider)):
+            # A login arriving during Bash, retries or a title call cannot take over a key-funded turn.
+            write_json(self.h / "config.json", {**updated, "auto_api_key": True})
+            self.cfg.pop("chatgpt_unassigned", None)
+            self.cfg["auto_api_key"] = True
 
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
@@ -2797,12 +2825,17 @@ class Agent:
         self._runtime_hash = self.meta["src_hash"] = src_hash(RUNTIME_DIR)
         return resumed
 
-    def run(self, on_cancel: Callable[[], None] | None = None) -> int:
+    def run(self, on_cancel: Callable[[], None] | None = None, *, expected_account: str | None = None) -> int:
         """Headless: work on task.md until the model replies with no tool calls or pending background jobs,
         or a stop condition is reached."""
         with self._session_lock():
             self.last_stop = None
             resumed = self.start()
+            if expected_account is not None:
+                # An empty expectation means the task was launched on a key, not an unbound plan.
+                current = "" if self.cfg.get("auto_api_key") else self.cfg.get("chatgpt_account")
+                if not chatgpt_available(self.cfg) or current != expected_account:
+                    raise SessionChanged("The selected account changed before the task could start. Nothing was sent.")
             if self.h.parent == _auth.home() / "sessions":
                 self._pin_account(self.session_config())
             # A bare runtime restart has no new user input, even after a request-only refusal.
