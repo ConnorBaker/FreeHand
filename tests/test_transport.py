@@ -324,7 +324,7 @@ def test_an_unreadable_response_is_retried_once_then_reported(tmp_path):
     assert meta(h)["status"] == "error" and "could not be parsed" in meta(h)["finish_summary"]
 
 
-def test_an_https_request_reaches_the_network_on_every_python():
+def test_an_https_request_reaches_the_network_on_every_python(tmp_path):
     # Every request to a real service is HTTPS. A closed local port must give a connection error, not a failure of
     # the handler itself (Python 3.12 removed what it once passed on: every HTTPS call failed there).
     import socket
@@ -337,3 +337,30 @@ def test_an_https_request_reaches_the_network_on_every_python():
     with pytest.raises(urllib.error.URLError) as failed:
         opener.open(f"https://127.0.0.1:{port}/v1/responses", timeout=5)
     assert isinstance(failed.value.reason, ConnectionRefusedError)
+
+    # Once the server reads a POST, a disconnect before headers is not a connection failure. The
+    # last fallback attempt must not turn into more POSTs, even with unbounded connection retries.
+    from fake_ws import FakeResponsesWS
+    srv = FakeResponsesWS([{"drop": True}, [say("unexpected duplicate")]])
+    handler = srv.httpd.RequestHandlerClass
+    original = handler.do_POST
+
+    def lost_reply(self):
+        if srv.http:
+            return original(self)
+        srv.http.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        self.connection.shutdown(socket.SHUT_RDWR)
+        self.close_connection = True
+
+    handler.do_POST = lost_reply
+    try:
+        h = make_session(tmp_path, srv.url, mid_turn_steering=True, stream_max_retries=1,
+                         retry_unconfirmed_websocket=True)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.steerable = True
+        agent._sleep = lambda seconds: None
+        assert agent.submit("once")[0] == "error"
+        assert len(srv.dropped) == len(srv.http) == 1 and not agent.meta["cost_known"]
+    finally:
+        srv.close()

@@ -1520,7 +1520,14 @@ class Agent:
 
     def _resume_locked(self) -> None:
         # start() is also used for inspection. A lock probe there would race a new submission (upstream #685).
-        self._websocket_retry_setting(self.session_config())
+        saved = self.session_config()
+        self._websocket_retry_setting(saved)
+        # Never relax a live limit, but honor a cap tightened on disk while a managed client was idle.
+        if self.h.parent == _auth.home() / "sessions" and saved.get("max_cost_usd") is not None:
+            active = self.cfg.get("max_cost_usd")
+            cap = float(saved["max_cost_usd"])
+            if active is None or cap < float(active):
+                self.cfg["max_cost_usd"] = cap
         disk = read_json(self.state_dir / "meta.json", {})
         if (self.recovery.path.exists() or self.provider.open_calls(self.items) or not isinstance(disk, dict)
                 or disk.get("conversation_stop") != self.meta.get("conversation_stop")
@@ -1700,6 +1707,13 @@ class Agent:
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
+            # Persist uncertain spending before cancellation or a failed diagnostic write can mask
+            # the transport outcome. Never count an unconfirmed attempt as completed usage.
+            if (isinstance(exc, _providers.WebSocketUnconfirmed)
+                    or (self._last_transport == "http" and self._response_started and self._http_evidence is None
+                        and isinstance(exc, NETWORK_ERRORS) and network_error(exc))):
+                self.run_cost_known = self.meta["cost_known"] = False
+                self.journal("usage_unknown", request=self._req, transport=self._last_transport)
             self._outcome(False, failure=exc, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc))
@@ -1737,6 +1751,8 @@ class Agent:
                 if isinstance(cause, ssl.SSLCertVerificationError):
                     raise ModelError(0, _connection_problem(exc)) from None
                 if self._response_started:
+                    if stop := self._budget_stop():
+                        raise ModelError(0, stop) from None
                     raise StreamInterrupted(_connection_problem(exc)) from None
                 local = refused_here(exc, self.cfg.get("api_base"))
                 if local and attempt >= LOCAL_REFUSED_TRIES - 1:
@@ -1984,10 +2000,6 @@ class Agent:
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except _providers.WebSocketUnconfirmed:
                 self._check_cancel()
-                # A failed attempt belongs in the trace, not the completed usage totals. A spending cap
-                # cannot assume the lost response was free, even after restart before the metadata save.
-                self.run_cost_known = self.meta["cost_known"] = False
-                self.journal("usage_unknown", request=self._req, transport="websocket")
                 if self.cfg.get("retry_unconfirmed_websocket") is not True or self._budget_stop():
                     raise ModelError(0, "The WebSocket closed without confirming the request. The service may have "
                                         "received it and charged for it. Freehand did not resend it.") from None
@@ -2073,6 +2085,8 @@ class Agent:
             if isinstance(failure, (_providers.HTTPStatusError, StreamFailure)):
                 terminal = ModelError(getattr(failure, "status", 200), failure.body,
                                       getattr(failure, "code", None)).terminal
+            elif isinstance(failure, _providers.WebSocketUnconfirmed):
+                terminal = True  # The replay decision belongs to call_model, never the trace writer.
             elif isinstance(failure, ModelError):
                 terminal = failure.terminal
             else:

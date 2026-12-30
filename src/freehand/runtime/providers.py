@@ -648,9 +648,9 @@ class Responses:
                                           request_id(exc.headers)) from None
                 agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", handshake=exc)
             except (ws.Closed, OSError) as exc:
-                agent._check_cancel()
                 if agent._response_started:
                     raise WebSocketUnconfirmed("send", exc) from None
+                agent._check_cancel()
                 # A proxy may block the upgrade before a response.create can be sent.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
         self.close()                                          # a kept WebSocket has no use over HTTP
@@ -959,7 +959,14 @@ class _StallWatch:
 
 
 def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
-    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None))
+    def connected() -> None:
+        # HTTPConnection writes immediately after connect (including TLS and any proxy tunnel).
+        # A lost reply before headers must not restart an unbounded connection retry loop.
+        if tracker.agent is not None:
+            tracker.agent._response_started = True
+
+    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None),
+                            connected=connected)
 
 
 class _TrackedNetStream:

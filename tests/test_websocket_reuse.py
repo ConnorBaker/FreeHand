@@ -223,6 +223,15 @@ def test_no_replay_after_a_transmitted_create_loses_its_reply(tmp_path, monkeypa
         assert not failed["error"] and "ws_close_code" not in failed
         assert agent.submit("different question") == ("replied", "Next.")
         assert agent.run_cost_known and not agent.meta["cost_known"]
+
+        def stop_during_send(_):
+            agent.cancel()
+            raise OSError("cancelled mid-send")
+
+        monkeypatch.setattr(agent.provider._idle[0], "send_json", stop_during_send)
+        with pytest.raises(mod.Cancelled):
+            agent.submit("stop while sending")
+        assert not agent.run_cost_known and not srv.http
     finally:
         srv.close()
 
@@ -232,7 +241,11 @@ def test_an_unconfirmed_send_blocks_capped_spending_even_if_the_meta_save_failed
     try:
         mod, agent = ws_agent(tmp_path, srv.url, max_cost_usd=10, retry_unconfirmed_websocket=True)
         agent.submit("one")
+        def trace_failed(*args, **kwargs):
+            raise OSError("cannot save the response trace")
+
         monkeypatch.setattr(agent, "save_meta", lambda: None)
+        monkeypatch.setattr(agent.trace, "response", trace_failed)
         assert agent.submit("two")[0] == "error"
         reopened = mod.Agent(agent.h)
         reopened.start()

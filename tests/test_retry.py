@@ -315,6 +315,11 @@ def test_retry_settings_preserve_snapshots_and_inherit_missing_websocket_policy(
             assert saved.cfg[key] is explicit
         a.start()
         assert not a.cfg[key] and (existing / "config.json").read_bytes() == before
+        # A cached client must not acquire permission to replay but miss a newly saved cost cap.
+        session.save_setting(key, True)
+        (existing / "config.json").write_text(json.dumps({**json.loads(before), "max_cost_usd": 1}))
+        assert a.submit("after adding a cap")[0] == "stopped_max_cost"
+        assert srv.handshakes == 2 and not srv.http
     finally:
         srv.close()
         client.close()

@@ -128,7 +128,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def api_opener(*, track: Callable[[Any], Any] | None = None,
-               check_cancel: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
+               check_cancel: Callable[[], None] | None = None,
+               connected: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
     """Only the configured endpoint may receive an API request, including its headers and body."""
     def create(*args: Any, **kwargs: Any) -> Any:
         sock = connect_tcp(*args, **kwargs, check_cancel=check_cancel)
@@ -138,6 +139,8 @@ def api_opener(*, track: Callable[[Any], Any] | None = None,
         def connect(self) -> None:
             self._create_connection = create
             super().connect()
+            if connected:
+                connected()
 
     class _HTTPSConn(http.client.HTTPSConnection):
         def connect(self) -> None:
@@ -145,6 +148,8 @@ def api_opener(*, track: Callable[[Any], Any] | None = None,
             super().connect()
             if track:
                 track(self.sock)
+            if connected:
+                connected()
 
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any:
