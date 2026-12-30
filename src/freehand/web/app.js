@@ -1359,17 +1359,15 @@ function transportNotice(ev) {
 }
 
 const REFUSAL_OUTCOMES = {
-  pending: ["pending", "处理中"], recovered: ["recovered", "已恢复"], exhausted: ["retries exhausted", "重试次数已用完"],
-  not_retried: ["not retried", "未重试"], stopped: ["stopped", "已停止"], interrupted: ["interrupted", "已中断"],
-  unknown: ["outcome unknown", "结果未知"]
+  pending: "pending", recovered: "recovered", exhausted: "retries exhausted", not_retried: "not retried",
+  stopped: "stopped", interrupted: "interrupted", unknown: "outcome unknown"
 };
 
 function renderRefusal(note) {
   const { outcome, retries } = note.dataset;
-  const [en, zh] = REFUSAL_OUTCOMES[outcome];
-  note.textContent = document.documentElement.lang === "zh-CN"
-    ? `服务提供商标记了请求 · 重试 ${retries} 次 · ${zh}`
-    : `Request flagged by the provider · ${retries} ${retries === "1" ? "retry" : "retries"} · ${en}`;
+  const { tr } = freehandI18n;
+  note.textContent = tr(retries === "1" ? "Request flagged by the provider · $1 retry · $2"
+    : "Request flagged by the provider · $1 retries · $2", retries, tr(REFUSAL_OUTCOMES[outcome]));
 }
 
 // Only these fixed labels change language, never text supplied by the provider or the person.
@@ -2305,14 +2303,13 @@ function showEvent(ev) {
       // Opening history can include the flag just before its live event. It is not a turn outcome.
       if (ev.grouped || !/^\d+-\d+$/.test(ev.flag_id)) break;
       if (!view.replaying && log.querySelector(`[data-flag="${ev.flag_id}"]`)) break;
-      add(el("div", "note", ev.note || "Request flagged.")).dataset.flag = ev.flag_id;
+      add(el("div", ev.note ? "note raw" : "note", ev.note || "Request flagged.")).dataset.flag = ev.flag_id;
       break;
     }
     case "job_hold":
       rollbackCall();
       closeBlocks();
-      view.workDescription = ev.note;
-      working("background");
+      working(ev.note);
       break;
     case "compaction_start":
       closeBlocks();
@@ -3498,7 +3495,7 @@ function setState(state) {
   drawStopping();
   // how long the turn has run, from when it started (the server knows; a page opened mid-turn does not)
   if (busy && state.since) view.turnStart = state.since * 1000;
-  if (busy && state.job_hold) view.workDescription = state.job_hold;
+  if (busy && state.job_hold) view.phase = state.job_hold;
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
   drawProjectName();

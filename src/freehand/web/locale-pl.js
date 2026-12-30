@@ -1495,12 +1495,6 @@ export default {
   "Unpin": "Odepnij",
   "Unpinned": "Odpięto",
   "Unspecified (server default)": "Nie określono (domyślne ustawienie serwera)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Opcja „Nie określono” oznacza, że poziom usługi nie jest wysyłany. Model i poziom wysiłku "
-      + "pozostają bez zmian. Dostępność i ceny zależą od usługi. Opcje Priority/Fast mogą kosztować "
-      + "więcej. Obsługa w ramach planu ChatGPT nie została potwierdzona. Dotyczy tylko nowych rozmów.",
   "Unstage": "Wycofaj z indeksu",
   "Untracked": "Nieśledzone",
   "Up to date": "Aktualne",
@@ -1887,4 +1881,55 @@ export default {
   "Remove worktree?": "Usunąć drzewo robocze?",
   "Remove skill?": "Usunąć umiejętność?",
   "restored": "Przywrócono",
+  "Request flagged.": "Żądanie zostało oznaczone.",
+  "Request flagged by the provider · $1 retry · $2": "Dostawca oznaczył żądanie · Liczba ponowień: $1 · $2",
+  "Request flagged by the provider · $1 retries · $2": "Dostawca oznaczył żądanie · Liczba ponowień: $1 · $2",
+  "pending": "w toku",
+  "recovered": "odzyskano",
+  "retries exhausted": "wyczerpano limit ponowień",
+  "not retried": "nie ponowiono",
+  "interrupted": "przerwano",
+  "outcome unknown": "wynik nieznany",
+  "N/A": "Nie dotyczy",
+  "By role": "Według roli",
+  "Total": "Łącznie",
+  "Lead": "Główny agent",
+  "Workers": "Podagenci",
+  "Retry recovery rate": "Wskaźnik odzyskania po ponowieniu",
+  "Overall recovery rate": "Ogólny wskaźnik odzyskania",
+  "Affected calls": "Wywołania objęte problemem",
+  "Flags and refusals": "Oznaczenia i odmowy",
+  "Retried calls": "Ponowione wywołania",
+  "Retry attempts": "Liczba ponowień",
+  "Recovered": "Odzyskane",
+  "Terminal refusals": "Ostateczne odmowy",
+  "Retry limit exhausted": "Wyczerpano limit ponowień",
+  "Not retried (ineligible)": "Nie ponowiono (brak możliwości ponowienia)",
+  "Other stops after retry": "Inne zatrzymania po ponowieniu",
+  "Older stops": "Zatrzymania ze starszych wersji",
+  "In progress": "W toku",
+  "Unknown outcome": "Nieznany wynik",
+  "Calls": "Wywołania",
+  "Retries": "Ponowienia",
+  "Stops": "Zatrzymania",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Statystyki według daty wywołania. Liczą się tylko ponowienia dotyczące oznaczonych promptów. "
+      + "Wskaźniki odzyskania są obliczane odpowiednio dla ponowionych wywołań i wszystkich wywołań objętych "
+      + "problemem. Oba pomijają wywołania przerwane, niezakończone i z nieznanym wynikiem.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Zatrzymania ze starszych wersji nie mają historii ponowień, więc nie są uwzględniane w liczbie "
+      + "ponowień ani w żadnym ze wskaźników.",
+  "Refusals and retries": "Odmowy i ponowienia",
+  "This conversation": "Ta rozmowa",
+  "Refusal statistics": "Statystyki odmów",
+  "No flags in this conversation for this period and service.":
+    "W tej rozmowie nie ma oznaczonych żądań dla wybranego okresu i usługi.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Jeśli wybierzesz „Nie określono”, poziom usługi nie zostanie wysłany. Model i poziom wysiłku "
+      + "pozostają bez zmian. Tryb szybki może szybciej wyczerpać limit lub zwiększyć koszty. Po zalogowaniu "
+      + "przez ChatGPT wybierz „Priorytetowe”, aby poprosić o tryb szybki. Usługa może mimo to użyć poziomu "
+      + "„Standardowe”. Dotyczy tylko nowych rozmów.",
 };

@@ -1518,12 +1518,6 @@ export default {
   "Unpin": "Loslösen",
   "Unpinned": "Anheftung aufgehoben",
   "Unspecified (server default)": "Nicht angegeben (Serverstandard)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Bei „Nicht angegeben“ wird keine Dienststufe übermittelt. Modell und Denkaufwand bleiben "
-      + "unverändert. Verfügbarkeit und Preise hängen vom Dienst ab. Priority/Fast kann mehr kosten. "
-      + "Die Unterstützung für ChatGPT-Abos ist nicht bestätigt. Gilt nur für neue Unterhaltungen.",
   "Unstage": "Aus dem Index entfernen",
   "Untracked": "Nicht versioniert",
   "Up to date": "Auf dem neuesten Stand",
@@ -1917,4 +1911,56 @@ export default {
   "Remove worktree?": "Worktree entfernen?",
   "Remove skill?": "Skill entfernen?",
   "restored": "Wiederhergestellt",
+  "Request flagged.": "Anfrage markiert.",
+  "Request flagged by the provider · $1 retry · $2": "Der Anbieter hat die Anfrage markiert · $1 erneuter Versuch · $2",
+  "Request flagged by the provider · $1 retries · $2":
+    "Der Anbieter hat die Anfrage markiert · $1 erneute Versuche · $2",
+  "pending": "in Bearbeitung",
+  "recovered": "wiederhergestellt",
+  "retries exhausted": "alle Wiederholungsversuche ausgeschöpft",
+  "not retried": "nicht erneut versucht",
+  "interrupted": "unterbrochen",
+  "outcome unknown": "Ergebnis unbekannt",
+  "N/A": "Nicht zutreffend",
+  "By role": "Nach Rolle",
+  "Total": "Gesamt",
+  "Lead": "Hauptagent",
+  "Workers": "Unteragenten",
+  "Retry recovery rate": "Erfolgsquote bei Wiederholung",
+  "Overall recovery rate": "Gesamte Erfolgsquote",
+  "Affected calls": "Betroffene Aufrufe",
+  "Flags and refusals": "Markierungen und Ablehnungen",
+  "Retried calls": "Wiederholte Aufrufe",
+  "Retry attempts": "Wiederholungsversuche",
+  "Recovered": "Wiederhergestellt",
+  "Terminal refusals": "Endgültige Ablehnungen",
+  "Retry limit exhausted": "Maximale Anzahl an Wiederholungen erreicht",
+  "Not retried (ineligible)": "Nicht wiederholt (nicht zulässig)",
+  "Other stops after retry": "Weitere Abbrüche nach Wiederholung",
+  "Older stops": "Abbrüche aus älteren Versionen",
+  "In progress": "In Bearbeitung",
+  "Unknown outcome": "Ergebnis unbekannt",
+  "Calls": "Aufrufe",
+  "Retries": "Wiederholungen",
+  "Stops": "Abbrüche",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Maßgeblich ist das Datum des Aufrufs. Nur Wiederholungen bei markierten Prompts zählen. Die erste "
+      + "Erfolgsquote bezieht sich auf wiederholte Aufrufe, die zweite auf alle betroffenen Aufrufe. Beide "
+      + "schließen unterbrochene und noch nicht abgeschlossene Aufrufe sowie Aufrufe mit unbekanntem Ergebnis aus.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Bei Abbrüchen aus älteren Versionen fehlen Angaben zu Wiederholungen. Sie fließen weder in die "
+      + "Zahl der Wiederholungen noch in die beiden Quoten ein.",
+  "Refusals and retries": "Ablehnungen und Wiederholungen",
+  "This conversation": "Diese Unterhaltung",
+  "Refusal statistics": "Ablehnungsstatistik",
+  "No flags in this conversation for this period and service.":
+    "Für diesen Zeitraum und Dienst gibt es in dieser Unterhaltung keine markierten Anfragen.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Bei „Nicht angegeben“ wird keine Dienststufe übermittelt. Modell und Denkaufwand bleiben "
+      + "unverändert. Der Schnellmodus kann mehr Kontingent verbrauchen oder mehr kosten. Bei Anmeldung über "
+      + "ChatGPT wähle „Priorität“, um den Schnellmodus anzufordern. Der Dienst kann trotzdem mit „Standard“ "
+      + "antworten. Gilt nur für neue Unterhaltungen.",
 };

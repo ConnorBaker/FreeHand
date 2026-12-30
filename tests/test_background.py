@@ -67,7 +67,8 @@ def test_background_wakes_after_reply_without_user_or_polling(tmp_path):
         assert agent.meta["finish_summary"] == "Received" and agent.meta["bash_calls"] == 2
         assert pending not in json.dumps(srv.requests[2]["input"]) and pending not in json.dumps(transcript(h))
         assert [e["result"]["exit_code"] for e in export.timeline(h) if e["kind"] == "bash"] == [7, 0]
-        assert len([e for e in export.journal(h) if e["kind"] == "user"]) == 0
+        # Headless history includes the original task, but no new submission to wake the agent.
+        assert [e["text"] for e in export.journal(h) if e["kind"] == "user"] == [(h / "task.md").read_text()]
     finally:
         (tmp_path / "work" / "ready").touch()
         worker.join(5)

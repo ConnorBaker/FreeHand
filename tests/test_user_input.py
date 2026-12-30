@@ -1064,6 +1064,7 @@ def test_refusal_preserves_pending_terminal_questions_and_returns_unsent_followu
             drv.send("Add export\r")
             wait_until(lambda: len(srv.requests) == 2)
             request, = drv.app.questions.snapshot()
+            left(drv)  # Leave the auto-opened question card and type in the composer.
             drv.send("queued follow-up\r")
             wait_until(lambda: drv.app.queued)
             release.set()

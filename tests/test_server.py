@@ -2438,9 +2438,9 @@ def test_desktop_update_rechecks_work_and_rejects_new_turns_after_shutdown(clien
 def test_update_blocks_queued_work_but_not_browser_subscriptions_or_external_agents(client):
     sid = client.request("/api/sessions", {"no_project": True})[1]["id"]
     c = client.hub.controller(sid)
-    c.queued.append("waiting")
-    assert client.hub.update_status() == (None, "work")
-    c.queued.clear()
+    c.waiting.append({"id": "one", "text": "waiting", "mode": "queue", "images": []})
+    assert c.queued == ["waiting"] and client.hub.update_status() == (None, "work")
+    c.waiting.clear()
     ticket, _ = client.hub.update_status()
     assert ticket
     client.events(sid, [])

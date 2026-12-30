@@ -538,9 +538,10 @@
       }
     }
     // Older stops count as terminal, but say nothing about retries. A zero budget can also end a call immediately.
-    const na = tr("N/A", "不适用");
-    const rate = (d) => d ? (n.recovered / d).toLocaleString(undefined, { style: "percent", maximumFractionDigits: 1 })
-      + ` (${n.recovered}/${d})` : na;
+    const na = tr("N/A");
+    const lang = document.documentElement.lang;
+    const rate = (d) => d ? (n.recovered / d).toLocaleString(lang, { style: "percent", maximumFractionDigits: 1 })
+      + ` (${n.recovered.toLocaleString(lang)}/${d.toLocaleString(lang)})` : na;
     const knownStops = n.exhausted + n.not_retried + n.stopped;
     n.terminal = knownStops + n.legacy;
     n.retryRate = rate(n.recovered + exhaustedAfterRetry + n.stopped);
@@ -552,30 +553,31 @@
     const box = el("div", "usage-refusals"), table = el("table");
     const row = (target, title, values, cls = "") => {
       const line = el("tr", cls);
-      line.append(el("th", "", title), ...values.map((v) => el(cls === "head" ? "th" : "td", "", v.toLocaleString())));
+      line.append(el("th", "", title), ...values.map((v) =>
+        el(cls === "head" ? "th" : "td", "", v.toLocaleString(document.documentElement.lang))));
       target.append(line);
     };
     const total = refusalTotals(calls), columns = [total];
     if (calls.some((c) => c.worker)) {
-      row(table, tr("By role", "按角色"), [tr("Total", "合计"), tr("Lead", "主代理"), tr("Workers", "子代理")], "head");
+      row(table, tr("By role"), [tr("Total"), tr("Lead"), tr("Workers")], "head");
       columns.push(refusalTotals(calls.filter((c) => !c.worker)), refusalTotals(calls.filter((c) => c.worker)));
     }
     const stat = (label, key, cls) => row(table, label, columns.map((n) => n[key]), cls);
-    stat(tr("Retry recovery rate", "重试恢复率"), "retryRate", "rate");
-    stat(tr("Overall recovery rate", "总体恢复率"), "overall", "rate");
-    stat(tr("Affected calls", "受影响的调用"), "calls");
-    stat(tr("Flags and refusals", "标记与拒绝次数"), "flags");
-    stat(tr("Retried calls", "重试过的调用"), "retried");
-    stat(tr("Retry attempts", "重试次数"), "retries");
-    stat(tr("Recovered", "已恢复"), "recovered");
-    stat(tr("Terminal refusals", "最终拒绝"), "terminal");
-    stat(tr("Retry limit exhausted", "已用完重试次数"), "exhausted", "detail");
-    stat(tr("Not retried (ineligible)", "未重试（不可重试）"), "not_retried", "detail");
-    if (total.stopped) stat(tr("Other stops after retry", "重试后因其他拒绝停止"), "stopped", "detail");
-    if (total.legacy) stat(tr("Older stops", "旧版停止记录"), "legacy", "detail");
-    if (total.interrupted) stat(tr("Interrupted", "已中断"), "interrupted");
-    if (total.pending) stat(tr("In progress", "进行中"), "pending");
-    if (total.unknown) stat(tr("Unknown outcome", "结果未知"), "unknown");
+    stat(tr("Retry recovery rate"), "retryRate", "rate");
+    stat(tr("Overall recovery rate"), "overall", "rate");
+    stat(tr("Affected calls"), "calls");
+    stat(tr("Flags and refusals"), "flags");
+    stat(tr("Retried calls"), "retried");
+    stat(tr("Retry attempts"), "retries");
+    stat(tr("Recovered"), "recovered");
+    stat(tr("Terminal refusals"), "terminal");
+    stat(tr("Retry limit exhausted"), "exhausted", "detail");
+    stat(tr("Not retried (ineligible)"), "not_retried", "detail");
+    if (total.stopped) stat(tr("Other stops after retry"), "stopped", "detail");
+    if (total.legacy) stat(tr("Older stops"), "legacy", "detail");
+    if (total.interrupted) stat(tr("Interrupted"), "interrupted");
+    if (total.pending) stat(tr("In progress"), "pending");
+    if (total.unknown) stat(tr("Unknown outcome"), "unknown");
     box.append(table);
     const models = new Map();
     for (const call of calls) {
@@ -584,20 +586,17 @@
     }
     if (models.size > 1) {
       const breakdown = el("table");
-      row(breakdown, tr("By model", "按模型"), [tr("Calls", "调用"), tr("Retries", "重试"), tr("Recovered", "恢复"),
-        tr("Stops", "停止")], "head");
+      row(breakdown, tr("By model"), [tr("Calls"), tr("Retries"), tr("Recovered"), tr("Stops")], "head");
       for (const [name, group] of models) {
         const n = refusalTotals(group);
-        row(breakdown, name || tr("Unknown model", "未知模型"), [n.calls, n.retries, n.recovered, n.terminal], "raw");
+        row(breakdown, name || tr("Unknown model"), [n.calls, n.retries, n.recovered, n.terminal], "raw");
       }
       box.append(breakdown);
     }
     const note = tr("Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls "
-      + "and all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes.",
-      "按调用时间统计，仅计入提示被标记后的重试。恢复率分别以重试过的调用和所有受影响的调用为基数，"
-      + "不含已中断、未完成和结果未知的调用。");
+      + "and all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes.");
     box.append(text(note + (total.legacy ? tr(" Older stops lack retry history and are excluded from retry counts "
-      + "and both rates.", "旧版停止记录缺少重试历史，不计入重试次数和两项恢复率。") : ""), "lede fine-print"));
+      + "and both rates.") : ""), "lede fine-print"));
     return box;
   }
   const panels = {
@@ -1273,7 +1272,8 @@
       body.append(text(tr("A project folder is yours and is never cleaned up here. A workspace of a conversation in "
         + "the Trash stays until that conversation is deleted for good.")));
     },
-    async usage(body, sid, { period = "week", service: selectedService } = {}) {
+    async usage(body, sid, { period = "week", service, scope = "all" } = {}) {
+      body.languageOptions = () => ({ period, service, scope });
       const data = await request("usage");
       if (!active(body)) return;
       // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
@@ -1281,13 +1281,12 @@
       // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
       const refusals = data.items.flatMap((s) => s.refusals || []);
       const local = new Set(data.items.find((s) => s.id === view.session)?.refusals);
-      let scope = "all";
       const known = data.items.some((s) => s.service);
       const current = known ? (view.state || view.overview || {}).service || "" : "";
       const services = [...new Set([current, ...data.items.map((s) => s.service),
         ...refusals.map((r) => r.service)].filter(Boolean))];
-      let service = selectedService ?? current, limitItems = [];
-      body.languageOptions = () => ({ period, service });
+      service ??= current;
+      let limitItems = [];
       const mine = (s) => !service || s.service === service;
       const onPlan = () => Boolean(service) && data.items.some((s) => s.service === service && s.plan);
       const PERIODS = [["week", tr("7 days")], ["month", tr("This month")],
@@ -1365,18 +1364,18 @@
         // A conversation may have changed service or continued long after a flagged call.
         const now = Date.now() / 1000, calls = refusals.filter((r) => r.ts >= from && r.ts <= now && mine(r));
         if (calls.length) {
-          result.append(el("h3", "", tr("Refusals and retries", "拒绝与重试")));
+          result.append(el("h3", "", tr("Refusals and retries")));
           if (view.session) {
-            const choices = [["all", tr("All projects", "所有项目")], ["here", tr("This conversation", "当前会话")]];
+            const choices = [["all", tr("All projects")], ["here", tr("This conversation")]];
             const group = seg(choices, scope, (v) => { scope = v; draw(); });
             group.setAttribute("role", "group");
-            group.setAttribute("aria-label", tr("Refusal statistics", "拒绝统计"));
+            group.setAttribute("aria-label", tr("Refusal statistics"));
             group.classList.add("refusal-scope");
             result.append(group);
           }
           const visible = scope === "all" ? calls : calls.filter((r) => local.has(r));
           result.append(visible.length ? usageRefusals(visible) : text(tr("No flags in this conversation for this "
-            + "period and service.", "此会话在所选时间和服务下没有标记。")));
+            + "period and service.")));
         }
       };
       // asked apart from the totals: a service may take seconds to answer, and the page should not wait for it
@@ -1394,8 +1393,10 @@
       };
       loadLimits(false);
       const filter = el("label", "usage-filter");
-      filter.append(el("span", "", tr("Service")), select([["", tr("All services")],
-        ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
+      const picker = select([["", tr("All services")], ...services.map((name) => [name, name])], service,
+        (value) => { service = value; drawLimits(); draw(); });
+      picker.classList.add("raw");  // A service can have the same name as a translated label.
+      filter.append(el("span", "", tr("Service")), picker);
       filter.hidden = !services.length;
       body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
@@ -2424,26 +2425,26 @@
       });
       const effort = entry("reasoning_effort", tr("Reasoning effort"),
         tr("A level your model supports, such as low, medium or high."), data.defaults?.reasoning_effort || "high");
+      // Keep the English source for the language observer: this editor stays mounted with its unsaved changes.
       const tierSelect = (value, inherited = false) => {
-        const choices = [["", inherited ? tr("Inherit connection")
-          : tr("Unspecified (server default)")],
-        ["default", tr("Standard (default)")],
-        ["priority", tr("Priority (fast mode)")],
-        ["auto", tr("Automatic (auto)")], ["flex", "Flex (flex)"],
-        ["fast", "Fast (fast)"], ["ultrafast", "Ultrafast (ultrafast)"], ["scale", "Scale (scale)"]];
+        const choices = [["", inherited ? "Inherit connection" : "Unspecified (server default)"],
+          ["default", "Standard (default)"], ["priority", "Priority (fast mode)"],
+          ["auto", "Automatic (auto)"], ["flex", "Flex (flex)"],
+          ["fast", "Fast (fast)"], ["ultrafast", "Ultrafast (ultrafast)"], ["scale", "Scale (scale)"]];
         // Preserve explicit values from newer APIs or compatible services when editing other settings.
-        if (value && !choices.some(([key]) => key === value)) choices.push([value, value]);
-        return select(choices, value || "");
+        const custom = value && !choices.some(([key]) => key === value);
+        if (custom) choices.push([value, value]);
+        const picker = select(choices, value || "");
+        if (custom) picker.lastElementChild.classList.add("raw");
+        return picker;
       };
       const tier = tierSelect(values.service_tier);
-      tier.setAttribute("aria-label", tr("Processing tier"));
+      tier.setAttribute("aria-label", "Processing tier");
       fields.service_tier = tier;
-      const tierCard = card(tr("Processing tier", "处理档位"), tr(
+      const tierCard = card("Processing tier",
         "Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost more. "
           + "With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
-          + "Applies to new conversations only.",
-        "未指定时不发送档位，不改变模型和推理强度。快速模式可能消耗更多额度或费用。"
-          + "使用 ChatGPT 登录时，选择优先档位可请求快速模式，但服务仍可能按标准档位处理。保存后仅影响新会话。"), tier);
+          + "Applies to new conversations only.", tier);
       const tierRows = [tierCard];
       const showTiers = () => {
         for (const row of tierRows) row.hidden = provider.value !== "openai-responses";
@@ -2572,7 +2573,7 @@
         const modelTier = tierSelect(values.service_tier, true);
         modelTier.setAttribute("aria-label", "Override service_tier");
         inputs.service_tier = modelTier;
-        const tierRow = field(tr("Processing tier"), "");
+        const tierRow = field("Processing tier", "");
         tierRow.input.replaceWith(modelTier);
         tierRows.push(tierRow.wrap);
         box.append(tierRow.wrap);

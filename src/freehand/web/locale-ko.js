@@ -1343,11 +1343,6 @@ export default {
   "Unpin": "고정 해제",
   "Unpinned": "고정 해제됨",
   "Unspecified (server default)": "지정 안 함(서버 기본값)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "‘지정 안 함’을 선택하면 서비스 등급을 전송하지 않습니다. 모델과 추론 강도는 변경되지 않습니다. 사용 가능 여부와 요금은 서비스에 따라 다르며, "
-      + "Priority/Fast는 비용이 더 들 수 있습니다. ChatGPT 요금제의 지원 여부는 확인되지 않았습니다. 새 대화에만 적용됩니다.",
   "Unstage": "스테이징 해제",
   "Untracked": "추적되지 않음",
   "Up to date": "최신 상태",
@@ -1702,4 +1697,50 @@ export default {
   "Remove worktree?": "작업 트리를 삭제할까요?",
   "Remove skill?": "스킬을 삭제할까요?",
   "restored": "복원됨",
+  "Request flagged.": "요청에 문제가 있다고 표시되었습니다.",
+  "Request flagged by the provider · $1 retry · $2": "제공업체가 요청에 문제가 있다고 표시했습니다 · 재시도 $1회 · $2",
+  "Request flagged by the provider · $1 retries · $2": "제공업체가 요청에 문제가 있다고 표시했습니다 · 재시도 $1회 · $2",
+  "pending": "처리 중",
+  "recovered": "복구됨",
+  "retries exhausted": "재시도 횟수 소진",
+  "not retried": "재시도하지 않음",
+  "interrupted": "중단됨",
+  "outcome unknown": "결과 알 수 없음",
+  "N/A": "해당 없음",
+  "By role": "역할별",
+  "Total": "합계",
+  "Lead": "주 에이전트",
+  "Workers": "하위 에이전트",
+  "Retry recovery rate": "재시도 복구율",
+  "Overall recovery rate": "전체 복구율",
+  "Affected calls": "영향을 받은 호출",
+  "Flags and refusals": "표시 및 거부 횟수",
+  "Retried calls": "재시도한 호출",
+  "Retry attempts": "재시도 횟수",
+  "Recovered": "복구됨",
+  "Terminal refusals": "최종 거부",
+  "Retry limit exhausted": "재시도 횟수 소진",
+  "Not retried (ineligible)": "재시도하지 않음(대상 아님)",
+  "Other stops after retry": "재시도 후 기타 사유로 중지",
+  "Older stops": "이전 버전의 중지 기록",
+  "In progress": "진행 중",
+  "Unknown outcome": "결과 알 수 없음",
+  "Calls": "호출",
+  "Retries": "재시도",
+  "Stops": "중지",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "호출 날짜를 기준으로 집계합니다. 문제가 있다고 표시된 프롬프트의 재시도만 포함합니다. 두 복구율은 각각 재시도한 호출과 영향을 받은 모든 호출을 기준으로 계산합니다. "
+      + "중단되었거나 완료되지 않았거나 결과를 알 수 없는 호출은 두 계산에서 모두 제외됩니다.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " 이전 버전의 중지 기록에는 재시도 내역이 없으므로 재시도 횟수와 두 복구율 계산에서 제외됩니다.",
+  "Refusals and retries": "거부 및 재시도",
+  "This conversation": "이 대화",
+  "Refusal statistics": "거부 통계",
+  "No flags in this conversation for this period and service.": "선택한 기간과 서비스에서 이 대화에 문제가 있다고 표시된 요청이 없습니다.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "‘지정 안 함’을 선택하면 서비스 등급을 전송하지 않습니다. 모델과 추론 강도는 변경되지 않습니다. 고속 모드는 사용 한도를 더 많이 소진하거나 비용이 더 들 수 있습니다. "
+      + "ChatGPT로 로그인한 경우 ‘우선 처리’를 선택해 고속 모드를 요청하세요. 서비스가 여전히 표준 등급으로 응답할 수 있습니다. 새 대화에만 적용됩니다.",
 };

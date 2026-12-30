@@ -1199,7 +1199,7 @@ def test_web_e2e_goal_menu_and_slow_first_send_then_budget_pause_edit_and_resume
                          "await new Promise(resolve => window.releaseCreate = resolve); return realCreate(); }")
         submit("--steps 1 check output")
         chrome_page.wait_for("typeof releaseCreate === 'function'")
-        assert chrome_page.eval("$('outbox').querySelector('.starting .queue-preview').textContent") == (
+        assert chrome_page.eval("log.querySelector('.you.pending-first .text').textContent") == (
             "/goal --steps 1 check output")
         assert not srv.requests and chrome_page.eval("!input.value && view.sending")
         chrome_page.eval("releaseCreate()")

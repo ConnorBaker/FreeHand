@@ -540,7 +540,7 @@ class Hub:
                 if kept > MAX_IDLE_CONTROLLERS:
                     # An EventSource reconnecting with an old Last-Event-ID must get a snapshot, not an empty replay.
                     self._seq_floor = max(self._seq_floor, c.seq + 1)
-                    c.closed = True
+                    c.close()
                     del self.controllers[sid]
             finally:
                 c.lock.release()

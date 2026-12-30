@@ -1299,10 +1299,6 @@ export default {
   "Unpin": "取消置頂",
   "Unpinned": "已取消置頂",
   "Unspecified (server default)": "未指定（跟隨服務端）",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "未指定時不傳送檔位，不改變模型和推理強度。支援情況和計費由服務決定，優先處理可能費用更高；ChatGPT 訂閱支援情況尚未確認。儲存後僅影響新會話。",
   "Unstage": "取消暫存",
   "Untracked": "未跟蹤",
   "Up to date": "已同步",
@@ -1642,4 +1638,47 @@ export default {
   "Remove worktree?": "移除工作樹？",
   "Remove skill?": "移除技能？",
   "restored": "已還原",
+  "Request flagged.": "請求已被標記。",
+  "Request flagged by the provider · $1 retry · $2": "服務提供者標記了請求 · 重試 $1 次 · $2",
+  "Request flagged by the provider · $1 retries · $2": "服務提供者標記了請求 · 重試 $1 次 · $2",
+  "pending": "處理中",
+  "recovered": "已恢復",
+  "retries exhausted": "重試次數已用完",
+  "not retried": "未重試",
+  "interrupted": "已中斷",
+  "outcome unknown": "結果未知",
+  "N/A": "不適用",
+  "By role": "按角色",
+  "Total": "合計",
+  "Lead": "主代理",
+  "Workers": "子代理",
+  "Retry recovery rate": "重試恢復率",
+  "Overall recovery rate": "整體恢復率",
+  "Affected calls": "受影響的呼叫",
+  "Flags and refusals": "標記與拒絕次數",
+  "Retried calls": "曾重試的呼叫",
+  "Retry attempts": "重試次數",
+  "Recovered": "已恢復",
+  "Terminal refusals": "最終拒絕",
+  "Retry limit exhausted": "已用完重試次數",
+  "Not retried (ineligible)": "未重試（不可重試）",
+  "Other stops after retry": "重試後因其他拒絕而停止",
+  "Older stops": "舊版停止記錄",
+  "In progress": "進行中",
+  "Unknown outcome": "結果未知",
+  "Calls": "呼叫",
+  "Retries": "重試",
+  "Stops": "停止",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "按呼叫日期統計，僅計入提示被標記後的重試。兩項恢復率分別以曾重試的呼叫和所有受影響的呼叫為基數，均不含已中斷、未完成和結果未知的呼叫。",
+  " Older stops lack retry history and are excluded from retry counts and both rates.": "舊版停止記錄缺少重試歷程，不計入重試次數和兩項恢復率。",
+  "Refusals and retries": "拒絕與重試",
+  "This conversation": "目前對話",
+  "Refusal statistics": "拒絕統計",
+  "No flags in this conversation for this period and service.": "在所選期間和服務中，此對話沒有被標記的請求。",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "未指定時不傳送檔位，模型和推理強度維持不變。快速模式可能消耗更多額度或產生更高費用。使用 ChatGPT 登入時，選擇優先檔位可請求使用快速模式，但服務仍可能以標準檔位處理。儲存後僅影響新對話。",
 };

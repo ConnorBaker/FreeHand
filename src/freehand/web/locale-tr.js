@@ -1483,12 +1483,6 @@ export default {
   "Unpin": "Sabitlemeyi kaldır",
   "Unpinned": "Sabitleme kaldırıldı",
   "Unspecified (server default)": "Belirtilmemiş (sunucu varsayılanı)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "“Belirtilmemiş” seçildiğinde hizmet katmanı bilgisi gönderilmez. Model ve çaba düzeyi "
-      + "değişmez. Kullanılabilirlik ve fiyatlandırma hizmete bağlıdır. Priority/Fast daha pahalı "
-      + "olabilir. ChatGPT planı desteği doğrulanmamıştır. Yalnızca yeni sohbetler için geçerlidir.",
   "Unstage": "Hazırlama alanından çıkar",
   "Untracked": "İzlenmeyen",
   "Up to date": "Güncel",
@@ -1872,4 +1866,55 @@ export default {
   "Remove worktree?": "Çalışma ağacı kaldırılsın mı?",
   "Remove skill?": "Beceri kaldırılsın mı?",
   "restored": "Geri yüklendi",
+  "Request flagged.": "İstek işaretlendi.",
+  "Request flagged by the provider · $1 retry · $2": "Sağlayıcı isteği işaretledi · $1 yeniden deneme · $2",
+  "Request flagged by the provider · $1 retries · $2": "Sağlayıcı isteği işaretledi · $1 yeniden deneme · $2",
+  "pending": "işleniyor",
+  "recovered": "kurtarıldı",
+  "retries exhausted": "yeniden deneme hakkı tükendi",
+  "not retried": "yeniden denenmedi",
+  "interrupted": "kesintiye uğradı",
+  "outcome unknown": "sonuç bilinmiyor",
+  "N/A": "Uygulanamaz",
+  "By role": "Role göre",
+  "Total": "Toplam",
+  "Lead": "Ana ajan",
+  "Workers": "Alt ajanlar",
+  "Retry recovery rate": "Yeniden denemede kurtarma oranı",
+  "Overall recovery rate": "Genel kurtarma oranı",
+  "Affected calls": "Etkilenen çağrılar",
+  "Flags and refusals": "İşaretlemeler ve retler",
+  "Retried calls": "Yeniden denenen çağrılar",
+  "Retry attempts": "Yeniden deneme sayısı",
+  "Recovered": "Kurtarılanlar",
+  "Terminal refusals": "Kesin retler",
+  "Retry limit exhausted": "Yeniden deneme sınırına ulaşıldı",
+  "Not retried (ineligible)": "Yeniden denenmedi (uygun değil)",
+  "Other stops after retry": "Yeniden deneme sonrası diğer durdurmalar",
+  "Older stops": "Eski sürümlerdeki durdurmalar",
+  "In progress": "Devam ediyor",
+  "Unknown outcome": "Bilinmeyen sonuç",
+  "Calls": "Çağrılar",
+  "Retries": "Yeniden denemeler",
+  "Stops": "Durdurmalar",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Çağrı tarihine göre sayılır. Yalnızca işaretlenen istemlerin yeniden denemeleri sayılır. Kurtarma "
+      + "oranları sırasıyla yeniden denenen çağrılar ve etkilenen tüm çağrılar üzerinden hesaplanır. "
+      + "Kesintiye uğrayan, tamamlanmamış veya sonucu bilinmeyen çağrılar her iki hesaplamaya da dahil edilmez.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Eski sürümlerdeki durdurmaların yeniden deneme geçmişi yoktur. Bu nedenle bunlar yeniden deneme "
+      + "sayısına ve her iki orana da dahil edilmez.",
+  "Refusals and retries": "Retler ve yeniden denemeler",
+  "This conversation": "Bu sohbet",
+  "Refusal statistics": "Ret istatistikleri",
+  "No flags in this conversation for this period and service.":
+    "Seçilen dönem ve hizmet için bu sohbette işaretlenmiş istek yok.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "“Belirtilmemiş” seçildiğinde hizmet katmanı bilgisi gönderilmez. Model ve akıl yürütme çabası "
+      + "değişmez. Hızlı mod daha fazla kota tüketebilir veya daha pahalı olabilir. ChatGPT ile oturum "
+      + "açtıysanız hızlı mod talep etmek için “Öncelikli” seçeneğini seçin. Hizmet yine de Standart katmanı "
+      + "kullanabilir. Yalnızca yeni sohbetler için geçerlidir.",
 };

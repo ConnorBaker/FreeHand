@@ -1489,12 +1489,6 @@ export default {
   "Unpin": "Lepas sematan",
   "Unpinned": "Sematan dilepas",
   "Unspecified (server default)": "Tidak ditentukan (bawaan server)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Jika tidak ditentukan, tingkat layanan tidak akan dikirim. Model dan tingkat upaya tetap sama. "
-      + "Ketersediaan dan harga bergantung pada layanan. Priority/Fast mungkin lebih mahal. Dukungan "
-      + "untuk paket ChatGPT belum dikonfirmasi. Hanya berlaku untuk percakapan baru.",
   "Unstage": "Unstage",
   "Untracked": "Belum dilacak",
   "Up to date": "Sudah mutakhir",
@@ -1887,4 +1881,56 @@ export default {
   "Remove worktree?": "Hapus pohon kerja?",
   "Remove skill?": "Hapus keterampilan?",
   "restored": "Dipulihkan",
+  "Request flagged.": "Permintaan ditandai.",
+  "Request flagged by the provider · $1 retry · $2": "Permintaan ditandai oleh penyedia · dicoba ulang $1 kali · $2",
+  "Request flagged by the provider · $1 retries · $2": "Permintaan ditandai oleh penyedia · dicoba ulang $1 kali · $2",
+  "pending": "sedang diproses",
+  "recovered": "berhasil dipulihkan",
+  "retries exhausted": "batas percobaan ulang tercapai",
+  "not retried": "tidak dicoba ulang",
+  "interrupted": "terputus",
+  "outcome unknown": "hasil tidak diketahui",
+  "N/A": "Tidak berlaku",
+  "By role": "Menurut peran",
+  "Total": "Total",
+  "Lead": "Agen utama",
+  "Workers": "Subagen",
+  "Retry recovery rate": "Tingkat pemulihan setelah dicoba ulang",
+  "Overall recovery rate": "Tingkat pemulihan keseluruhan",
+  "Affected calls": "Panggilan terdampak",
+  "Flags and refusals": "Penandaan dan penolakan",
+  "Retried calls": "Panggilan yang dicoba ulang",
+  "Retry attempts": "Jumlah percobaan ulang",
+  "Recovered": "Berhasil dipulihkan",
+  "Terminal refusals": "Penolakan akhir",
+  "Retry limit exhausted": "Batas percobaan ulang tercapai",
+  "Not retried (ineligible)": "Tidak dicoba ulang (tidak memenuhi syarat)",
+  "Other stops after retry": "Penghentian lain setelah percobaan ulang",
+  "Older stops": "Penghentian dari versi lama",
+  "In progress": "Sedang berlangsung",
+  "Unknown outcome": "Hasil tidak diketahui",
+  "Calls": "Panggilan",
+  "Retries": "Percobaan ulang",
+  "Stops": "Penghentian",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Dihitung berdasarkan tanggal panggilan. Hanya percobaan ulang untuk prompt yang ditandai yang "
+      + "dihitung. Dasar perhitungan kedua tingkat pemulihan masing-masing adalah panggilan yang dicoba "
+      + "ulang dan semua panggilan terdampak. Keduanya tidak mencakup panggilan yang terputus, belum "
+      + "selesai, atau hasilnya tidak diketahui.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Catatan penghentian dari versi lama tidak memiliki riwayat percobaan ulang sehingga tidak "
+      + "disertakan dalam jumlah percobaan ulang maupun kedua tingkat pemulihan.",
+  "Refusals and retries": "Penolakan dan percobaan ulang",
+  "This conversation": "Percakapan ini",
+  "Refusal statistics": "Statistik penolakan",
+  "No flags in this conversation for this period and service.":
+    "Tidak ada permintaan yang ditandai dalam percakapan ini untuk periode dan layanan yang dipilih.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Jika tidak ditentukan, tingkat layanan tidak dikirim. Model dan upaya penalaran tetap sama. Mode "
+      + "cepat dapat menghabiskan lebih banyak kuota atau menambah biaya. Jika masuk dengan ChatGPT, pilih "
+      + "Prioritas untuk meminta mode cepat. Layanan mungkin tetap menggunakan tingkat Standar. Hanya "
+      + "berlaku untuk percakapan baru.",
 };

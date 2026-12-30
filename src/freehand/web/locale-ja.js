@@ -1341,11 +1341,6 @@ export default {
   "Unpin": "ピン留めを解除",
   "Unpinned": "ピン留めを解除しました",
   "Unspecified (server default)": "未指定（サーバーのデフォルト）",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "未指定の場合、ティアは送信されません。モデルと推論の強度は変わりません。利用可否と料金はサービスによって異なり、Priority/Fast では料金が高くなる場合があります。ChatGPT "
-      + "プランでの対応状況は未確認です。新しい会話にのみ適用されます。",
   "Unstage": "ステージを解除",
   "Untracked": "未追跡",
   "Up to date": "最新の状態です",
@@ -1698,4 +1693,49 @@ export default {
   "Remove worktree?": "ワークツリーを削除しますか？",
   "Remove skill?": "スキルを削除しますか？",
   "restored": "復元しました",
+  "Request flagged.": "リクエストにフラグが付きました。",
+  "Request flagged by the provider · $1 retry · $2": "プロバイダーがリクエストにフラグを付けました · 再試行 $1 回 · $2",
+  "Request flagged by the provider · $1 retries · $2": "プロバイダーがリクエストにフラグを付けました · 再試行 $1 回 · $2",
+  "pending": "処理中",
+  "recovered": "回復済み",
+  "retries exhausted": "再試行回数の上限に到達",
+  "not retried": "再試行なし",
+  "interrupted": "中断",
+  "outcome unknown": "結果不明",
+  "N/A": "該当なし",
+  "By role": "役割別",
+  "Total": "合計",
+  "Lead": "メインエージェント",
+  "Workers": "サブエージェント",
+  "Retry recovery rate": "再試行後の回復率",
+  "Overall recovery rate": "全体の回復率",
+  "Affected calls": "影響を受けた呼び出し",
+  "Flags and refusals": "フラグと拒否の件数",
+  "Retried calls": "再試行した呼び出し",
+  "Retry attempts": "再試行回数",
+  "Recovered": "回復済み",
+  "Terminal refusals": "拒否で終了",
+  "Retry limit exhausted": "再試行回数の上限に到達",
+  "Not retried (ineligible)": "再試行なし（対象外）",
+  "Other stops after retry": "再試行後のその他の停止",
+  "Older stops": "旧バージョンの停止記録",
+  "In progress": "進行中",
+  "Unknown outcome": "結果不明",
+  "Calls": "呼び出し",
+  "Retries": "再試行",
+  "Stops": "停止",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "呼び出し日ごとの集計です。フラグが付いたプロンプトの再試行のみを数えます。回復率の分母は、それぞれ再試行した呼び出しと影響を受けたすべての呼び出しです。いずれも中断、未完了、結果不明の呼び出しを除きます。",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    "旧バージョンの停止記録には再試行の履歴がないため、再試行回数と両方の回復率の計算から除外します。",
+  "Refusals and retries": "拒否と再試行",
+  "This conversation": "この会話",
+  "Refusal statistics": "拒否の統計",
+  "No flags in this conversation for this period and service.": "選択した期間とサービスでは、この会話にフラグが付いたリクエストはありません。",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "「未指定」ではティアを送信しません。モデルと推論の強度は変わりません。高速モードでは利用枠の消費量や料金が増える場合があります。ChatGPT "
+      + "でログインしている場合は、「優先」を選ぶと高速モードをリクエストできます。ただし、サービスが「標準」で応答する場合もあります。新しい会話にのみ適用されます。",
 };

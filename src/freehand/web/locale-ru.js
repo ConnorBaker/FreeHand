@@ -1488,12 +1488,6 @@ export default {
   "Unpin": "Открепить",
   "Unpinned": "Откреплено",
   "Unspecified (server default)": "Не указано (по умолчанию на сервере)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "При выборе «Не указано» уровень обслуживания не передаётся. Модель и уровень усилий не "
-      + "меняются. Доступность и стоимость зависят от сервиса. Режимы Priority/Fast могут стоить "
-      + "дороже. Поддержка в тарифах ChatGPT не подтверждена. Применяется только к новым беседам.",
   "Unstage": "Убрать из индекса",
   "Untracked": "Неотслеживаемые",
   "Up to date": "В актуальном состоянии",
@@ -1880,4 +1874,56 @@ export default {
   "Remove worktree?": "Удалить рабочее дерево?",
   "Remove skill?": "Удалить навык?",
   "restored": "Восстановлено",
+  "Request flagged.": "Запрос помечен.",
+  "Request flagged by the provider · $1 retry · $2": "Провайдер пометил запрос · Повторных попыток: $1 · $2",
+  "Request flagged by the provider · $1 retries · $2": "Провайдер пометил запрос · Повторных попыток: $1 · $2",
+  "pending": "в обработке",
+  "recovered": "восстановлено",
+  "retries exhausted": "повторные попытки исчерпаны",
+  "not retried": "без повторных попыток",
+  "interrupted": "прервано",
+  "outcome unknown": "результат неизвестен",
+  "N/A": "Неприменимо",
+  "By role": "По ролям",
+  "Total": "Всего",
+  "Lead": "Главный агент",
+  "Workers": "Субагенты",
+  "Retry recovery rate": "Доля восстановленных после повтора",
+  "Overall recovery rate": "Общая доля восстановленных",
+  "Affected calls": "Затронутые вызовы",
+  "Flags and refusals": "Пометки и отказы",
+  "Retried calls": "Вызовы с повторами",
+  "Retry attempts": "Повторные попытки",
+  "Recovered": "Восстановлено",
+  "Terminal refusals": "Окончательные отказы",
+  "Retry limit exhausted": "Лимит повторных попыток исчерпан",
+  "Not retried (ineligible)": "Без повтора (повтор невозможен)",
+  "Other stops after retry": "Прочие остановки после повтора",
+  "Older stops": "Остановки в старых версиях",
+  "In progress": "В процессе",
+  "Unknown outcome": "Неизвестный результат",
+  "Calls": "Вызовы",
+  "Retries": "Повторы",
+  "Stops": "Остановки",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Подсчёт ведётся по дате вызова. Учитываются только повторные попытки для помеченных запросов. Доля "
+      + "восстановленных вызовов рассчитывается сначала среди вызовов с повторами, затем среди всех "
+      + "затронутых вызовов. В обоих случаях исключаются прерванные и незавершённые вызовы, а также вызовы с "
+      + "неизвестным результатом.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Для остановок в старых версиях нет истории повторных попыток, поэтому они не учитываются при "
+      + "подсчёте повторов и расчёте обеих долей.",
+  "Refusals and retries": "Отказы и повторы",
+  "This conversation": "Эта беседа",
+  "Refusal statistics": "Статистика отказов",
+  "No flags in this conversation for this period and service.":
+    "В этой беседе нет помеченных запросов за выбранный период для указанного сервиса.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "При выборе «Не указано» уровень обслуживания не передаётся. Модель и глубина рассуждений не "
+      + "меняются. Быстрый режим может расходовать больше квоты или стоить дороже. При входе через ChatGPT "
+      + "выберите «Приоритетный», чтобы запросить быстрый режим. Сервис всё равно может использовать "
+      + "стандартный уровень. Применяется только к новым беседам.",
 };

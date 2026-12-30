@@ -1281,9 +1281,6 @@
     "Unpin": "取消置顶",
     "Unpinned": "已取消置顶",
     "Unspecified (server default)": "未指定（跟随服务端）",
-    ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on the "
-      + "service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to new "
-      + "conversations only."]: "未指定时不发送档位，不改变模型和推理强度。支持情况和计费由服务决定，优先处理可能费用更高；ChatGPT 订阅支持情况尚未确认。保存后仅影响新会话。",
     "Unstage": "取消暂存",
     "Untracked": "未跟踪",
     "Up to date": "已同步",
@@ -1623,6 +1620,49 @@
     "Remove worktree?": "移除工作树？",
     "Remove skill?": "移除技能？",
     "restored": "已恢复",
+    "Request flagged.": "请求已被标记。",
+    "Request flagged by the provider · $1 retry · $2": "服务提供商标记了请求 · 重试 $1 次 · $2",
+    "Request flagged by the provider · $1 retries · $2": "服务提供商标记了请求 · 重试 $1 次 · $2",
+    "pending": "处理中",
+    "recovered": "已恢复",
+    "retries exhausted": "重试次数已用完",
+    "not retried": "未重试",
+    "interrupted": "已中断",
+    "outcome unknown": "结果未知",
+    "N/A": "不适用",
+    "By role": "按角色",
+    "Total": "合计",
+    "Lead": "主代理",
+    "Workers": "子代理",
+    "Retry recovery rate": "重试恢复率",
+    "Overall recovery rate": "总体恢复率",
+    "Affected calls": "受影响的调用",
+    "Flags and refusals": "标记与拒绝次数",
+    "Retried calls": "重试过的调用",
+    "Retry attempts": "重试次数",
+    "Recovered": "已恢复",
+    "Terminal refusals": "最终拒绝",
+    "Retry limit exhausted": "已用完重试次数",
+    "Not retried (ineligible)": "未重试（不可重试）",
+    "Other stops after retry": "重试后因其他拒绝停止",
+    "Older stops": "旧版停止记录",
+    "In progress": "进行中",
+    "Unknown outcome": "结果未知",
+    "Calls": "调用",
+    "Retries": "重试",
+    "Stops": "停止",
+    ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+      + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+      "按调用时间统计，仅计入提示被标记后的重试。恢复率分别以重试过的调用和所有受影响的调用为基数，不含已中断、未完成和结果未知的调用。",
+    " Older stops lack retry history and are excluded from retry counts and both rates.": "旧版停止记录缺少重试历史，不计入重试次数和两项恢复率。",
+    "Refusals and retries": "拒绝与重试",
+    "This conversation": "当前会话",
+    "Refusal statistics": "拒绝统计",
+    "No flags in this conversation for this period and service.": "此会话在所选时间和服务下没有标记。",
+    ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+      + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+      + "Applies to new conversations only."]:
+      "未指定时不发送档位，不改变模型和推理强度。快速模式可能消耗更多额度或费用。使用 ChatGPT 登录时，选择优先档位可请求快速模式，但服务仍可能按标准档位处理。保存后仅影响新会话。",
   };
 
   // Match preformatted UI labels only. New dynamic labels should use tr(key, ...values) directly.

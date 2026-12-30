@@ -1473,12 +1473,6 @@ export default {
   "Unpin": "Bỏ ghim",
   "Unpinned": "Đã bỏ ghim",
   "Unspecified (server default)": "Không chỉ định (mặc định của máy chủ)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Khi chọn “Không chỉ định”, thông tin cấp dịch vụ sẽ không được gửi. Mô hình và mức độ nỗ lực "
-      + "vẫn giữ nguyên. Khả năng sử dụng và giá cả tùy thuộc vào dịch vụ; Priority/Fast có thể tốn phí "
-      + "cao hơn. Chưa xác nhận các gói ChatGPT có hỗ trợ hay không. Chỉ áp dụng cho cuộc trò chuyện mới.",
   "Unstage": "Bỏ stage",
   "Untracked": "Chưa được theo dõi",
   "Up to date": "Đã cập nhật",
@@ -1866,4 +1860,55 @@ export default {
   "Remove worktree?": "Xóa cây làm việc?",
   "Remove skill?": "Xóa kỹ năng?",
   "restored": "Đã khôi phục",
+  "Request flagged.": "Yêu cầu đã bị đánh dấu.",
+  "Request flagged by the provider · $1 retry · $2": "Nhà cung cấp đã đánh dấu yêu cầu · Thử lại $1 lần · $2",
+  "Request flagged by the provider · $1 retries · $2": "Nhà cung cấp đã đánh dấu yêu cầu · Thử lại $1 lần · $2",
+  "pending": "đang xử lý",
+  "recovered": "đã khôi phục",
+  "retries exhausted": "đã hết số lần thử lại",
+  "not retried": "không thử lại",
+  "interrupted": "bị gián đoạn",
+  "outcome unknown": "chưa rõ kết quả",
+  "N/A": "Không áp dụng",
+  "By role": "Theo vai trò",
+  "Total": "Tổng",
+  "Lead": "Tác nhân chính",
+  "Workers": "Tác nhân phụ",
+  "Retry recovery rate": "Tỷ lệ khôi phục khi thử lại",
+  "Overall recovery rate": "Tỷ lệ khôi phục tổng thể",
+  "Affected calls": "Lượt gọi bị ảnh hưởng",
+  "Flags and refusals": "Số lần đánh dấu và từ chối",
+  "Retried calls": "Lượt gọi đã thử lại",
+  "Retry attempts": "Số lần thử lại",
+  "Recovered": "Đã khôi phục",
+  "Terminal refusals": "Kết thúc do bị từ chối",
+  "Retry limit exhausted": "Đã hết số lần thử lại",
+  "Not retried (ineligible)": "Không thử lại (không đủ điều kiện)",
+  "Other stops after retry": "Các trường hợp dừng khác sau khi thử lại",
+  "Older stops": "Lần dừng ở phiên bản cũ",
+  "In progress": "Đang xử lý",
+  "Unknown outcome": "Chưa rõ kết quả",
+  "Calls": "Lượt gọi",
+  "Retries": "Lần thử lại",
+  "Stops": "Lần dừng",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Thống kê theo ngày gọi. Chỉ tính các lần thử lại đối với lời nhắc bị đánh dấu. Hai tỷ lệ khôi phục "
+      + "lần lượt được tính trên số lượt gọi đã thử lại và tất cả lượt gọi bị ảnh hưởng. Cả hai đều loại trừ "
+      + "những lượt gọi bị gián đoạn, chưa hoàn tất hoặc chưa rõ kết quả.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Các lần dừng ở phiên bản cũ không có lịch sử thử lại nên không được tính vào số lần thử lại cũng "
+      + "như hai tỷ lệ khôi phục.",
+  "Refusals and retries": "Từ chối và thử lại",
+  "This conversation": "Cuộc trò chuyện này",
+  "Refusal statistics": "Thống kê từ chối",
+  "No flags in this conversation for this period and service.":
+    "Không có yêu cầu nào bị đánh dấu trong cuộc trò chuyện này với khoảng thời gian và dịch vụ đã chọn.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Khi chọn “Không chỉ định”, thông tin cấp dịch vụ sẽ không được gửi. Mô hình và mức độ suy luận "
+      + "không thay đổi. Chế độ nhanh có thể tiêu tốn nhiều hạn mức hơn hoặc tốn thêm phí. Khi đăng nhập "
+      + "bằng ChatGPT, hãy chọn Ưu tiên để yêu cầu chế độ nhanh. Dịch vụ vẫn có thể dùng cấp Tiêu chuẩn. Chỉ "
+      + "áp dụng cho cuộc trò chuyện mới.",
 };

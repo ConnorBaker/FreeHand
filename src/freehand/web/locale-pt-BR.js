@@ -1488,13 +1488,6 @@ export default {
   "Unpin": "Desafixar",
   "Unpinned": "Fixação removida",
   "Unspecified (server default)": "Não especificado (padrão do servidor)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Com a opção Não especificado, nenhum nível de serviço é enviado. O modelo e o esforço "
-      + "permanecem inalterados. A disponibilidade e os preços dependem do serviço. Priority/Fast pode "
-      + "custar mais. A compatibilidade com os planos do ChatGPT não foi confirmada. Aplica-se apenas a "
-      + "novas conversas.",
   "Unstage": "Desfazer preparação para commit",
   "Untracked": "Não rastreado",
   "Up to date": "Atualizado",
@@ -1885,4 +1878,56 @@ export default {
   "Remove worktree?": "Remover a árvore de trabalho?",
   "Remove skill?": "Remover a habilidade?",
   "restored": "Restaurado",
+  "Request flagged.": "Solicitação sinalizada.",
+  "Request flagged by the provider · $1 retry · $2": "Solicitação sinalizada pelo provedor · $1 nova tentativa · $2",
+  "Request flagged by the provider · $1 retries · $2":
+    "Solicitação sinalizada pelo provedor · $1 novas tentativas · $2",
+  "pending": "pendente",
+  "recovered": "recuperada",
+  "retries exhausted": "tentativas esgotadas",
+  "not retried": "sem nova tentativa",
+  "interrupted": "interrompida",
+  "outcome unknown": "resultado desconhecido",
+  "N/A": "Não se aplica",
+  "By role": "Por função",
+  "Total": "Total",
+  "Lead": "Agente principal",
+  "Workers": "Subagentes",
+  "Retry recovery rate": "Taxa de recuperação após nova tentativa",
+  "Overall recovery rate": "Taxa geral de recuperação",
+  "Affected calls": "Chamadas afetadas",
+  "Flags and refusals": "Sinalizações e recusas",
+  "Retried calls": "Chamadas repetidas",
+  "Retry attempts": "Novas tentativas",
+  "Recovered": "Recuperadas",
+  "Terminal refusals": "Recusas definitivas",
+  "Retry limit exhausted": "Limite de tentativas atingido",
+  "Not retried (ineligible)": "Sem nova tentativa (não permitida)",
+  "Other stops after retry": "Outras paradas após nova tentativa",
+  "Older stops": "Paradas de versões anteriores",
+  "In progress": "Em andamento",
+  "Unknown outcome": "Resultado desconhecido",
+  "Calls": "Chamadas",
+  "Retries": "Tentativas",
+  "Stops": "Paradas",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "A contagem considera a data da chamada. Só contam as novas tentativas para prompts sinalizados. As "
+      + "taxas de recuperação usam como base as chamadas repetidas e todas as chamadas afetadas, "
+      + "respectivamente. Ambas excluem chamadas interrompidas, não concluídas ou com resultado desconhecido.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " As paradas de versões anteriores não têm histórico de tentativas e ficam de fora da contagem de "
+      + "novas tentativas e das duas taxas.",
+  "Refusals and retries": "Recusas e novas tentativas",
+  "This conversation": "Esta conversa",
+  "Refusal statistics": "Estatísticas de recusas",
+  "No flags in this conversation for this period and service.":
+    "Nenhuma solicitação foi sinalizada nesta conversa para o período e o serviço selecionados.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Com a opção Não especificado, nenhum nível de serviço é enviado. O modelo e o esforço de raciocínio "
+      + "permanecem inalterados. O modo rápido pode consumir mais da sua cota ou custar mais. Ao entrar com "
+      + "o ChatGPT, escolha Prioridade para solicitar o modo rápido. O serviço ainda pode responder com o "
+      + "nível Padrão. Aplica-se apenas a novas conversas.",
 };

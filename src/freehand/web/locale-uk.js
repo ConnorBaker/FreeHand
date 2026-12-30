@@ -1491,12 +1491,6 @@ export default {
   "Unpin": "Відкріпити",
   "Unpinned": "Відкріплено",
   "Unspecified (server default)": "Не вказано (типове значення сервера)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Якщо вибрано «Не вказано», рівень обслуговування не передається. Модель і рівень зусиль не "
-      + "змінюються. Доступність і ціни залежать від сервісу. Priority/Fast можуть коштувати дорожче. "
-      + "Підтримку в межах тарифного плану ChatGPT не підтверджено. Застосовується лише до нових розмов.",
   "Unstage": "Прибрати з індексу",
   "Untracked": "Невідстежувані",
   "Up to date": "Оновлення не потрібне",
@@ -1885,4 +1879,56 @@ export default {
   "Remove worktree?": "Видалити робоче дерево?",
   "Remove skill?": "Видалити навичку?",
   "restored": "Відновлено",
+  "Request flagged.": "Запит позначено.",
+  "Request flagged by the provider · $1 retry · $2": "Постачальник позначив запит · Повторних спроб: $1 · $2",
+  "Request flagged by the provider · $1 retries · $2": "Постачальник позначив запит · Повторних спроб: $1 · $2",
+  "pending": "в обробці",
+  "recovered": "відновлено",
+  "retries exhausted": "повторні спроби вичерпано",
+  "not retried": "без повторної спроби",
+  "interrupted": "перервано",
+  "outcome unknown": "результат невідомий",
+  "N/A": "Не застосовується",
+  "By role": "За ролями",
+  "Total": "Усього",
+  "Lead": "Головний агент",
+  "Workers": "Субагенти",
+  "Retry recovery rate": "Частка відновлених після повтору",
+  "Overall recovery rate": "Загальна частка відновлених",
+  "Affected calls": "Зачеплені виклики",
+  "Flags and refusals": "Позначки й відмови",
+  "Retried calls": "Виклики з повторними спробами",
+  "Retry attempts": "Повторні спроби",
+  "Recovered": "Відновлено",
+  "Terminal refusals": "Остаточні відмови",
+  "Retry limit exhausted": "Ліміт повторних спроб вичерпано",
+  "Not retried (ineligible)": "Без повторної спроби (повтор неможливий)",
+  "Other stops after retry": "Інші зупинки після повтору",
+  "Older stops": "Зупинки в попередніх версіях",
+  "In progress": "Виконується",
+  "Unknown outcome": "Невідомий результат",
+  "Calls": "Виклики",
+  "Retries": "Повтори",
+  "Stops": "Зупинки",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Підрахунок ведеться за датою виклику. Враховуються лише повторні спроби для позначених запитів. "
+      + "Частка відновлених викликів обчислюється відповідно серед викликів із повторними спробами та серед "
+      + "усіх зачеплених викликів. В обох випадках виключаються перервані й незавершені виклики, а також "
+      + "виклики з невідомим результатом.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Для зупинок у попередніх версіях немає історії повторних спроб, тому їх не враховано в кількості "
+      + "повторів і в обох частках.",
+  "Refusals and retries": "Відмови й повторні спроби",
+  "This conversation": "Ця розмова",
+  "Refusal statistics": "Статистика відмов",
+  "No flags in this conversation for this period and service.":
+    "У цій розмові немає позначених запитів за вибраний період для вказаного сервісу.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Якщо вибрано «Не вказано», рівень обслуговування не передається. Модель та інтенсивність міркування "
+      + "не змінюються. Швидкий режим може споживати більше квоти або коштувати дорожче. Якщо ви ввійшли "
+      + "через ChatGPT, виберіть «Пріоритетний», щоб надіслати запит на швидкий режим. Сервіс усе одно може "
+      + "застосувати стандартний рівень. Застосовується лише до нових розмов.",
 };

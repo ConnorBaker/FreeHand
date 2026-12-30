@@ -1518,13 +1518,6 @@ export default {
   "Unpin": "Rimuovi dai preferiti",
   "Unpinned": "Non più fissato in alto",
   "Unspecified (server default)": "Non specificato (valore predefinito del server)",
-  ["Unspecified sends no tier. Model and effort stay unchanged. Availability and pricing depend on "
-      + "the service; Priority/Fast can cost more. ChatGPT plan support is not confirmed. Applies to "
-      + "new conversations only."]:
-    "Con «Non specificato» non viene inviato alcun livello di servizio. Il modello e il livello di "
-      + "impegno restano invariati. Disponibilità e prezzi dipendono dal servizio. Priority/Fast può "
-      + "costare di più. Il supporto per i piani ChatGPT non è confermato. Si applica solo alle nuove "
-      + "conversazioni.",
   "Unstage": "Rimuovi dall’area di staging",
   "Untracked": "Non tracciati",
   "Up to date": "Aggiornato",
@@ -1921,4 +1914,55 @@ export default {
   "Remove worktree?": "Rimuovere l’albero di lavoro?",
   "Remove skill?": "Rimuovere la competenza?",
   "restored": "Ripristinato",
+  "Request flagged.": "Richiesta segnalata.",
+  "Request flagged by the provider · $1 retry · $2": "Richiesta segnalata dal provider · $1 nuovo tentativo · $2",
+  "Request flagged by the provider · $1 retries · $2": "Richiesta segnalata dal provider · $1 nuovi tentativi · $2",
+  "pending": "in attesa",
+  "recovered": "recuperata",
+  "retries exhausted": "tentativi esauriti",
+  "not retried": "nessun nuovo tentativo",
+  "interrupted": "interrotta",
+  "outcome unknown": "esito sconosciuto",
+  "N/A": "Non applicabile",
+  "By role": "Per ruolo",
+  "Total": "Totale",
+  "Lead": "Agente principale",
+  "Workers": "Sottoagenti",
+  "Retry recovery rate": "Tasso di recupero dopo un nuovo tentativo",
+  "Overall recovery rate": "Tasso di recupero complessivo",
+  "Affected calls": "Chiamate interessate",
+  "Flags and refusals": "Segnalazioni e rifiuti",
+  "Retried calls": "Chiamate ripetute",
+  "Retry attempts": "Nuovi tentativi",
+  "Recovered": "Recuperate",
+  "Terminal refusals": "Rifiuti definitivi",
+  "Retry limit exhausted": "Limite di tentativi raggiunto",
+  "Not retried (ineligible)": "Nessun nuovo tentativo (non consentito)",
+  "Other stops after retry": "Altri arresti dopo un nuovo tentativo",
+  "Older stops": "Arresti delle versioni precedenti",
+  "In progress": "In corso",
+  "Unknown outcome": "Esito sconosciuto",
+  "Calls": "Chiamate",
+  "Retries": "Nuovi tentativi",
+  "Stops": "Arresti",
+  ["Counted by call date. Only retries for flagged prompts count. Recovery rates use retried calls and "
+    + "all affected calls, respectively. Both exclude interrupted, unfinished and unknown outcomes."]:
+    "Il conteggio si basa sulla data della chiamata. Si considerano solo i nuovi tentativi per i prompt "
+      + "segnalati. I tassi di recupero si calcolano rispettivamente sulle chiamate ripetute e su tutte le "
+      + "chiamate interessate. Entrambi escludono le chiamate interrotte, non concluse o con esito sconosciuto.",
+  " Older stops lack retry history and are excluded from retry counts and both rates.":
+    " Gli arresti delle versioni precedenti non hanno una cronologia dei tentativi e sono esclusi dal "
+      + "conteggio dei nuovi tentativi e da entrambi i tassi.",
+  "Refusals and retries": "Rifiuti e nuovi tentativi",
+  "This conversation": "Questa conversazione",
+  "Refusal statistics": "Statistiche sui rifiuti",
+  "No flags in this conversation for this period and service.":
+    "Nessuna richiesta segnalata in questa conversazione per il periodo e il servizio selezionati.",
+  ["Unspecified sends no tier. Model and effort stay unchanged. Fast can use more allowance or cost "
+    + "more. With ChatGPT sign-in, choose Priority to request Fast. The service may still return Standard. "
+    + "Applies to new conversations only."]:
+    "Con «Non specificato» non viene inviato alcun livello di servizio. Il modello e il livello di "
+      + "impegno restano invariati. La modalità rapida può consumare più quota o costare di più. Se accedi "
+      + "con ChatGPT, scegli «Priorità» per richiedere la modalità rapida. Il servizio potrebbe comunque "
+      + "rispondere con il livello «Standard». Si applica solo alle nuove conversazioni.",
 };
