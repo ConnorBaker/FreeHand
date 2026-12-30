@@ -703,6 +703,7 @@ class Workbench:
             safepath.remove(root, root / path.name)
             return {"ok": True}
         if action == "purge":
+            from freehand import snapshots
             name = data.get("id")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")
             require(data.get("confirm") == name, "Type the session ID to permanently delete it.")
@@ -710,6 +711,7 @@ class Workbench:
             require((path / "session.json").is_file(), "Not a session.")
             trash = auth.home() / "trash"
             require(not (trash / name).is_symlink(), "Not a session.")
+            snapshots.preserve_before_removal(trash / name)
             safepath.remove(trash, trash / name)
             return {"ok": True}
         if action == "endpoint-key":

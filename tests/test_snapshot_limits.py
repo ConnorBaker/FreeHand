@@ -84,7 +84,21 @@ def test_budget_failure_does_not_publish_a_partial_checkpoint(store, monkeypatch
 def test_no_new_snapshot_when_disk_space_is_low(store, monkeypatch):
     monkeypatch.setattr(snapshots, "MIN_FREE_BYTES", 10**18)
     assert store.checkpoint("low space") is None and "disk" in store.disabled
-    monkeypatch.setattr(snapshots, "MIN_FREE_BYTES", 0)
+    other = Snapshots(session.create(store.workdir, interactive=True), store.workdir)
+    with session.owned(store.index.parent):
+        # A command can run with no checkpoint. A peer starting after the failed scan must still
+        # see this writer, even if the peer is the last to finish.
+        gate = store.checkpoint_async("skipped", lambda commit: None)
+        assert gate.done.wait(5) and gate.commit is None
+        monkeypatch.setattr(snapshots, "MIN_FREE_BYTES", 0)
+        start = other.checkpoint("overlapping")
+        path = store.workdir / "untracked"
+        path.write_text("by the first session")
+        gate.finish_text()
+    finish(other, start)
+    with pytest.raises(snapshots.SnapshotError, match="overlapped"):
+        other.undo(require_end=True, force=True)
+    assert path.read_text() == "by the first session"
     assert store.checkpoint("ok")
 
 
@@ -184,6 +198,10 @@ def test_turn_shares_one_budget_and_never_falls_back_to_unsafe_undo(store, monke
     start = store.checkpoint("before and after")
     path.write_bytes(b"after")
     with pytest.raises(snapshots.SnapshotLimit, match="budget"):
+        store.diff(start, preview=True)
+    assert store.has_checkpoint(start) and not store.disabled
+    assert start in store._open_boundaries()
+    with pytest.raises(snapshots.SnapshotLimit, match="budget"):
         finish(store, start)
     assert not store.has_checkpoint(start) and store.undo(force=True) is None
     finish(other, overlap)
@@ -231,6 +249,26 @@ def test_gc_respects_in_use_store_and_trash_pins(store, monkeypatch):
     assert snapshot_gc.maintain(store.git_dir) == []
     assert store._git("rev-parse", ref).strip() == commit
     assert store._git("show", commit + ":note") == "recoverable"
+
+    # Trash from before the upgrade has no durable overlap flags. Purging it must not allow a
+    # surviving session to claim another session's edits. A preview must write nothing.
+    peer, older = [Snapshots(session.create(store.workdir, interactive=True), store.workdir) for _ in range(2)]
+    first, second = peer.checkpoint("first"), older.checkpoint("second")
+    added = store.workdir / "peer-only"
+    added.write_text("older")
+    for writer, start in ((older, second), (peer, first)):
+        finish(writer, start)
+        entries = writer.entries()
+        entries[0].pop("overlapped")
+        writer._save(entries)
+    trash = session.sessions_dir().parent / "trash" / older.index.parent.name
+    shutil.move(str(older.index.parent), trash)
+    legacy = store.ownership / "legacy-turns.json"
+    assert cli.main(["gc", "--days", "0", "--dry-run"]) == 0 and trash.is_dir() and not legacy.exists()
+    assert cli.main(["gc", "--days", "0"]) == 0 and not trash.exists()
+    with pytest.raises(snapshots.SnapshotError, match="overlapped"):
+        peer.undo(require_end=True)
+    assert added.read_text() == "older"
 
 
 def test_gc_skips_unknown_history_instead_of_guessing(store):

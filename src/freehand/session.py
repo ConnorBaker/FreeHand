@@ -1419,6 +1419,9 @@ def trash(d: Path) -> Path:
 
 def _move_to_trash(d: Path) -> Path:
     import shutil
+    from freehand import snapshots
+    # Publish the old intervals before the index changes names, even if the trash is emptied later.
+    snapshots.preserve_before_removal(d)
     target = auth.home() / "trash" / d.name
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():

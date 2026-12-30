@@ -1030,7 +1030,7 @@ class Controller:
         def finish_snapshot() -> None:
             if gate is None:
                 return
-            if self.agent.meta["tool_calls"] > tools_before and gate.done.is_set():
+            if gate.done.is_set() and gate.commit and self.agent.meta["tool_calls"] > tools_before:
                 self.report_changes(gate.commit)
             else:
                 gate.finish_text()
@@ -1106,6 +1106,7 @@ class Controller:
             found = self.snaps.diff(commit, max_chars=0)
             self.snaps.finish(commit, found["to"])
         except SnapshotError:
+            self.snaps.drop(commit)
             return
         if found["files"]:
             self.agent.journal("changes", files=found["files"][:200], commit=commit, to=found["to"])
@@ -1218,7 +1219,7 @@ class Controller:
                 return {"files": [], "patch": "", "label": ""}
             commit, label = entries[-1]["commit"], entries[-1]["label"]
         try:
-            return {**self.snaps.diff(commit, to), "label": label}
+            return {**self.snaps.diff(commit, to, preview=True), "label": label}
         except SnapshotError as exc:
             raise ControlError("The saved checkpoint for these changes could not be read, so they cannot be shown "
                                "here. The Git panel still shows the folder's uncommitted changes.",

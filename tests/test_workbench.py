@@ -291,6 +291,20 @@ def test_safe_undo_refuses_ambiguous_overlapping_turns(client):
     with pytest.raises(SnapshotError, match="overlapped"):
         a.snaps.undo()
     assert (a.cwd / "shared.txt").read_text() == "overlap"
+    if session.osutil.can_lock():
+        # Simulate a writer exiting with no end checkpoint. This cannot authorize undoing the
+        # ambiguous edit, but must not poison the next independent turn in the same folder.
+        with session.owned(b.dir):
+            pending = b.snaps.reserve_pending()
+            assert b.snaps.checkpoint("interrupted", pending=pending)
+        clean = a.snaps.checkpoint("later")
+        mine = a.cwd / "mine.txt"
+        mine.write_text("later")
+        a.report_changes(clean)
+        a.snaps.undo(require_end=True)
+        assert not mine.exists() and (a.cwd / "shared.txt").read_text() == "overlap"
+        with pytest.raises(SnapshotError, match="overlapped"):
+            a.snaps.undo(require_end=True)
 
 
 def test_health_invalid_config_backup_and_no_model_calls(client):

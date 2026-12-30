@@ -2513,7 +2513,7 @@ class Interactive:
                     gate.finish_text()  # No command passed the gate. Do not block Stop on the file scan.
                 else:
                     gate.done.wait()
-                    if self.agent.meta["tool_calls"] > tools_before:
+                    if gate.commit and self.agent.meta["tool_calls"] > tools_before:
                         _finish_snapshot(self.snaps, gate.commit)
                     else:
                         gate.finish_text()
@@ -3918,7 +3918,7 @@ def discard(d: Path) -> None:
 def file_changes(snaps: Snapshots, commit: str, path: str = "") -> tuple[list[tuple[str, str, str, str]], str]:
     """The files that differ between the checkpoint *commit* and now, as (status, path, lines added, lines removed;
     "-" for a binary file), and the unified diff. *path* narrows both to a file or a folder."""
-    found = snaps.diff(commit, max_chars=10_000_000, path=path)
+    found = snaps.diff(commit, max_chars=10_000_000, path=path, preview=True)
     count = lambda f, key: "-" if f["binary"] else str(f[key])
     return [(f["status"], f["path"], count(f, "added"), count(f, "deleted")) for f in found["files"]], found["patch"]
 
@@ -4051,12 +4051,6 @@ def refresh_summary(cfg: dict[str, Any]) -> str:
     return "Refreshed session settings. This run: " + " · ".join(parts)
 
 
-def _headless_record(snaps: Snapshots, text: str) -> str | None:
-    """Checkpoint the files before a headless turn."""
-    label = (export.user_text(text).strip().splitlines() or ["headless task"])[0][:80]
-    return snaps.checkpoint(label)
-
-
 def _headless_message(session_dir: Path, text: str, at: int, commit: str | None, when: float) -> None:
     """The message record rewind reads. Only for a turn that started: a refused one would shift every later
     message to the wrong checkpoint."""
@@ -4075,7 +4069,7 @@ def _finish_snapshot(snaps: Snapshots, commit: str | None) -> None:
     try:
         snaps.finish(commit, snaps.diff(commit, max_chars=0)["to"])
     except SnapshotError:
-        pass
+        snaps.drop(commit)  # A failed end scan is not an indefinitely running writer.
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
@@ -4177,13 +4171,19 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     def checkpoint(text: str, at: int):
         # Only a turn that acquired the session lock owns a place in the rewind history.
         snaps = Snapshots(session_dir, workdir)
-        commit = _headless_record(snaps, text)
+        label = (export.user_text(text).strip().splitlines() or ["headless task"])[0][:80]
+        pending = snaps.reserve_pending()
+        commit = None
         try:
+            commit = snaps.checkpoint(label, pending=pending)
             with session.message_index(session_dir):
                 _headless_message(session_dir, text, at, commit, time.time())
             yield
         finally:
-            _finish_snapshot(snaps, commit)
+            if commit:
+                _finish_snapshot(snaps, commit)
+            else:
+                snaps.release_pending(pending)
 
     # Workers share their caller's working tree. Do not open an overlapping undo boundary for each child.
     if not invocation or not invocation.record.get("parent_session"):

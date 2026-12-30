@@ -138,6 +138,7 @@ class CheckpointGate:
         self.recorded = False
         self.commit: str | None = None
         self._text_only = False
+        self.pending: str | None = None
 
     def wait(self, timeout: float) -> bool:
         # The agent polls so Stop still works. Parallel calls and repeated polls share one deadline.
@@ -161,6 +162,9 @@ class CheckpointGate:
         with self.lock:
             self._text_only = True
             commit = self.commit
+            if self.pending:
+                self.snapshots.release_pending(self.pending)
+                self.pending = None
         if commit:
             self.snapshots.finish(commit, commit)
 
@@ -597,11 +601,31 @@ def retained(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return entries[-MAX_CHECKPOINTS:]
 
 
+def preserve_before_removal(folder: Path) -> None:
+    """A peer's old undo history can outlive both this session and its trash entry."""
+    home = session.sessions_dir().parent
+    index, config = folder / "snapshots.json", folder / "config.json"
+    if osutil.is_link(folder) or not folder.is_dir():
+        return
+    safepath.check_within(home, index)
+    if not index.is_file():
+        return
+    if osutil.is_link(index) or osutil.is_link(config):
+        raise OSError("Cannot establish file ownership through linked session metadata.")
+    try:
+        work = Path(json.loads(osutil.read_text(config))["workdir"])
+        Snapshots(folder, work)._remember_legacy([])
+    except (KeyError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+        raise OSError("Cannot preserve the session's file ownership history.") from exc
+
+
 class Snapshots(_Store):
     def __init__(self, session_dir: Path, workdir: Path) -> None:
         own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
         super().__init__(workdir, own if (own / "HEAD").exists() else store_for(workdir))
         self.index = session_dir / "snapshots.json"
+        # An older session can have a private Git store, but ownership belongs to the entire folder.
+        self.ownership = store_for(workdir) if self.git_dir == own else self.git_dir
         self._consecutive_timeouts = 0
         self._left_out_at: dict[str, set[str]] = {}
         self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
@@ -696,13 +720,17 @@ class Snapshots(_Store):
                             gate.finish(commit)
 
         try:
+            # Commands can outlive a timed-out or skipped scan. Mark the writer independently of Git.
+            gate.pending = self.reserve_pending()
             threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
         except BaseException:
             guard.close()
+            if gate.pending:
+                self.release_pending(gate.pending)
             raise
         return gate
 
-    def checkpoint(self, label: str) -> str | None:
+    def checkpoint(self, label: str, *, pending: str | None = None) -> str | None:
         """Record the files as they are before a turn. Returns the commit, or None when undo is unavailable."""
         if self._permanent_disabled:
             return None
@@ -710,10 +738,9 @@ class Snapshots(_Store):
         try:
             commit = self._commit(f"before: {label[:200]}", list_left_out=True)
         except SnapshotError as exc:
-            # A skipped boundary can still introduce changes during a peer's turn. Keep the original
-            # failure if even the small ownership record cannot be written.
-            with contextlib.suppress(OSError), self._locked():
-                self._begin_boundary(None)
+            if not gate and pending is None:
+                with contextlib.suppress(OSError):
+                    self._begin_boundary(None)
             with gate.lock if gate else contextlib.nullcontext():
                 if gate and gate.expired:
                     return None
@@ -729,7 +756,9 @@ class Snapshots(_Store):
             with gate.lock if gate else contextlib.nullcontext():
                 if gate and gate.expired:
                     return None
-                self._begin_boundary(commit)
+                self._begin_boundary(commit, gate.pending if gate else pending)
+                if gate:
+                    gate.pending = None
                 entries.append({"commit": commit, "label": label[:200], "time": time.time(),
                                 "owner": self.index.parent.name, "overlapped": False,
                                 "bytes": getattr(self._worker, "bytes_read", 0)})
@@ -747,7 +776,6 @@ class Snapshots(_Store):
             kept = [entry for entry in entries if entry.get("commit") != commit]
             if len(kept) == len(entries):
                 return False
-            self._end_boundary(commit)
             self._save(kept)
             return True
 
@@ -760,55 +788,127 @@ class Snapshots(_Store):
         except (FileNotFoundError, ValueError):
             return
         owner = self.index.parent.name
+        # A collision in the trash adds a Unix timestamp, not a new checkpoint owner.
+        head, _, suffix = owner.rpartition("-")
+        if self.index.parent.parent.name == "trash" and head and len(suffix) == 10 and suffix.isdigit():
+            owner = head
         remaining = {e["commit"] for e in kept}
-        lost = {e["commit"]: [owner, e["time"], e.get("end_time", time.time())] for e in previous
+        for e in previous:
+            if e.get("owner") == owner and not e.get("end") and e["commit"] not in remaining:
+                self._end_boundary(e["commit"])
+        marker = self.index.parent / session.TRASHED_AT
+        in_trash = self.index.parent.parent.name == "trash" and marker.is_file()
+        cutoff = marker.stat().st_mtime if in_trash else time.time()
+        lost = {e["commit"]: [owner, e["time"], e.get("end_time", cutoff)] for e in previous
                 if e.get("owner") == owner and "overlapped" not in e and e["commit"] not in remaining}
         if lost:
-            path = self.git_dir / "legacy-turns.json"
-            try:
-                history = json.loads(osutil.read_text(path))
-            except FileNotFoundError:
-                history = {}
-            history.update(lost)
-            session._atomic_write_json(path, history)
+            with self._ownership_lock():
+                self._remember_intervals(lost)
+
+    def _remember_intervals(self, lost: dict[str, list[Any]]) -> None:
+        path = self.ownership / "legacy-turns.json"
+        try:
+            history = json.loads(osutil.read_text(path))
+        except FileNotFoundError:
+            history = {}
+        for commit, interval in lost.items():
+            history.setdefault(commit, interval)
+        session._atomic_write_json(path, history)
+
+    @contextlib.contextmanager
+    def _ownership_lock(self) -> Any:
+        # No Git operations or user callbacks under this lock. A stalled scan must not hold up Stop
+        # or prevent the first command in another window from recording a skipped checkpoint.
+        # Delayed callbacks belong to the store they started in, not a later FREEHAND_HOME.
+        path = self.ownership / "turns.lock"
+        safepath.make_parents(self.ownership.parent.parent, path)
+        if osutil.is_link(path):
+            raise OSError("Cannot use a linked ownership lock")
+        with open(path, "a+") as stream:
+            osutil.lock(stream)
+            yield
+
+    def reserve_pending(self) -> str:
+        pending = uuid.uuid4().hex
+        with self._ownership_lock():
+            self._register(pending, None, managed=True)
+        return pending
+
+    def release_pending(self, pending: str) -> None:
+        with contextlib.suppress(OSError):
+            self._end_boundary(pending)
 
     def _open_boundaries(self) -> dict[str, dict[str, Any]]:
         # Only open turns share this small record under the folder lock. Do not scan every session
         # on every turn, or keep expired Git objects alive just to prove that two turns overlapped.
         try:
-            active = json.loads(osutil.read_text(self.git_dir / "open-turns.json"))
+            active = json.loads(osutil.read_text(self.ownership / "open-turns.json"))
             if isinstance(active, dict) and all(isinstance(v, dict) for v in active.values()):
                 return active
         except (FileNotFoundError, ValueError, RecursionError):
             pass
         return {}
 
-    def _begin_boundary(self, commit: str | None) -> None:
+    def _begin_boundary(self, commit: str | None, pending: str | None = None) -> None:
+        with self._ownership_lock():
+            self._register(commit, pending, managed=pending is not None)
+
+    def _idle(self, folder: Path) -> bool:
+        # Only a released session lock proves a managed writer has stopped. A PID, missing lock or
+        # old timestamp does not. Never wait for another session while holding the folder lock.
+        if not osutil.can_lock():
+            return False
+        try:
+            path = osutil.session_lock_path(folder, self.ownership.parent.parent)
+            if osutil.is_link(path):
+                return False
+            with path.open("rb") as stream:
+                osutil.lock(stream, exclusive=False, blocking=False)
+                return True
+        except OSError:
+            return False
+
+    def _register(self, commit: str | None, pending: str | None, *, managed: bool) -> None:
         owner = self.index.parent.name
         now = time.time()
         active = self._open_boundaries()
         # Multiple checkpoints from the same session can be open at once. A late callback must
         # close only its own boundary, not a newer one, and neither is evidence of a second writer.
-        overlap = False
+        overlap = pending is not None and active.pop(pending, {}).get("overlapped") is not False
+        abandoned = {}
         for key, turn in list(active.items()):
             peer, started = turn.get("owner"), turn.get("time")
-            if (type(started) not in (int, float) or started < now - RETENTION_DAYS * 86400
-                    or not isinstance(peer, str) or Path(peer).name != peer
-                    or not (self.index.parent.parent / peer).is_dir()):
+            if type(started) not in (int, float) or not isinstance(peer, str) or Path(peer).name != peer:
+                del active[key]
+                overlap = True
+                continue
+            folder = self.index.parent.parent / peer
+            if not folder.is_dir():
+                del active[key]
+            elif turn.get("managed") and self._idle(folder):
+                # Timing out on the file scan is not proof of a crash. On the first confirmed idle
+                # observation, bound unfinished checkpoints without rewriting another session's index.
+                if len(key) != 32:  # uncommitted reservation IDs do not appear in snapshot indexes
+                    abandoned[key] = [peer, started, now]
+                del active[key]
+            elif not turn.get("managed") and started < now - RETENTION_DAYS * 86400:
                 del active[key]
             elif peer != owner:
                 turn["overlapped"] = overlap = True
+        if abandoned:
+            self._remember_intervals(abandoned)
         if commit:
-            active[commit] = {"owner": owner, "time": now, "overlapped": overlap}
-        session._atomic_write_json(self.git_dir / "open-turns.json", active)
+            active[commit] = {"owner": owner, "time": now, "overlapped": overlap, "managed": managed}
+        session._atomic_write_json(self.ownership / "open-turns.json", active)
 
     def _end_boundary(self, commit: str) -> bool:
-        active = self._open_boundaries()
-        if active.get(commit, {}).get("owner") != self.index.parent.name:
-            return True  # A lost boundary cannot establish sole ownership.
-        turn = active.pop(commit)
-        session._atomic_write_json(self.git_dir / "open-turns.json", active)
-        return turn.get("overlapped") is not False
+        with self._ownership_lock():
+            active = self._open_boundaries()
+            if active.get(commit, {}).get("owner") != self.index.parent.name:
+                return True  # A lost boundary cannot establish sole ownership.
+            turn = active.pop(commit)
+            session._atomic_write_json(self.ownership / "open-turns.json", active)
+            return turn.get("overlapped") is not False
 
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
@@ -828,16 +928,7 @@ class Snapshots(_Store):
         # Also check older clients' boundaries. They do not update the shared ownership record.
         first, last = entries[0], entries[-1]
         commits = {e["commit"] for e in entries}
-        try:
-            history = json.loads(osutil.read_text(self.git_dir / "legacy-turns.json"))
-            for commit, (owner, start, end) in history.items():
-                if owner != self.index.parent.name and commit not in commits:
-                    if start < last["end_time"] and end > first["time"]:
-                        return True
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-            return True
+        unfinished: set[str] = set()
         root = self.index.parent.parent
         indexes = root.glob("*/snapshots.json")
         if root == session.sessions_dir():
@@ -858,11 +949,39 @@ class Snapshots(_Store):
                 for other in others:
                     if other.get("owner") != index.parent.name or other.get("commit") in commits:
                         continue
-                    if other.get("time", 0) < last["end_time"] and other.get("end_time", float("inf")) > first["time"]:
+                    if other.get("time", 0) > last["end_time"]:
+                        continue
+                    end = other.get("end_time")
+                    if end is None:
+                        marker = index.parent / session.TRASHED_AT
+                        if index.parent.parent.name == "trash" and marker.is_file():
+                            end = marker.stat().st_mtime
+                        else:
+                            # A live managed writer is also checked at the start of each new turn.
+                            expiry = other.get("time", 0) + RETENTION_DAYS * 86400
+                            if expiry >= first["time"] or retained(others):
+                                unfinished.add(other["commit"])
+                            continue
+                    if end >= first["time"]:
                         return True
-            except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError):
                 return True  # A known peer's unreadable history cannot rule out overlap.
-        return False
+
+        # A writer publishes lost intervals before removing its index. Read this file LAST, or a
+        # concurrent purge between the two reads can make the same checkpoint absent from both.
+        try:
+            history = json.loads(osutil.read_text(self.ownership / "legacy-turns.json"))
+            for commit, (owner, start, end) in history.items():
+                if owner != self.index.parent.name and commit not in commits:
+                    # Old checkpoints only have wall times. A tie cannot establish which writer went first.
+                    if start <= last["end_time"] and end >= first["time"]:
+                        return True
+                    unfinished.discard(commit)  # A released lock bounded this abandoned checkpoint.
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            return True
+        return bool(unfinished)
 
     def plan(self, entries: list[dict[str, Any]]) -> tuple[str, list[tuple[str, str, Any, str]]] | None:
         """What going back before *entries* (oldest first) does to each file they changed, as (path, how, result,
@@ -999,7 +1118,7 @@ class Snapshots(_Store):
         return ((status == "A" and self._was_left_out(before, path)) or
                 (status == "D" and self._was_left_out(after, path)))
 
-    def _capture_end(self, commit: str) -> str:
+    def _capture_end(self, commit: str, *, preview: bool) -> str:
         # Only a pending boundary shares a budget. A later diff of an already completed turn is independent.
         entries = self.entries()
         pending = next((e for e in entries if e["commit"] == commit and not e.get("end")), None)
@@ -1009,6 +1128,9 @@ class Snapshots(_Store):
         try:
             return self._commit("now")
         except SnapshotLimit as exc:
+            if preview:
+                # The writer can still run commands. Only its final scan may release ownership.
+                raise
             # Do not expose a half-recorded turn to legacy recovery, which has no authorship check.
             self.drop(commit)
             self.disabled = f"undo is off until the next checkpoint succeeds: {exc}"
@@ -1017,13 +1139,13 @@ class Snapshots(_Store):
             del self._worker.remaining
 
     def diff(self, commit: str, to: str | None = None, max_chars: int = 400_000, path: str = "",
-             paths: list[str] | None = None) -> dict[str, Any]:
+             paths: list[str] | None = None, *, preview: bool = False) -> dict[str, Any]:
         """What changed between *commit* and *to* (the files now when None): each file with its status and line
         counts, and the unified diff (cut at *max_chars*). *path* narrows it to a file or a folder."""
         spec = ["--", path] if path else ["--", *(f":(literal){p}" for p in paths)] if paths else []
         with self._locked():
             if not to:
-                to = self._capture_end(commit)
+                to = self._capture_end(commit, preview=preview)
             status = dict(reversed(pair) for pair in self._pairs(
                 self._git("diff", "--name-status", "--no-renames", "-z", commit, to, *spec)))
             excluded = [p for p, kind in status.items() if self._omitted_change(kind, p, commit, to)]

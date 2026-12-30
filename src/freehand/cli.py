@@ -920,9 +920,11 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             except EOFError:
                 print("No answer; nothing was deleted (use -y).", file=sys.stderr)
                 return 1
+        from freehand import snapshots
         from freehand.runtime import calltrace
         try:
             with session.locked(d):
+                snapshots.preserve_before_removal(d)
                 safepath.remove(session.sessions_dir(), d)
                 trace = calltrace.trace_dir(d)
                 with contextlib.suppress(OSError):
@@ -1305,7 +1307,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_gc(args: argparse.Namespace) -> int:
     """Reclaim disk space under ~/.freehand (old trash, orphan traces, stale snapshots, rotated logs, old outputs)."""
-    from freehand import session
+    from freehand import session, snapshots
     home = auth.home()
     cutoff = time.time() - max(0.0, float(args.days)) * 86400.0
     dry = bool(args.dry_run)
@@ -1341,6 +1343,13 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 except (FileNotFoundError, NotADirectoryError):
                     trashed_at = entry.stat().st_mtime
                 if trashed_at < cutoff:
+                    if not dry:
+                        try:
+                            snapshots.preserve_before_removal(entry)
+                        except OSError as exc:
+                            actions.append(f"  skipped trash/{entry.name}: {exc}")
+                            trashed_ids.add(entry.name)
+                            continue
                     remove(entry, f"trash/{entry.name}")
                 else:
                     # A session in the trash can still be moved back, so its trace stays with it. A name clash in
