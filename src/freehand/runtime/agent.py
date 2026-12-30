@@ -3467,12 +3467,24 @@ class Agent:
                 # A new call after an empty or cut-off reply is not a successful retry of this one.
                 usable = resp.get("status", "completed") == "completed" and (calls or reply.strip())
                 self._refusal_event("recovered" if usable else "unknown")
-            if _providers.context_exhausted(resp):
-                # The input was accepted and billed, but no partial assistant output is safe to replay or run.
-                if isinstance(transformations, list) and self.provider.name == _providers.RESPONSES:
-                    self.provider.prune_transformations(self.items, transformations, len(self.items))
+            exhausted = _providers.context_exhausted(resp)
+            if accepted_edit and (calls or exhausted):
+                # Promote the accepted prefix before reconciling a newer edit or starting any tools.
+                # Unsaved inputs after saved_len travel with the new batch, not in both checkpoints.
+                write_json(self.state_dir / "transcript.last_good.json", {"items": self.items[:self.saved_len]})
+                self.meta["transcript_edit_pending"] = False
+                self.meta.pop("transcript_edit_tail", None)
+                self.save_meta()
+            if exhausted:
+                # Keep acknowledged user input but never replay or run partial output. A concurrent edit
+                # is provisional: transformations describe the sent prefix, not its replacement.
+                response_start = len(self.items)
                 self.items.extend(item for item in new_items if item.get("role") == "user"
                                   or (persistent and item.get("type") == "reasoning_deadline"))
+                self.load_transcript_if_edited(when="mid-turn")
+                if (not self.edited_pending and isinstance(transformations, list)
+                        and self.provider.name == _providers.RESPONSES):
+                    self.provider.prune_transformations(self.items, transformations, response_start)
                 self.commit_batch(receipts)
                 delivering.clear()
                 if rollback is None:
@@ -3506,13 +3518,6 @@ class Agent:
             empty_replies = 0
             if progress is not None:
                 progress.observe(reply)
-            if accepted_edit and calls:
-                # Before another tool can edit the file or crash, promote the exact prefix just accepted.
-                # Unsaved inputs after saved_len travel with the new batch, not in both checkpoints.
-                write_json(self.state_dir / "transcript.last_good.json", {"items": self.items[:self.saved_len]})
-                self.meta["transcript_edit_pending"] = False
-                self.meta.pop("transcript_edit_tail", None)
-                self.save_meta()
             response_start = len(self.items)
             self.items.extend(new_items)
             unseen = goal and self.recovery.unseen(scope, receipts)

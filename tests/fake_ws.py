@@ -3,7 +3,7 @@ a list of output items, or {"output": [...], "hold": True, "continue": [...]} fo
 seconds) for a `response.steer`, accepts it, ends, and is continued in a new response with the "continue" output (or
 not continued when "continue" is None, as the service does after a tool call; "accept": False leaves the steer
 unanswered). {"error": code} answers with an `error` event, {"drop": True} hangs up on the request unanswered,
-{"stall": True} sends only pings. A drop may include a close frame.
+{"stall": True} sends only pings. A drop may include a close frame. "incomplete" gives the stop reason.
 Connections stay open across requests, as the service keeps them; drop() hangs up on every one."""
 from __future__ import annotations
 
@@ -143,6 +143,10 @@ class FakeResponsesWS:
                     resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": spec["output"],
                             "usage": {"input_tokens": 100, "output_tokens": 5}}
                     events = list(stream_events(resp))
+                    if spec.get("incomplete"):
+                        events[-1]["type"] = "response.incomplete"
+                        events[-1]["response"].update(status="incomplete", incomplete_details={
+                            "reason": spec["incomplete"]})
                     for ev in events[:-1]:
                         send(ev)
                     if not spec.get("hold"):

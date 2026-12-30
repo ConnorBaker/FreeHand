@@ -804,7 +804,7 @@ class Responses:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
                             # A continuation must not hide the preceding response's stop reason.
                             if (calls or not (state["pending"] or state["accepted"])
-                                    or refusal_details(last) is not None):
+                                    or refusal_details(last) is not None or context_exhausted(last)):
                                 # A steer unanswered would have its answer arrive during the next call, and one
                                 # accepted but not continued here might be applied to the next response as well.
                                 keep = not (state["pending"] or state["accepted"] or state["torn"])

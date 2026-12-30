@@ -199,3 +199,31 @@ def test_gateway_context_stop_retains_mid_turn_user_input(tmp_path, reason):
     assert agent.submit("first")[0] == "context_full"
     assert agent.meta["model_calls"] == 1
     assert transcript(h) == [agent.provider.user([{"type": "input_text", "text": "first"}]), follow]
+
+    # A background edit made during the next request is not part of the accepted prefix. Even a restart
+    # and a subsequent validation error must keep the steer, not the partial output or the rejected edit.
+    edit = {"role": "user", "content": "concurrent edit"}
+    before = transcript(h)
+    later = agent.provider.user([{"type": "input_text", "text": "later"}])
+
+    def exhausted():
+        (h / "transcript.json").write_text(json.dumps({"items": [edit]}))
+        return {"status": "incomplete", "incomplete_details": {"reason": reason},
+                "output": [later, say("unfinished")], "_steered": ["later"]}
+
+    agent.call_model = exhausted
+    assert agent.submit("second")[0] == "context_full" and transcript(h) == [edit, later]
+    mod = load_runtime(h)
+    resumed = mod.Agent(h)
+    resumed.start()
+    assert resumed.edited_pending
+
+    def reject_edit():
+        if edit in resumed.items:
+            raise mod.ModelError(400, "Invalid input history")
+        return {"status": "completed", "output": [say("ok")]}
+
+    resumed.call_model = reject_edit
+    assert resumed.submit("third") == ("replied", "ok")
+    restored = transcript(h)
+    assert restored[:len(before)] == before and edit not in restored and restored.count(later) == 1

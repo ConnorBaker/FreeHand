@@ -180,10 +180,21 @@ def test_an_unfinished_steer_does_not_keep_the_connection(tmp_path, monkeypatch,
         mod, agent = ws_agent(tmp_path, srv.url)
         saved, made = kept(agent), opened(mod, monkeypatch)
         assert run_and_steer(agent, srv, "run it", "also note this") == ("replied", "Done, and noted.")
+        assert srv.handshakes == 2 and len(saved) == 1 and len(srv.steers) == 1 and only_kept_open(agent, made)
+        assert "also note this" in json.dumps(srv.creates[1]["input"]) and agent.take_inbox() == []
+
+        # An exhausted response is terminal even after the service has acknowledged a steer. Waiting
+        # for a continuation would turn it into a timeout or hide it behind the next response.
+        srv.holding.clear()
+        srv.script.append({"output": [say("unfinished")], "hold": True, "accept": accept,
+                           "incomplete": "context_window_exceeded"})
+        agent.cfg.update(stream_idle_timeout_ms=2000, stream_max_retries=0)
+        assert run_and_steer(agent, srv, "next", "pending")[0] == "context_full"
+        assert agent.take_inbox() == ["pending"] and "unfinished" not in str(agent.items)
+        assert agent.meta["model_calls"] == 3 and agent.provider._idle is None
+        assert len(srv.steers) == 2 and not srv.http and only_kept_open(agent, made)
     finally:
         srv.close()
-    assert srv.handshakes == 2 and len(saved) == 1 and len(srv.steers) == 1 and only_kept_open(agent, made)
-    assert "also note this" in json.dumps(srv.creates[1]["input"]) and agent.take_inbox() == []
 
 
 @pytest.mark.parametrize("reuse,config", [(True, {}), (False, {}),
