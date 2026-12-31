@@ -258,6 +258,11 @@ start near five seconds, capped at 60 seconds after jitter unless the server giv
 and 409 use short backoff. An expired ChatGPT token can be refreshed once. Structured policy stops, billing
 and quota limits take precedence over retries, transcript repair, compaction and fallback.
 
+When replaying a tool call to the Responses API, Freehand removes JSON whitespace outside strings if the
+arguments exceed 1,048,576 characters and doing so brings them within the limit. This works on existing
+sessions too. The saved transcript and original call stay intact. Malformed JSON and arguments that still
+exceed the limit are sent unchanged, never truncated. This does not require enabling context summaries.
+
 A completed response with no assistant text or tool calls is different from a transport failure. Freehand can
 try two more model calls, waiting 200 ms before each, then stops with an error. These attempts count toward
 usage and applicable limits.

@@ -24,6 +24,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import io
 import json
 import math
 import os
@@ -406,6 +407,15 @@ IMAGE_REMOVED = "[harness] an attached image was removed because the API rejecte
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+# Responses accepts completed calls whose argument string is too long to send back as input.
+_ARGUMENT_LIMIT = 1_048_576
+_JSON_SPACE_OR_QUOTE = re.compile(r'[ \t\r\n]+|"')
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(value)  # The standard decoder also accepts NaN and infinities.
+
+
 class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
@@ -554,11 +564,41 @@ class Responses:
     UNSENT_ID = ("message", "reasoning", "function_call")
 
     @staticmethod
+    def replay_item(item: dict[str, Any]) -> dict[str, Any]:
+        """Remove only insignificant padding from oversized calls, never from the execution record."""
+        if item.get("type") != "function_call":
+            return item
+        raw = item.get("arguments")
+        if not isinstance(raw, str) or len(raw) <= _ARGUMENT_LIMIT:
+            return item
+        decoder = json.JSONDecoder(parse_constant=_reject_constant)
+        try:
+            # Never make malformed arguments (e.g. two separate numbers) look like a successful parse.
+            decoder.decode(raw)
+        except (ValueError, RecursionError):
+            return item
+
+        # Skip strings with the JSON scanner, copying their original escapes, numeric literals and
+        # repeated keys verbatim. A loads/dumps round trip can round numbers or merge keys.
+        out = io.StringIO()
+        start = pos = 0
+        while match := _JSON_SPACE_OR_QUOTE.search(raw, pos):
+            if raw[match.start()] == '"':
+                _, pos = decoder.raw_decode(raw, match.start())
+            else:
+                out.write(raw[start:match.start()])
+                start = pos = match.end()
+        if out.tell() + len(raw) - start > _ARGUMENT_LIMIT:
+            return item  # Never truncate a genuinely large command.
+        out.write(raw[start:])
+        return {**item, "arguments": out.getvalue()}
+
+    @staticmethod
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """What of the transcript can go out. With store=false a reasoning item verifies only by its encrypted content,
         so one without it (cut off, or written by hand) would fail every later request; it stays in the transcript."""
-        return [it for it in items if not (isinstance(it, dict) and it.get("type") == "reasoning"
-                                           and not it.get("encrypted_content"))]
+        return [Responses.replay_item(it) for it in items
+                if it.get("type") != "reasoning" or it.get("encrypted_content")]
 
     def _resume_clock(self, items: list[dict[str, Any]], deadline: dict[str, Any],
                       submission: dict[str, Any]) -> list[dict[str, Any]]:

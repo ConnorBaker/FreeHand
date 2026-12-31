@@ -143,6 +143,32 @@ def test_recover_compacted_tail_once_across_three_messages(tmp_path, rejected):
     assert json.loads(archive.read_text())["items"] == original
 
 
+def test_oversized_argument_padding_does_not_buy_or_fill_a_summary(tmp_path):
+    server = FakeResponses([[say("checkpoint")]])
+    try:
+        a, _ = agent(tmp_path, server.url, compaction={"threshold_tokens": 20_000})
+        tool = call("bash", 1, command="echo 'a  b'")
+        tool["arguments"] = json.dumps(json.loads(tool["arguments"]), separators=(",", ":"))
+        a.items[2:2] = [user("run it"), tool, a.provider.tool_result(tool["call_id"], "result")]
+        normal = c.context_tokens(a)
+        # A longer retention budget should include the earlier assistant text, not split at the padding.
+        assert c.prepare(a.items, 1000, agent=a)["cut"] == 1
+        raw = tool["arguments"].replace(":", ":" + " " * 1_100_000)
+        tool["arguments"] = raw
+        a.save_state()
+        assert c.context_tokens(a) == normal
+        prepared = c.prepare(a.items, 1000, agent=a)
+        assert prepared["cut"] == 1 and tool in prepared["kept"]
+        assert not a.compact_context() and not server.requests
+        assert a.compact_context(force=True)
+        prompt = c.text(server.requests[0]["input"][0]["content"])
+        assert "echo 'a  b'" in prompt and len(prompt) < 30_000
+        archive, = a.out_dir.glob("compaction-*.json")
+        assert json.loads(archive.read_text())["items"][3]["arguments"] == raw
+    finally:
+        server.close()
+
+
 def test_compaction_changes_only_old_responses_reasoning_not_tool_history(tmp_path):
     server = FakeResponses([[say("earlier")], [say("checkpoint")], [call("bash", 2, command="true")], [say("ok")]])
     try:

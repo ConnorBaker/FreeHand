@@ -133,6 +133,8 @@ def fingerprint(value: Any) -> str:
 
 
 def request_history(agent: Any, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if agent.provider.name == "openai-responses":
+        return [agent.provider.replay_item(item) for item in items]
     if agent.provider.name == "openai-chat":
         return agent.provider.replay(agent.cfg, items).items
     return items
@@ -205,7 +207,11 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int, *, agent: Any = None)
         return None
     total, target = 0, len(items)
     for i in range(len(items) - 1, start - 1, -1):
-        total += estimate(items[i])
+        # Budget the replayed size but keep the native items for the transcript and any rollback.
+        item = items[i]
+        if agent is not None and agent.provider.name == "openai-responses":
+            item = agent.provider.replay_item(item)
+        total += estimate(item)
         target = i
         if total >= keep_tokens:
             break

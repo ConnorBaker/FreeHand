@@ -91,6 +91,67 @@ def test_replayed_done_executes_the_tool_once(tmp_path, monkeypatch, websocket):
     assert (tmp_path / "work" / "runs").read_text().splitlines() == ["ran"]
 
 
+@pytest.mark.parametrize("websocket", [False, True])
+def test_oversized_arguments_compact_only_on_replay(tmp_path, isolated_home, websocket):
+    from freehand.runtime import calltrace
+
+    # A completed call can have megabytes of padding between its fields, even for a short command.
+    item = call("bash", 1, command="echo 'two  words' >> runs", background=False)
+    raw = item["arguments"].replace(",", " \n\t\r" * 262_144 + ",")
+    item["arguments"] = raw
+    if websocket:
+        signed_in_store(isolated_home)
+    srv = (fake_ws.FakeResponsesWS if websocket else FakeResponses)([[item], [say("ok")], [say("again")]])
+    try:
+        h = make_session(tmp_path, srv.url, mid_turn_steering=websocket, auth="chatgpt" if websocket else "api_key",
+                         context_window=64_000)
+        mod = load_runtime(h)
+        for task, answer in (("go", "ok"), ("continue", "again")):
+            agent = mod.Agent(h)
+            agent.start()
+            agent.steerable = websocket
+            try:
+                assert agent.submit(task) == ("replied", answer)
+            finally:
+                agent.close_transport()
+    finally:
+        srv.close()
+    requests = srv.creates if websocket else srv.requests
+    assert len(requests) == 3 and all(r["tools"] for r in requests)
+    trace = calltrace.Reader(calltrace.trace_dir(h))
+    assert all(trace.check(n) for n in (1, 2, 3))
+    original, = [it for it in trace.output(1) if it["type"] == "function_call"]
+    assert original["arguments"] == raw
+    assert next(it for it in fakes.transcript(h) if it["type"] == "function_call")["arguments"] == raw
+    for n, request in enumerate(requests[1:], 2):
+        replay, result = [it for it in request["input"] if it.get("call_id") == item["call_id"]]
+        assert len(replay["arguments"]) < 100
+        assert json.loads(replay["arguments"]) == json.loads(raw)
+        assert result["type"] == "function_call_output" and "[exit 0" in result["output"]
+        assert trace.body(n)["input"] == request["input"]
+    assert (tmp_path / "work" / "runs").read_text().splitlines() == ["two  words"]
+
+
+def test_argument_compaction_preserves_json_literals_and_never_truncates(tmp_path):
+    h = make_session(tmp_path, providers.Responses.api_base)
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    limit = 1_048_576
+    text = r'{"command":"a  b\t\"c\\","n":1.234567890123456789,"nested":[true,null,"雪"]}'
+    exact = text.ljust(limit)
+    over = text[:1] + " " * (limit + 1 - len(text)) + text[1:]
+    duplicate = '{"a":0,"a":1}'
+    untouched = ['{"command": "unterminated', '{"n":1 2}', '{"n":NaN}', json.dumps({"command": " " * limit})]
+    untouched = [arg.ljust(limit + 1) for arg in untouched]
+    originals = [exact, over, duplicate.ljust(limit + 1), *untouched]
+    agent.items = [{"type": "function_call", "name": "example", "call_id": str(i), "arguments": raw}
+                   for i, raw in enumerate(originals)]
+    for plan in (True, False):
+        sent = agent.provider.body(agent, plan)["input"]
+        assert [it["arguments"] for it in sent] == [exact, text, duplicate, *untouched]
+        assert [it["arguments"] for it in agent.items] == originals
+
+
 def test_stream_replaces_indexed_items_but_preserves_unindexed_items():
     def done(text, **fields):
         return {"type": "response.output_item.done", "item": say(text), **fields}
