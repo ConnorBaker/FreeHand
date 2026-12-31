@@ -685,15 +685,19 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None
     if str(cfg.get("api_base") or prov.api_base).rstrip("/") != prov.api_base.rstrip("/"):
         return None
-    if chatgpt_available(cfg) and not cfg.get("auto_api_key"):
+    use_plan = chatgpt_available(cfg) and not cfg.get("auto_api_key")
+    if use_plan:
         account = cfg.get("chatgpt_account")
         if auth.Store(account=account).has_login() and (account or "chatgpt_account" not in cfg):
             return None
         if "chatgpt_account" in cfg:
-            return ("This conversation's ChatGPT account is unavailable. Sign in to it again or choose another "
-                    "account with /account.")
+            return ("This conversation's ChatGPT account is unavailable. Renew it with `freehand login --account ID` "
+                    "or choose a ready account with /account or --account ID (see `freehand accounts`).")
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
+    if use_plan and auth.Store().has_any_login():
+        return ("The default ChatGPT account is unavailable. See `freehand accounts` and choose a ready account "
+                "with `freehand accounts default ID` or use --account ID for this conversation.")
     # A custom setting is user input, not necessarily a variable name. Show only the documented defaults.
     if name == providers.ANTHROPIC:
         hint = "ANTHROPIC_API_KEY" if env == "ANTHROPIC_API_KEY" else "the configured key variable"

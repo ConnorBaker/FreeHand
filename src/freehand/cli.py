@@ -295,6 +295,8 @@ def show_accounts(accounts: dict[str, Any]) -> None:
         print(f"  {name}  {detail}")
     if not accounts["items"]:
         print("  None. Run `freehand login` to sign in.")
+    elif not accounts["next"] and any(item["ready"] for item in accounts["items"]):
+        print("No usable default. Choose a ready account with `freehand accounts default ID`.")
     print(f"Round-robin: {'on' if accounts['round_robin'] else 'off'} (new independent conversations only).")
 
 
@@ -305,7 +307,8 @@ def cmd_accounts(args: argparse.Namespace) -> int:
     elif args.action == "round-robin":
         store.set_round_robin(args.mode == "on")
     show_accounts(store.accounts())
-    print("Add with `freehand login --new-account`; choose with `freehand --account ID` (or a unique email).")
+    print("Choose with `freehand --account ID` (or a unique email). Renew with `freehand login --account ID`; "
+          "add a separate registration with `freehand login --new-account`.")
     return 0
 
 
@@ -327,24 +330,26 @@ def cmd_login(args: argparse.Namespace) -> int:
     if hint:
         print(hint, file=sys.stderr)
     try:
-        acct, first = auth.login(store, new_account=args.new_account, port=args.port,
+        acct, first = auth.login(store, new_account=args.new_account, make_default=args.default, port=args.port,
                                  open_browser=(lambda url: None) if args.no_browser or hint else None)
     except auth.AuthError as exc:
         print(f"Sign-in failed: {exc}", file=sys.stderr)
         return 1
     who = account_email(acct)
     print("Signed in with ChatGPT" + (f" as {who}" if who else "") + ".")
-    if args.new_account:
-        print("See `freehand accounts` to choose a saved account or change the default.")
     if not acct.get("plan_usage"):
         print("Plan usage was not granted. Sign in again with `freehand login --account ID` (see `freehand accounts`) "
               "and allow it, or use your own API key (`freehand login openai`).")
         return 1
     if first:
-        print("\nYou're using your ChatGPT plan\n"
-              "Freehand's requests count toward your ChatGPT plan usage. You can cap Freehand's weekly share or check "
-              f"your usage at {auth.USAGE_URL}\n")
-    print(plan_line())
+        print("Freehand's requests on this plan count toward your ChatGPT plan usage. "
+              f"You can cap Freehand's weekly share or check your usage at {auth.USAGE_URL}")
+    if ident := acct.get("id"):
+        if ident == store.default_account():
+            print(f"Default ChatGPT account: {ident}. Existing conversations keep their assignments.")
+        else:
+            print(f"Use `freehand --account {ident}` or make it the default with `freehand accounts default {ident}`.")
+        print(f"To renew this registration, use `freehand login --account {ident}`.")
     if args.default:
         from freehand import session
         session.set_default_provider(providers.RESPONSES)
@@ -390,20 +395,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     accounts = store.accounts()
     if accounts["items"]:
         show_accounts(accounts)
+    has_plan = any(item["ready"] for item in accounts["items"])
     acct = store.active()
     if acct and acct.get("refresh_token"):
         if acct.get("plan_usage"):
             print(plan_line())
-        else:
+        elif not has_plan:
             print("Plan usage is not enabled for this sign-in; run `freehand login` again and allow it.")
         with contextlib.suppress(TypeError, ValueError, OverflowError):
             left = float(acct.get("expires_at") or 0) - time.time()
             validity = "valid for %d min" % (left // 60) if left > 0 else "expired"
             print(f"Default account access token: {validity} (refreshed automatically)")
-    elif accounts["items"]:
-        print("Default ChatGPT account not signed in (`freehand login`).")
-    else:
+    elif not accounts["items"]:
         print("Not signed in with ChatGPT (`freehand login`).")
+    elif not has_plan:
+        print("Default ChatGPT account not signed in (`freehand login`).")
     saved = store.api_keys()
     names = sorted({v[2] for v in KEY_SERVICES.values()} | set(saved))
     found = [(n, "environment" if os.environ.get(n) else "saved") for n in names if os.environ.get(n) or n in saved]
@@ -1358,9 +1364,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         osutil.NO_BASH if sys.platform == "win32" else "neither bash nor sh found on PATH"))
     # 3. Credentials & private file permissions
     cfg = session.new_config(Path.cwd(), interactive=True)
+    accounts = auth.Store().accounts() if session.chatgpt_available(cfg) else None
+    if accounts and accounts["next"]:
+        cfg["chatgpt_account"] = accounts["next"]  # Preview without consuming a rotation slot.
     prob = session.credentials_problem(cfg)
-    row(prob is None, "credentials",
-        "configured" if prob is None else "not configured — run `freehand login` or set an API key")
+    if prob and not (accounts and any(item["ready"] for item in accounts["items"])):
+        prob = "not configured — run `freehand login` or set an API key"
+    row(prob is None, "credentials", prob or "configured")
     home = auth.home()
     for fname in ("auth.json", "web.json"):
         fp = home / fname
@@ -1698,7 +1708,8 @@ def main(argv: list[str] | None = None, *, _invocation: supervision.Invocation |
                         "vertex and vertex-claude use the Google Cloud sign-in")
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
-    p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
+    p.add_argument("--default", action="store_true", help="make this the provider and, for ChatGPT, the default "
+                   "account for new sessions")
     p.add_argument("--region", help="the region of a regional service (bedrock: default AWS_REGION or us-east-1)")
     p.add_argument("--resource", help="the resource name in an Azure service's address (azure, azure-claude)")
     p.add_argument("--deployment", help="the deployment name an Azure service calls the model by")

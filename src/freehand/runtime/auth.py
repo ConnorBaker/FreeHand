@@ -290,15 +290,19 @@ class Store:
         key = self._resolve(data, selector, ready)
         return _account_id(key, data["accounts"][key])
 
+    @staticmethod
+    def _set_default(data: dict[str, Any], key: str) -> None:
+        # Pre-picker conversations belong to the original registration, even if it is now signed out.
+        if key != data["active"] and data["active"] in data["accounts"]:
+            data.setdefault("legacy_account", data["active"])
+        data["active"] = key
+
     def set_default(self, selector: str) -> None:
         with self._locked():
             data = self.load()
             key = self._resolve(data, selector, True)
             if key != data["active"]:
-                # Don't silently move the transcript of a pre-picker session when changing the default.
-                if data["active"] in data["accounts"]:
-                    data.setdefault("legacy_account", data["active"])
-                data["active"] = key
+                self._set_default(data, key)
                 self.save(data)
 
     def set_round_robin(self, enabled: bool) -> None:
@@ -524,10 +528,10 @@ def check_id_token(id_token: str, client_id: str, nonce: str) -> dict[str, Any]:
     return claims
 
 
-def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
+def login(store: Store, *, new_account: bool = False, make_default: bool = False, port: int = DEFAULT_PORT,
           open_browser: Callable[[str], Any] | None = None, notify: Callable[[str], Any] = print,
           timeout: float = 600) -> tuple[dict[str, Any], bool]:
-    """Run the browser sign-in. Returns (account record, first_sign_in)."""
+    """Run the browser sign-in. Returns (account record with its local ID, first_sign_in)."""
     host_id = store.host_id()
     existing = None if new_account else store.active()
     if store.account is not None and (new_account or not existing):
@@ -596,10 +600,13 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
         acct.update(subject=sub, email=claims.get("email"), issuer=claims.get("iss"),
                     client_id=issued, ext_agent_host_id=host_id)
         _apply_token_response(acct, token)
-        if data["active"] not in records:
-            data["active"] = key
+        # A completed sign-in can repair a stranded default. Never pick another registration on
+        # logout, expiry or session startup, or override a usable default chosen while the browser was open.
+        active = records.get(data["active"])
+        if active is None or (_ready(acct) and (make_default or not _ready(active))):
+            store._set_default(data, key)
         store.save(data)
-    return acct, first
+    return {**acct, "id": _account_id(key, acct)}, first
 
 
 def logout(store: Store) -> bool:

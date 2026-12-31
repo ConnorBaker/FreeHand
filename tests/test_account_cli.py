@@ -195,6 +195,115 @@ def test_terminal_picker_management_status_and_busy_guard(ids, tmp_path):
     assert auth.Store().accounts()["default"] == second and auth.Store().accounts()["round_robin"]
 
 
+@pytest.mark.parametrize("kind", ["new", "pinned", "legacy"])
+def test_setup_offers_saved_accounts_without_browser_or_implicit_switch(ids, tmp_path, monkeypatch, kind):
+    first, second = ids
+    store = auth.Store()
+    d = session.create(tmp_path, interactive=True)
+    if kind == "legacy":
+        cfg = saved(d)
+        del cfg["chatgpt_account"]
+        session._atomic_write_json(d / "config.json", cfg)
+    monkeypatch.setattr(auth, "_revoke", lambda acct: True)
+    assert auth.logout(store)
+    if kind == "new":
+        d = session.create(tmp_path, interactive=True)
+    else:
+        store.set_default(second)
+    before, accounts = saved(d), store.accounts()
+    monkeypatch.setattr(auth, "login", lambda *a, **kw: pytest.fail("must not open the browser"))
+    app = ui.Interactive(d, tmp_path, first="unsent", console=Console(file=io.StringIO(), width=200))
+    assert app.setup_due and app.first is None and app.prefill == "unsent"
+
+    def pick(title, rows, **kwargs):
+        assert title == "Choose a ChatGPT account"
+        assert ("default" if kind == "new" else "history") in kwargs["subtitle"]
+        return next(i for i, (label, detail) in enumerate(rows) if second in label and "ready" in detail)
+
+    app.select = lambda *a, **kw: None
+    assert not app.login() and saved(d) == before
+    app.select = pick
+    assert app.login() and saved(d)["chatgpt_account"] == session.account_id(app.agent.cfg) == second
+    assert store.accounts() == accounts and not app.turns_started and app.prefill == "unsent"
+    reopened = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO()))
+    assert not reopened.setup_due and session.account_id(reopened.agent.cfg) == second
+    assert store.default_account(legacy=True) == first
+
+
+def test_unusable_default_reports_saved_choices_instead_of_requesting_another_login(ids, monkeypatch, capsys):
+    monkeypatch.setattr(auth, "_revoke", lambda acct: True)
+    assert auth.logout(auth.Store())
+    for args, code in ((["status"], 0), (["accounts"], 0), (["doctor"], 1), (["-p", "not sent"], 2)):
+        assert cli.main(args) == code
+        out = capsys.readouterr()
+        assert "freehand accounts default ID" in out.out + out.err
+    assert auth.Store().accounts()["default"] == ids[0]
+    auth.Store().set_round_robin(True)
+    cli.main(["doctor"])
+    assert capsys.readouterr().out.split("credentials", 1)[1].splitlines()[0].strip() == "configured"
+    assert "last_assigned" not in auth.Store().load()
+
+
+def test_terminal_recovery_renews_the_assignment_not_the_default(ids, tmp_path, monkeypatch):
+    first, second = ids
+    app = terminal(tmp_path, first)
+    store = auth.Store()
+    store.set_default(second)
+    registration = auth.Store(account=first)
+    before = store.load()
+    monkeypatch.setattr(auth, "_revoke", lambda acct: True)
+    assert auth.logout(registration)
+
+    def login(selected, **kw):
+        assert selected.account == first and not kw["new_account"]
+        store.save(before)
+        return selected.active(), False
+
+    monkeypatch.setattr(auth, "login", login)
+    app.select = lambda title, rows, **kw: next(i for i, (name, _) in enumerate(rows) if "Sign in again" in name)
+    assert app.login() and saved(app.dir)["chatgpt_account"] == first
+    assert store.default_account() == second
+
+
+def test_resumed_terminal_uses_only_the_chosen_registration_even_with_the_same_email(ids, tmp_path, monkeypatch):
+    from fakes import FakeResponses, say
+    from freehand.runtime import providers
+    from test_terminal import Session
+
+    store = auth.Store()
+    srv = FakeResponses([[say("original reply")], [say("continued")]])
+    try:
+        monkeypatch.setattr(providers.Responses, "api_base", srv.url)
+        monkeypatch.setattr(auth, "login", lambda *a, **kw: pytest.fail("must not open the browser"))
+        d = session.create(tmp_path, interactive=True)
+        agent = ui.Agent(d)
+        agent.start()
+        assert agent.submit("first") == ("replied", "original reply")
+        before = (d / "transcript.json").read_bytes()
+        data = store.load()
+        data["accounts"]["user-2"]["email"] = "dev@example.com"
+        data["accounts"]["user-3"] = dict(data["accounts"]["user-2"], subject="user-3", client_id="third",
+                                          access_token="fake-third")
+        auth._clear_tokens(data["accounts"][data["active"]])
+        store.save(data)
+        third = store.accounts()["items"][-1]["id"]
+        drv = Session(d, tmp_path)
+        drv.asked("Choose a ChatGPT account")
+        drv.send(third + "\r")
+        drv.back()
+        try:
+            assert saved(d)["chatgpt_account"] == third and store.accounts()["default"] == ids[0]
+            assert not drv.app.turns_started and "history" in drv.out
+            assert len(srv.requests) == 1 and (d / "transcript.json").read_bytes() == before
+            drv.turn("continue")
+            assert len(srv.requests) == 2 and "original reply" in json.dumps(srv.requests[1]["input"])
+            assert srv.headers[1]["Authorization"] == "Bearer fake-third"
+        finally:
+            drv.quit()
+    finally:
+        srv.close()
+
+
 def test_discovery_and_both_model_caches_follow_the_assignment(ids, tmp_path, monkeypatch):
     first, second = ids
     app = terminal(tmp_path, first)

@@ -3261,10 +3261,55 @@ class Interactive:
             self.say(cli.ACCOUNT_WARNING, "warn")
         self.say(f"ChatGPT account for this conversation: {selected}.", "ok")
 
+    def recover_account(self, accounts: dict[str, Any]) -> bool | None:
+        """Offer saved registrations before opening a browser. None requests the other sign-in methods."""
+        cfg = self.agent.cfg
+        pinned = "chatgpt_account" in cfg
+        current = session.account_id(cfg) if pinned else accounts["default"]
+        if pinned:
+            why = "This conversation's assigned ChatGPT account is unavailable."
+        else:
+            why = ("The default ChatGPT account is unavailable. Choose one for this conversation. "
+                   "Use /account default ID to change the default for new conversations.")
+        if pinned or self.agent.items:
+            why += " " + cli.ACCOUNT_WARNING
+        items = [item for item in accounts["items"] if item["ready"] or item["id"] == current]
+        labels = cli.account_rows({**accounts, "items": items}, current if pinned else None)
+        rows = [("Use " + name if item["ready"] else "Sign in again: " + name, detail)
+                for item, (name, detail) in zip(items, labels)]
+        if not pinned:
+            rows.append(("Other sign-in options…", "API key or another service"))
+        elif not items:
+            self.say("The assigned registration is missing. Use /account to add or choose an account.", "warn")
+            return False
+        if pinned:
+            initial = next((i for i, item in enumerate(items) if item["id"] == current), 0)
+        else:
+            initial = next((i for i, item in enumerate(items) if item["ready"]), 0)
+        pick = self.select("Choose a ChatGPT account", rows, initial=initial, subtitle=why)
+        if pick is None:
+            self.say("No account selected. Use /account to choose a saved account or /login to sign in.", "dim")
+            return False
+        if pick == len(items):
+            return None
+        item = items[pick]
+        if item["ready"]:
+            self.account(item["id"])
+        else:
+            self.login_chatgpt(item["id"])
+        return session.credentials_problem(self.agent.cfg) is None
+
     def login(self) -> bool:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
-        missing = session.credentials_problem(self.agent.cfg) is not None
+        cfg = self.agent.cfg
+        missing = session.credentials_problem(cfg) is not None
+        if missing and session.chatgpt_available(cfg) and not cfg.get("auto_api_key"):
+            accounts = auth.Store().accounts()
+            if "chatgpt_account" in cfg or any(item["ready"] for item in accounts["items"]):
+                recovered = self.recover_account(accounts)
+                if recovered is not None:
+                    return recovered
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
@@ -3344,11 +3389,12 @@ class Interactive:
             return
         who = cli.account_email(acct)
         self.say("Signed in with ChatGPT" + (f" as {who}" if who else "") + ".", "ok")
-        if new_account:
-            self.say("Use /account to choose a saved ChatGPT account.", "dim")
+        if ident := acct.get("id"):
+            default = " (default)" if store.default_account() == ident else ""
+            self.say(f"ChatGPT account: {ident}{default}. Use /account {ident} to select it or "
+                     f"/login {ident} to renew it.", "dim")
         if first:
-            self.say("You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan "
-                     f"usage. Manage usage: {auth.USAGE_URL}", "bold")
+            self.say(f"Requests on this plan count toward your ChatGPT usage. Manage usage: {auth.USAGE_URL}", "bold")
 
     def ask_places(self, service: str, label: str) -> dict[str, str] | None:
         """What the service's address leaves open (a region, a resource, a project); None when the person stops or

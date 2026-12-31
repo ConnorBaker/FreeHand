@@ -68,6 +68,89 @@ def test_picker_distinguishes_registrations_and_reuses_only_the_chosen_one(fake_
         store.set_default(two["id"])
 
 
+@pytest.mark.parametrize("unavailable", ["signed_out", "no_plan"])
+def test_login_repairs_an_unusable_default_without_moving_conversations(fake_auth, tmp_path, unavailable):
+    store = auth.Store()
+
+    def register(client):
+        fake_auth.client_id = client
+        auth.login(store, new_account=True, port=0, open_browser=browser(fake_auth, client_id=client),
+                   notify=lambda _: None)
+
+    register("original")
+    original = store.default_account()
+    pinned = session.create(tmp_path, interactive=True)
+    legacy = session.create(tmp_path, interactive=True)
+    cfg = session.read_settings_file(legacy / "config.json")
+    del cfg["chatgpt_account"]
+    session._atomic_write_json(legacy / "config.json", cfg)
+    if unavailable == "signed_out":
+        assert auth.logout(store)
+    else:
+        fake_auth.scope = "openid email"
+        register("original")
+        fake_auth.scope = auth.SCOPE
+    assert not store.has_login()
+
+    register("replacement")
+    replacement = store.accounts()["items"][-1]["id"]
+    assert replacement != original and store.default_account() == replacement
+    assert store.default_account(legacy=True) == original
+    assert pin(session.create(tmp_path, interactive=True)) == replacement
+    assert pin(session.create(tmp_path, interactive=False)) == replacement
+    for folder in (legacy, pinned):
+        runner = Agent(folder)
+        runner.start()
+        assert session.account_id(runner.cfg) == original and session.credentials_problem(runner.cfg)
+        with pytest.raises(auth.NeedLogin):
+            runner.credentials()
+    assert not pin(legacy) and pin(pinned) == original
+
+    # Repeating Add with the same email must neither steal a usable default nor merge workspaces.
+    register("another")
+    assert store.default_account() == replacement and len(store.accounts()["items"]) == 3
+    with pytest.raises(auth.AuthError, match="several"):
+        store.resolve("dev@example.com")
+
+
+def test_cli_login_identifies_the_registration_and_honors_explicit_default(fake_auth, monkeypatch, capsys):
+    from freehand import cli
+
+    store = auth.Store()
+    login = auth.login
+
+    def offline(store, *, open_browser, port, **options):
+        return login(store, open_browser=browser(fake_auth, client_id=fake_auth.client_id), port=0,
+                     notify=lambda _: None, **options)
+
+    monkeypatch.setattr(auth, "login", offline)
+    assert cli.main(["login"]) == 0
+    first = store.default_account()
+    assert f"Default ChatGPT account: {first}" in capsys.readouterr().out
+    fake_auth.client_id = "second"
+    assert cli.main(["login", "--new-account"]) == 0
+    second = store.accounts()["items"][-1]["id"]
+    output = capsys.readouterr().out
+    assert f"freehand accounts default {second}" in output and f"freehand login --account {second}" in output
+    assert store.default_account() == first
+    assert cli.main(["login", "--account", second, "--default"]) == 0
+    assert f"Default ChatGPT account: {second}" in capsys.readouterr().out
+    assert len(store.accounts()["items"]) == 2 and store.default_account() == second
+    assert store.default_account(legacy=True) == first
+
+
+def test_login_without_plan_usage_cannot_replace_a_signed_out_default(fake_auth, isolated_home):
+    signed_in_store(isolated_home)
+    store = auth.Store()
+    original = store.default_account()
+    assert auth.logout(store)
+    fake_auth.client_id, fake_auth.scope = "no-plan", "openid email"
+    auth.login(store, new_account=True, port=0, open_browser=browser(fake_auth, client_id=fake_auth.client_id),
+               notify=lambda _: None)
+    assert store.accounts()["default"] == original and not store.has_any_login()
+    assert store.default_account(legacy=True) == original
+
+
 def test_rotates_once_for_independent_sessions_not_previews_forks_workers_or_explicit_choices(accounts, tmp_path,
                                                                                             monkeypatch):
     a, b, c, d = accounts

@@ -60,7 +60,9 @@ Every setting is in [config.md](config.md).
 
 Keep your ChatGPT sign-ins together without sharing credentials between registrations. If you already signed in,
 start with `freehand accounts`. For each additional account, run `freehand login --new-account` and choose that
-account in the browser. There is no need to log out first. Adding a registration leaves the current default alone.
+account in the browser. There is no need to log out first. To **renew** a registration, use
+`freehand login --account ID`, not `--new-account`. The latter can create a separate registration for the same email.
+Freehand keeps each registration separate because an email alone cannot identify a workspace.
 
 ```bash
 freehand accounts                            # IDs, emails, default, sign-in status and assignment mode
@@ -71,6 +73,7 @@ freehand --account ID -p "Review my diff"    # choose an account for a headless 
 freehand accounts round-robin on             # optional; off by default
 freehand accounts round-robin off            # use the default again
 freehand login --account ID                  # renew one saved sign-in, if needed
+freehand login --account ID --default        # also make it the default account and provider for new work
 freehand logout --account ID                 # sign out of just that registration
 ```
 
@@ -78,6 +81,12 @@ Use the local ID shown by `freehand accounts`, or a unique email. Registrations 
 IDs. In the terminal use `/account`, or `/account ID` for the open conversation. In the browser and desktop,
 manage sign-ins and assignment in **Settings → Models** and choose an account in the conversation. Account selection
 applies to ChatGPT on the direct OpenAI Responses connection, not API-key connections, gateways or other providers.
+
+A successful sign-in with plan usage replaces a signed-out or unusable default, but leaves a usable default
+alone unless you specify `--default`. If you already have a ready sign-in and the default is signed out, run
+`freehand accounts default ID` with a ready ID. No new login is needed. This only changes **new** conversations.
+On resume, choose a saved account in the terminal picker or renew the assigned registration. Esc leaves the
+conversation unchanged. This also applies to conversations from before the account picker was added.
 
 **Round-robin assigns conversations, not requests or tokens.** It starts at the default and cycles through saved,
 signed-in accounts with plan usage enabled. An explicit choice takes precedence and does not advance the rotation.
